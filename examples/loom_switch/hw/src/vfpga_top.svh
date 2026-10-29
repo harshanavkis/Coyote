@@ -121,6 +121,8 @@ logic cnt_rx_fwd, cnt_rx_drop, cnt_rx_orphan, rx_cnt_move, rx_cnt_starve, rx_cnt
 logic rx_cnt_bp, rx_cnt_req, rx_cnt_fifo_full;
 logic rx_cnt_pkt, rx_cnt_store, rx_cnt_post_wait, rx_cnt_at_limit, rx_cnt_pkt_wait, rx_cnt_rq_ovfl;
 logic cnt_ing_rdma_full, cnt_ing_rdma_flush, cnt_ing_rdma_cut, cnt_ing_get;
+logic cnt_ing_drain, ing_win_drain;   // DRAIN (loom_ingress): rdma messages dropped, draining
+logic [31:0] drain_cycles;            // its threshold (loom_ctrl DRAIN_CTL)
 
 // loom_rd: its requests, its payload, and loom_rx's jobs for it
 req_t rd_wr_req;
@@ -204,7 +206,7 @@ loom_ctrl #(.N_Y(16)) inst_loom_ctrl (
     .tbl_route(tbl_route), .tbl_pid(tbl_pid), .tbl_dst_pid(tbl_dst_pid),
     .tbl_base(tbl_base), .tbl_len(tbl_len), .tbl_ustart(tbl_ustart),
     .rdma_staging_va(rdma_staging_va), .tx_window(tx_window), .rx_chunk(rx_chunk),
-    .rd_qp_pid(rd_qp_pid), .rd_ra_off(rd_ra_off), .rd_ra_early(rd_ra_early), .rd_ra_dmax(rd_ra_dmax), .rd_ra_d0(rd_ra_d0),
+    .rd_qp_pid(rd_qp_pid), .rd_ra_off(rd_ra_off), .rd_ra_early(rd_ra_early), .rd_ra_dmax(rd_ra_dmax), .rd_ra_d0(rd_ra_d0), .drain_cycles(drain_cycles),
     .exp_commit(exp_commit), .exp_idx(exp_idx), .exp_valid(exp_valid), .exp_pid(exp_pid),
     .exp_base(exp_base), .exp_len(exp_len),
     .tx_inflight(tx_inflight), .cnt_tx_ack(ack_valid),
@@ -221,13 +223,13 @@ loom_ctrl #(.N_Y(16)) inst_loom_ctrl (
     .cnt_ing_flush(cnt_ing_flush), .cnt_ing_dbg(cnt_ing_dbg),
     // words 112+ (and their longest runs at 144+), in loom_ctrl's list
     .cnt_x({cnt_rd_starve, cnt_rd_wait, cnt_rd_cmp, cnt_rd_pkt, cnt_rd_err, cnt_rd_job,
-            1'b0, cnt_ing_get,
+            cnt_ing_drain, cnt_ing_get,
             dbg_host_out[14:10], dbg_host_out[16:15], dbg_host_out[9:3],
             cnt_ing_rdma_cut, cnt_ing_rdma_flush, cnt_ing_rdma_full,
             rx_cnt_rq_ovfl, rx_cnt_pkt_wait, rx_cnt_at_limit, rx_cnt_post_wait,
             cnt_rx_drop, rx_cnt_store, rx_cnt_pkt}),
     // words 192+
-    .cnt_y({2'b0, cnt_ra_drop_write, cnt_ra_drop_pkt, cnt_ra_drop_store, cnt_ra_drop_read,
+    .cnt_y({ing_win_drain, 1'b0, cnt_ra_drop_write, cnt_ra_drop_pkt, cnt_ra_drop_store, cnt_ra_drop_read,
             cnt_ra_start, cnt_ra_block, cnt_ra_read,
             land_valid, cnt_rdw_stray, cnt_rdw_slot_wait, cnt_rdw_far_err, cnt_rdw_fail,
             cnt_rdw_done, cnt_rdw_read}),
@@ -267,7 +269,7 @@ loom_ingress #(.HOST_DEST(0), .NET_DEST(0)) inst_loom_ingress (
     .s_get_ref(get_ref), .s_get_word(get_word),
     .wr_req(ing_wr_req), .wr_valid(ing_wr_valid),
     .wr_ready(sq_wr.ready && !rx_takes_wr && !sel_rd),
-    .win_ok(win_ok), .rdma_post(ing_post),
+    .win_ok(win_ok), .rdma_post(ing_post), .win_drain(ing_win_drain), .drain_cycles(drain_cycles),
     .m_host_tdata(ing_host_tdata), .m_host_tkeep(ing_host_tkeep),
     .m_host_tvalid(ing_host_tvalid), .m_host_tready(axis_wr.tready),
     .m_host_tlast(ing_host_tlast),
@@ -281,7 +283,7 @@ loom_ingress #(.HOST_DEST(0), .NET_DEST(0)) inst_loom_ingress (
     .cnt_win_wait(cnt_ing_win_wait), .cnt_req_wait(cnt_ing_req_wait),
     .cnt_rdma_full(cnt_ing_rdma_full), .cnt_rdma_flush(cnt_ing_rdma_flush),
     .cnt_rdma_cut(cnt_ing_rdma_cut),
-    .cnt_get(cnt_ing_get),
+    .cnt_get(cnt_ing_get), .cnt_drain(cnt_ing_drain),
     .cnt_dbg(cnt_ing_dbg)
 );
 

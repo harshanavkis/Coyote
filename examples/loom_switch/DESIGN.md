@@ -713,6 +713,11 @@ limit, the round trip in front of every 32 reads is.
   (~16 each), so a receiver again sees about one window of 16 per sender. Loom's TX window CSR is already card-wide.
 - TB (tb/roce2 run_card_20261028.sh, pkg/lynx_pkg_w32c.sv): both ways 1 / 2 / 4 QPs 12.12 / 12.12 / 12.08 GB/s, at most 32
   outstanding over all QPs (45 before with 4 QPs), every landed byte checked.
+- Outcome (2026-10-28/29): the cap did not help and the incast reason above is wrong. perf_rdma-w32c still froze at three
+  ranks (a2a 1 MiB, a card's input refused for good, STRM down); the N8550's port counters over a frozen point showed no
+  packet dropped in the switch (e5_ptdma/20261028_2018_pairssw); and two hosts with 2 QPs both ways at window 32 froze the
+  same way (bidir/20261028_0259_qpcurve), so the trigger is inside the card with several QPs at window 32, not a second
+  sender. Window 16 never froze. Three ranks stay at window 16.
 
 ## 21. icrc: no input stall for 44 B and 56 B last words (2026-10-28)
 
@@ -733,3 +738,48 @@ limit, the round trip in front of every 32 reads is.
   identical to the roce-fixes icrc for every 4 B-multiple length 20-4,200 B, with gaps and back to back (a corrupted CRC448
   term is caught); input cycles WRITE_ONLY + ACK 66 (was 95); two RoCE nodes, window 32: 4 KiB WRITE_ONLY both ways 12.12
   GB/s (was 10.79) = multi-packet WRs, one way 12.31, 2 QPs with 8 B flags 12.08, 0 CRC drops, every landed byte checked.
+
+## 22. loom_ingress drains when the rdma route stops (2026-10-29)
+
+- Why: the RoCE stack never recovers from a lost packet (HLS D1/D2). When it stops, no acks come, win_ok stays low and the
+  ingress holds the next rdma packet; the data FIFO and the W buffer fill and wready stays low, so the producer's posted
+  PCIe writes to the uwin are never taken. The host's stores (or PTDMA's writes) stall, and the hosts were reset with them
+  (three ranks at window 32: amy, rose and clara at once, 2026-10-28 20:47; the earlier "large first transfer" resets fit
+  the same chain). No kernel, MCE, AER or BERT record: firmware-first. RDMA's freezes only time out (the card reads the
+  host; the CPU posts paced commands), which matches: no RDMA freeze ever reset a host.
+- Change: once the rdma route has had something to send and could not (window shut, sq_wr refused, or the payload stream
+  refused) for drain_cycles in a row, the ingress drains until reset: every rdma packet, store and get is taken from its
+  queue and dropped (payload beats consumed, nothing to sq_wr or the stack), so the bus keeps taking writes. win_drain is
+  CSR word 207 (cycles draining; nonzero = data was dropped, set up again), the dropped messages word 137. Local packets
+  are unaffected. A packet being sent when the stack stops loses tvalid mid-packet.
+- Threshold: CSR word 208 DRAIN_CTL (RW), reset 2,500,000 cycles = 10 ms at 250 MHz, 0 = never drain. Above any wait of a
+  working stack (window waits are round trips of microseconds; the longest legitimate stall seen was a 5.7 ms driver TLB
+  miss at the far landing) and below the host's PCIe completion timeout, which a host read queued behind the held writes
+  would hit: amy / rose root ports 65-210 ms, clara's default range 50 us - 50 ms (lspci DevCtl2, 2026-10-29). A register,
+  not a parameter, so it can be tuned without a build.
+  Not covered: a dropped get leaves its loom_read slot waiting (CPU loads of the window would hit completion timeouts).
+- Rejected: leaving the drain when win_ok returns (the stack does not recover; data already dropped); a fixed 50 ms
+  (first draft: may be later than clara's completion timeout); much shorter (would drop data behind a slow far landing).
+- TB (hw/tb/tb_loom_ingress.sv drain_test, drain_cycles 20,000): window shut for good, 1,024 beats to an rdma window: the bus
+  waits 20,862 cycles, then every burst is answered, 16 packets dropped and counted, no request or beat to the stack;
+  local packets land afterwards; tb_stamp_rec, tb_loom_ingress and tb_loom_switch_top PASS.
+
+## 23. RoCE receive FIFO 8,192 beats; retransmitter slots 6 bits; no card-wide cap (2026-10-29)
+
+- Why: at window 32 the stack froze at three ranks (and, more rarely, between two hosts with 8-16 QPs both ways): a card's
+  receive transport stopped, its input refused (STRM down). The N8550 dropped nothing over a frozen point. Two-node RTL
+  bench (examples/09_perf_rdma/hw/tb/roce2, the w32 image's RTL): when a card's host stalls its landing writes for more
+  than ~15 us, a window-32 sender piles up to ~2,300 beats in the card's receive FIFO (rx_crossing, 2,048 beats; the CMAC
+  cannot be paused, so a full FIFO loses beats), one packet is lost, the sender retransmits and its HLS retransmitter
+  hangs (rt_state 6; the receive chain backs up: the hardware's "packets queued before the transport" and STRM down). At
+  window 16 the peak was 631 beats, which is why window 16 never froze. Peak per sender is set by the window, not by the
+  QPs (8 and 16 QPs: 2,282) or the stall length (10-100 us). Also: the retransmitter's 4-bit slot offset wraps at 16, so
+  at window 32 a retransmitted packet carried the payload of the packet 16 later.
+- Change: rx_crossing (axis_data_fifo_512_cc_rx, scripts/ip_inst/network_infrastructure.tcl) 2,048 -> 8,192 beats (two
+  senders at three ranks, ~4,600 estimated); HLS retransmitter offs 4 -> 6 bits (hw/services/network branch offs6, the
+  window-64 patch of section 18); rdma_flow's card-wide cap of section 20 removed (32 per QP again, up to 64 per card at
+  three ranks).
+- TB (run_rxqburst_20261029.sh, run_rxqlong_20261029.sh, run_x3iso_20261029.sh): 20 us stalls 2,048 beats FAIL (23 drops,
+  freeze), 4,096 / 8,192 PASS; 100 us stalls 2,048 FAIL, 4,096 / 8,192 / 65,536 PASS (peak 2,282); window 16 at 2,048 PASS
+  (peak 631); window 32 with the 6-bit HLS: no wrong payloads (the hang after a loss remains: HLS D1/D2).
+- Not fixed: any other lost packet still freezes the stack (HLS D1/D2); the drain guard (22) keeps that from resetting hosts.

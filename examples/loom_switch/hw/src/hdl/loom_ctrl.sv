@@ -64,6 +64,10 @@ import lynxTypes::*;
  *          the most pages read-ahead fetches ahead, [29:24] the pages ahead
  *          when a stream starts (0 = loom_read's N_BLK, RA_D0); reset 0
  *          (read-ahead on, the defaults). Its own 64 B line, as TX_CTL.
+ *   208 DRAIN_CTL (RW) [31:0] cycles the ingress's rdma route may be stuck
+ *          (something to send, no progress) before it drains (loom_ingress
+ *          DRAIN, DESIGN.md 22); reset 2,500,000 = 10 ms at 250 MHz, 0 = never.
+ *          Its own 64 B line.
  *   192-207 (RO) cnt_y[i] at word 192+i: reads on the uwin (loom_read):
  *          192 reads taken, 193 reads answered, 194 reads answered with all
  *          ones (no rdma window, past its end, a bad burst, or rejected by
@@ -73,7 +77,9 @@ import lynxTypes::*;
  *          read-ahead (DESIGN.md 17): 199 reads answered from read-ahead,
  *          200 blocks requested, 201 streams started, streams dropped by
  *          202 a read that did not continue, 203 an inline store landing,
- *          204 a packet landing, 205 a write into the uwin
+ *          204 a packet landing, 205 a write into the uwin; 207 cycles the
+ *          ingress has been draining (loom_ingress DRAIN; nonzero = the
+ *          rdma route stopped and data was dropped: set up again)
  *   224-240 per-packet stamps (stamp_rec; the same words in perf_rdma's
  *          vFPGA): 224 ST_CTL (W) arm = clear the counts, restart the cycle
  *          count, record from now on; (R) {DEPTH [63:32], N_ST [31:0]};
@@ -110,7 +116,8 @@ import lynxTypes::*;
  *               none done), 132 cycles it waited on the DMA request port,
  *               133 cycles waiting for the TLB mutex, 134 cycles in a miss,
  *               invalidation or locked state, 135 host DMA completions
- *     gets:     136 get requests sent (ingress), 137 unused; responder
+ *     gets:     136 get requests sent (ingress), 137 rdma messages dropped
+ *               while draining (loom_ingress DRAIN; must be 0); responder
  *               (loom_rd): 138 jobs taken, 139
  *               error completions, 140 response packets, 141 completions,
  *               142 cycles a response request waited on the window or
@@ -157,6 +164,7 @@ module loom_ctrl #(
     output logic                        rd_ra_early,
     output logic [5:0]                  rd_ra_dmax,
     output logic [5:0]                  rd_ra_d0,
+    output logic [31:0]                 drain_cycles,   // DRAIN_CTL: loom_ingress's drain threshold
 
     // Ack window state and waits
     input  logic [15:0]                 tx_inflight,
@@ -262,6 +270,7 @@ localparam integer R_EXP_BASE      = 179;
 localparam integer R_EXP_LEN       = 180;
 localparam integer R_EXP_COMMIT    = 181;
 localparam integer R_RD_CTL        = 184;
+localparam integer R_DRAIN_CTL     = 208;
 localparam integer R_XMAX_BASE     = 144;
 localparam integer R_Y_BASE        = 192;
 localparam integer R_ST_CTL        = 224;
@@ -293,7 +302,7 @@ wire csr_rd  = (axi_araddr[15:12] == 4'd0);
 // take full-strobe writes only.
 // -------------------------------------------------------------------------
 logic [63:0] r_tbl_idx, r_tbl_cfg, r_tbl_pid, r_tbl_base, r_tbl_len, r_tbl_ustart;
-logic [63:0] r_rdma_staging, r_tx_ctl, r_rx_chunk, r_rd_ctl;
+logic [63:0] r_rdma_staging, r_tx_ctl, r_rx_chunk, r_rd_ctl, r_drain_ctl;
 logic [63:0] r_exp_idx, r_exp_cfg, r_exp_pid, r_exp_base, r_exp_len;
 logic [63:0] r_st_sel;
 
@@ -308,6 +317,7 @@ always_ff @(posedge aclk) begin
         r_tx_ctl   <= 64'd16;
         r_rx_chunk <= 64'd1;
         r_rd_ctl   <= 64'd0;
+        r_drain_ctl <= 64'd2_500_000;   // 10 ms at 250 MHz
         r_st_sel   <= 64'd0;
     end else if (csr_wr && (&axi_ctrl.wstrb)) begin
         case (wr_idx)
@@ -321,6 +331,7 @@ always_ff @(posedge aclk) begin
             R_TX_CTL:       r_tx_ctl       <= axi_ctrl.wdata;
             R_RX_CHUNK:     r_rx_chunk     <= axi_ctrl.wdata;
             R_RD_CTL:       r_rd_ctl       <= axi_ctrl.wdata;
+            R_DRAIN_CTL:    r_drain_ctl    <= axi_ctrl.wdata;
             R_EXP_IDX:      r_exp_idx      <= axi_ctrl.wdata;
             R_EXP_CFG:      r_exp_cfg      <= axi_ctrl.wdata;
             R_EXP_PID:      r_exp_pid      <= axi_ctrl.wdata;
@@ -341,6 +352,7 @@ assign rd_ra_off       = r_rd_ctl[8];
 assign rd_ra_early     = r_rd_ctl[9];
 assign rd_ra_dmax      = r_rd_ctl[21:16];
 assign rd_ra_d0        = r_rd_ctl[29:24];
+assign drain_cycles    = r_drain_ctl[31:0];
 assign tbl_pid         = r_tbl_pid[PID_BITS-1:0];
 assign tbl_dst_pid     = r_tbl_pid[8 +: PID_BITS];
 assign tbl_base        = r_tbl_base[VADDR_BITS-1:0];
@@ -515,6 +527,7 @@ always_ff @(posedge aclk) begin
             R_EXP_BASE:         axi_rdata <= r_exp_base;
             R_EXP_LEN:          axi_rdata <= r_exp_len;
             R_RD_CTL:           axi_rdata <= r_rd_ctl;
+            R_DRAIN_CTL:        axi_rdata <= r_drain_ctl;
             R_ST_CTL:           axi_rdata <= {32'(ST_DEPTH), 32'(N_ST)};
             R_ST_SEL:           axi_rdata <= r_st_sel;
             R_ST_DATA:          axi_rdata <= {32'b0, st_data};

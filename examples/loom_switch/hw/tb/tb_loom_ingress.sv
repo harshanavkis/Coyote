@@ -25,7 +25,10 @@ import lynxTypes::*;
  * cycle a W beat waits counted under exactly one reason), a discarded burst
  * inside a run, get requests in a stream (after a burst is answered, after
  * some beats on the bus, with a packet open; each must leave after every
- * write answered, and every beat taken, before it arrived).
+ * write answered, and every beat taken, before it arrived), and the drain
+ * (a window that never opens again: the bus stalls, then after drain_cycles
+ * every burst is answered and the rdma packets are dropped and counted,
+ * nothing reaching sq_wr or the stack; the local route still lands).
  *
  * The suite runs with three masters: AW and W independent (AW runs ahead),
  * AW in the same cycle as its burst's first W beat, and AW only two cycles
@@ -38,6 +41,7 @@ module tb_loom_ingress;
 
 localparam integer UWIN_BITS = 27;
 localparam integer FLUSH     = 16;
+localparam integer DRAIN     = 20000;   // loom_ingress drain_cycles (10 ms on the card): above every shut window of the suite
 localparam integer PKT_BEATS = PMTU_BYTES / 64;
 
 logic aclk = 0;
@@ -75,6 +79,7 @@ logic m_host_tvalid, m_host_tready, m_host_tlast;
 logic m_net_tvalid, m_net_tready, m_net_tlast;
 logic cnt_burst, cnt_drop, cnt_pkt_local, cnt_pkt_rdma, cnt_store, cnt_store_drop, cnt_flush;
 logic cnt_rdma_full, cnt_rdma_flush, cnt_rdma_cut, cnt_get;
+logic win_drain, cnt_drain;
 logic                  s_get_valid = 0, s_get_ready;
 logic [PID_BITS-1:0]   s_get_pid = 0;
 logic [VADDR_BITS-1:0] s_get_ref = 0;
@@ -106,7 +111,7 @@ loom_ingress #(.UWIN_BITS(UWIN_BITS), .FLUSH_CYCLES(FLUSH)) dut (
     .s_get_valid(s_get_valid), .s_get_ready(s_get_ready), .s_get_pid(s_get_pid),
     .s_get_ref(s_get_ref), .s_get_word(s_get_word),
     .wr_req(wr_req), .wr_valid(wr_valid), .wr_ready(wr_ready),
-    .win_ok(win_ok), .rdma_post(rdma_post),
+    .win_ok(win_ok), .rdma_post(rdma_post), .win_drain(win_drain), .drain_cycles(32'(DRAIN)),
     .m_host_tdata(m_host_tdata), .m_host_tkeep(m_host_tkeep),
     .m_host_tvalid(m_host_tvalid), .m_host_tready(m_host_tready),
     .m_host_tlast(m_host_tlast),
@@ -117,7 +122,7 @@ loom_ingress #(.UWIN_BITS(UWIN_BITS), .FLUSH_CYCLES(FLUSH)) dut (
     .cnt_pkt_rdma(cnt_pkt_rdma), .cnt_store(cnt_store), .cnt_store_drop(cnt_store_drop),
     .cnt_flush(cnt_flush), .cnt_win_wait(), .cnt_req_wait(),
     .cnt_rdma_full(cnt_rdma_full), .cnt_rdma_flush(cnt_rdma_flush), .cnt_rdma_cut(cnt_rdma_cut),
-    .cnt_get(cnt_get), .cnt_dbg(cnt_dbg)
+    .cnt_get(cnt_get), .cnt_drain(cnt_drain), .cnt_dbg(cnt_dbg)
 );
 
 int errors = 0;
@@ -384,6 +389,7 @@ int   n_store = 0, n_store_drop = 0;
 int   n_full = 0, n_part = 0;
 int   n_dbg [N_DBG];
 int   n_get = 0;
+int   n_drained = 0;
 bit   check_rate = 0;    // the next run's bursts must go in at one beat a cycle
 // Input rate: W beats taken between the first and the last; the cycle each
 // burst's first beat was taken
@@ -439,6 +445,8 @@ always @(posedge aclk) if (aresetn) begin
     n_full      += cnt_rdma_full;
     n_part      += cnt_rdma_flush + cnt_rdma_cut;
     n_get       += cnt_get;
+    n_drained   += cnt_drain;
+    `CHECK(!(win_drain && (m_net_tvalid || (wr_valid && wr_req.strm == STRM_RDMA))), "rdma output while draining")
     for (int i = 0; i < N_DBG; i++) n_dbg[i] += cnt_dbg[i];
     // a W beat that waits is counted under exactly one reason
     `CHECK(dut.w_wait == (cnt_dbg[7:3] != 0) && $onehot0(cnt_dbg[7:3]),
@@ -866,6 +874,41 @@ task automatic rate(input string name, input int p, input int l, input real want
     pace = 0;
 endtask
 
+// Drain: a stack that never acks again (the window shut for good). 1024
+// beats on the rdma window = 16 full packets, more than the data FIFO and the
+// W buffer hold, so the bus stalls - the host's posted writes would wait
+// forever - until the route has been stuck DRAIN cycles; then every burst is
+// answered, the 16 packets are dropped and counted, nothing reaches sq_wr or
+// the stack, and win_drain stays. The local route lands as before (a normal
+// run behind it, the window open again: the drain stays until reset).
+task automatic drain_test();
+    int nb;
+    longint t0, took;
+    reqs.delete(); net_beats.delete(); net_last.delete();
+    n_drained = 0; b_seen = 0; b_expect_id = 0;
+    win_shut = 1;
+    add_run(W2 + 64'h8_0000, 1024, 4);
+    nb = bursts.size();
+    foreach (bursts[k]) begin aw_q.push_back(k); w_q.push_back(k); end
+    t0 = cyc;
+    while (b_seen != nb && cyc - t0 < 10*DRAIN) @(posedge aclk);
+    took = cyc - t0;
+    `CHECK(b_seen == nb, $sformatf("drain: %0d of %0d bursts answered after %0d cycles", b_seen, nb, took))
+    `CHECK(took > DRAIN, $sformatf("drain: all bursts answered in %0d cycles, the bus never waited for the drain", took))
+    `CHECK(win_drain, "drain: not draining")
+    t0 = cyc;
+    while (!(dut_ost == 3'd0 && dut.pq_empty && !dut.pk_open) && cyc - t0 < 1000) @(posedge aclk);
+    repeat (20) @(posedge aclk);
+    `CHECK(n_drained == 1024 / PKT_BEATS, $sformatf("drain: %0d rdma packets dropped, expected %0d", n_drained, 1024 / PKT_BEATS))
+    `CHECK(reqs.size() == 0 && net_beats.size() == 0, $sformatf("drain: %0d requests, %0d net beats out", reqs.size(), net_beats.size()))
+    $display("drain: bus waited %0d cycles (DRAIN %0d), %0d packets dropped", took, DRAIN, n_drained);
+    bursts.delete();
+    win_shut = 0;
+    add_run(W1 + 64'hF000, 64, 4);
+    run("after the drain: local packets");
+    `CHECK(win_drain, "drain: cleared without a reset")
+endtask
+
 initial begin
     win_t w;
     repeat (10) @(posedge aclk);
@@ -908,6 +951,8 @@ initial begin
     rate("rate, AW with the first W, a drop inside", 1, 0, 4.0, 1);
     // W far ahead of its AW: the W buffer fills, the bus waits (no rate)
     rate("rate, AW 12 cycles after the last W", 2, 12, 0.0);
+    // last: the drain lasts until reset
+    drain_test();
 
     if (errors == 0) $display("TB PASS (tb_loom_ingress)");
     else             $display("TB FAIL (tb_loom_ingress): %0d errors", errors);

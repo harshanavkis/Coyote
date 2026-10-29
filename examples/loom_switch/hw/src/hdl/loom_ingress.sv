@@ -87,6 +87,28 @@ import lynxTypes::*;
  *
  * WINDOW. rdma packets and stores are posted only while win_ok (the ack
  * window); rdma_post pulses on each so the window can count them.
+ *
+ * DRAIN (2026-10-29). Without a way out, a RoCE stack that stops (it never
+ * recovers from a lost packet: no acks, so win_ok stays low; or sq_wr / the
+ * payload stream refused for good) holds the next rdma packet here, the data
+ * FIFO and the W buffer fill and wready stays low, i.e. the producer's posted
+ * PCIe writes to the uwin are never taken: the host's stores (or DMA writes)
+ * stall and the host has been reset with them (3 ranks at window 32, 10-28).
+ * So once the rdma route has been stuck for drain_cycles in a row, the
+ * ingress drains: every rdma packet, store and get from then on is taken
+ * from its queue and dropped (its payload beats consumed, nothing to sq_wr or
+ * the stack), win_drain stays high until the next reset and cnt_drain counts
+ * the dropped messages; local packets go on as before. A drained switch has
+ * lost data and must be set up again. drain_cycles (CSR DRAIN_CTL, reset 10 ms
+ * at 250 MHz; 0 = never drain) must be above any wait of a working stack
+ * (window waits are round trips of microseconds; a far landing stalled on a
+ * driver TLB miss took 5.7 ms) and below the host's PCIe completion timeout,
+ * which a read queued behind the held writes would hit (amy, rose: 65-210 ms;
+ * clara: the default 50 us - 50 ms). A
+ * packet already being sent when the stack stops loses tvalid mid-packet
+ * (the stack takes nothing more anyway). Not covered: a dropped get leaves
+ * its read slot waiting in loom_read (CPU loads of the window would then
+ * hit PCIe completion timeouts; loom_read needs its own timeout for that).
  */
 module loom_ingress #(
     parameter integer UWIN_BITS    = 27,
@@ -138,6 +160,8 @@ module loom_ingress #(
     // Ack window
     input  logic                        win_ok,
     output logic                        rdma_post,
+    output logic                        win_drain,      // the rdma route drains (see DRAIN), until reset
+    input  logic [31:0]                 drain_cycles,   // stuck this many cycles -> drain (0 = never)
 
     // Local payload out (axis_host_send[HOST_DEST])
     output logic [AXI_DATA_BITS-1:0]    m_host_tdata,
@@ -167,6 +191,7 @@ module loom_ingress #(
     output logic                        cnt_rdma_flush, // a partial rdma packet closed by the idle timer
     output logic                        cnt_rdma_cut,   // a partial rdma packet closed by a non-continuing write
     output logic                        cnt_get,        // a get request sent
+    output logic                        cnt_drain,      // an rdma packet, store or get dropped while draining
     output logic [N_DBG-1:0]            cnt_dbg         // debug pulses, listed at N_DBG
 );
 
@@ -564,12 +589,14 @@ typedef enum logic [2:0] { O_IDLE, O_REQ, O_HDR, O_DATA, O_STORE } ostate_t;
 ostate_t ostate;
 pkt_t    o;
 logic [BEAT_W-1:0] o_left;
+logic    drain;                       // see DRAIN; set below
 
 assign pq_pop = (ostate == O_IDLE) && !pq_empty;
-assign send_idle = (ostate == O_IDLE) && pq_empty && (!pk_route || win_ok);
+assign send_idle = (ostate == O_IDLE) && pq_empty && (!pk_route || win_ok || drain);
 wire   o_last = (o_left == BEAT_W'(1));
 wire   o_rdy  = o.route ? m_net_tready : m_host_tready;
-wire   o_beat = (ostate == O_DATA) && df_tvalid && o_rdy;
+wire   o_drop = drain && o.route;     // this rdma message is dropped, not sent
+wire   o_beat = (ostate == O_DATA) && df_tvalid && (o_rdy || o_drop);
 
 always_ff @(posedge aclk) begin
     if (!aresetn) ostate <= O_IDLE;
@@ -578,11 +605,11 @@ always_ff @(posedge aclk) begin
             o      <= pq_head;
             ostate <= O_REQ;
         end
-        O_REQ: if (wr_valid && wr_ready) begin
+        O_REQ: if ((wr_valid && wr_ready) || o_drop) begin
             o_left <= o.beats;
             ostate <= o.store ? (o.route ? O_HDR : O_STORE) : O_DATA;
         end
-        O_HDR:   if (m_net_tready) ostate <= O_IDLE;
+        O_HDR:   if (m_net_tready || o_drop) ostate <= O_IDLE;
         O_STORE: if (m_host_tready) ostate <= O_IDLE;
         O_DATA: if (o_beat) begin
             o_left <= o_left - 1'b1;
@@ -617,11 +644,28 @@ always_comb begin
         wr_req.vaddr  = o.va;
         wr_req.len    = o_bytes;
     end
-    wr_valid = (ostate == O_REQ) && (!o.route || win_ok);
+    wr_valid = (ostate == O_REQ) && (!o.route || (win_ok && !drain));
 end
 assign rdma_post    = wr_valid && wr_ready && o.route;
-assign cnt_win_wait = (ostate == O_REQ) && o.route && !win_ok;
+assign cnt_win_wait = (ostate == O_REQ) && o.route && !win_ok && !drain;
 assign cnt_req_wait = wr_valid && !wr_ready && o.route;
+
+// DRAIN: the rdma route has something to send and cannot, drain_cycles in a row
+logic [31:0] stuck_cyc;
+wire rdma_stuck = o.route && (((ostate == O_REQ) && !(wr_valid && wr_ready)) ||
+                              ((ostate == O_HDR) && !m_net_tready) ||
+                              ((ostate == O_DATA) && df_tvalid && !m_net_tready));
+always_ff @(posedge aclk) begin
+    if (!aresetn) begin
+        stuck_cyc <= '0;
+        drain     <= 1'b0;
+    end else begin
+        stuck_cyc <= (rdma_stuck && !drain) ? stuck_cyc + 1'b1 : '0;
+        if (drain_cycles != 32'd0 && stuck_cyc >= drain_cycles) drain <= 1'b1;
+    end
+end
+assign win_drain = drain;
+assign cnt_drain = o_drop && (((ostate == O_DATA) && o_beat && o_last) || (ostate == O_HDR));
 
 // Inline message (a store on the rdma route): lane 0 {zero, len 8, op};
 // lane 1 the word's remote reference; lane 2 its data. A get: op GET_REQ,
@@ -630,7 +674,7 @@ wire [63:0] hdr_q0 = {28'd0, 28'd8, o.get ? MSG_OP_GET_REQ : MSG_OP_WRITE_INLINE
 wire [63:0] hdr_q1 = {{(64-VADDR_BITS){1'b0}}, o.va};
 wire [63:0] hdr_q2 = o.data;
 
-assign df_tready = (ostate == O_DATA) && o_rdy;
+assign df_tready = (ostate == O_DATA) && (o_rdy || o_drop);
 
 always_comb begin
     m_host_tdata  = (ostate == O_STORE) ? {{(AXI_DATA_BITS-64){1'b0}}, o.data} : df_tdata;
@@ -641,14 +685,14 @@ always_comb begin
     m_net_tdata   = (ostate == O_HDR) ? {{(AXI_DATA_BITS-192){1'b0}}, hdr_q2, hdr_q1, hdr_q0} : df_tdata;
     m_net_tkeep   = '1;
     m_net_tlast   = (ostate == O_HDR) || ((ostate == O_DATA) && o_last);
-    m_net_tvalid  = (ostate == O_HDR) || ((ostate == O_DATA) && o.route && df_tvalid);
+    m_net_tvalid  = !drain && ((ostate == O_HDR) || ((ostate == O_DATA) && o.route && df_tvalid));
 end
 
 assign cnt_pkt_local = o_beat && o_last && !o.route;
-assign cnt_pkt_rdma  = o_beat && o_last &&  o.route;
-assign cnt_store     = ((ostate == O_HDR) && o.store && !o.get && m_net_tready) ||
+assign cnt_pkt_rdma  = o_beat && o_last &&  o.route && !drain;
+assign cnt_store     = ((ostate == O_HDR) && o.store && !o.get && m_net_tready && !drain) ||
                        ((ostate == O_STORE) && m_host_tready);
-assign cnt_get       = (ostate == O_HDR) && o.get && m_net_tready;
+assign cnt_get       = (ostate == O_HDR) && o.get && m_net_tready && !drain;
 
 // ---------------------------------------------------------------------------
 // Debug pulses (bit meanings at N_DBG)
