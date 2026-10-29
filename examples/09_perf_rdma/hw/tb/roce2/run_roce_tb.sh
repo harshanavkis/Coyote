@@ -24,7 +24,7 @@ W=${WORK:-work}
 mkdir -p $W && cd $W
 GLUE="$H/common/queues/fifo.sv $H/common/queues/queue_meta.sv $H/common/queues/meta_queue.sv $H/common/queues/queue_stream.sv
       $H/common/ram/sp_ram_nc.sv $H/network/rdma/buffer_fifo.sv $ICRC $H/network/rdma/read_request_trimmer.sv
-      $H/network/rdma/ack_gap_enforcer.sv $H/network/rdma/rdma_flow.sv $H/network/rdma/rdma_mux_retrans.sv
+      $H/network/rdma/ack_gap_enforcer.sv ${FLOW:-$H/network/rdma/rdma_flow.sv} $H/network/rdma/rdma_mux_retrans.sv
       $H/network/rdma/roce_stack.sv"
 IPS="$IP/axis_data_fifo_512_cc_tx/axis_data_fifo_512_cc_tx_sim_netlist.v $IP/axis_data_fifo_512/axis_data_fifo_512_sim_netlist.v
      $(ls $IP/axis_data_fifo_meta_*/axis_data_fifo_meta_*_sim_netlist.v)"
@@ -38,5 +38,5 @@ GEN=""; for kv in "$@"; do GEN="$GEN -generic_top $kv"; done
 xelab -debug typical -timescale 1ns/1ps -L unisims_ver -L unimacro_ver -L secureip $GEN tb_roce_two_node glbl -s sim > xelab.log 2>&1 \
     || { grep -E 'ERROR' xelab.log | head -20; echo "ELAB FAILED (see $(pwd)/xelab.log)"; exit 1; }
 xsim sim -tclbatch ${XTCL:-../dump_state.tcl} > xsim.log 2>&1   # XTCL: another batch script (2026-10-28: vcd_fifo.tcl)
-grep -E 'progress|probes|retrans |counters|RATE|WIN |LAT |STALL|check:|DATA WRONG|set up|POWERUP|TB |DEADLOCK|deadlock|unexpected|FIFO |state ' xsim.log | head -200
+grep -E 'icrc in|progress|probes|retrans |counters|RATE|WIN |LAT |STALL|check:|DATA WRONG|set up|POWERUP|TB |DEADLOCK|deadlock|unexpected|FIFO |state ' xsim.log | head -200
 grep -q 'TB PASS' xsim.log && echo "PASS" || echo "NOT PASS (see $(pwd)/xsim.log)"

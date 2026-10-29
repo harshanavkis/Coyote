@@ -39,6 +39,8 @@ module roce_node #(
     parameter bit          VERBOSE = 1,       // per-packet / per-ACK / trace prints (0: rate runs, much faster)
     parameter bit          PEER_SEND = 1,     // the other node sends (for the receive-side probe window)
     parameter int          LANDSTALL_PCT = 0, // 2026-10-28: the host refuses a landing beat / request at random in this % of cycles
+    parameter int          LANDBURST = 0,     // 2026-10-29: and refuses everything LANDBURST cycles in a row every LANDPERIOD
+    parameter int          LANDPERIOD = 0,    //   cycles (a host write stall of microseconds; 0 = none)
     parameter int          LSEED = 1
 ) (
     input  logic   nclk,
@@ -203,11 +205,13 @@ module roce_node #(
 
     // ---- host sinks: always ready; every landed byte is checked against the peer's payload for its address ----
     assign rd_req.ready = 1; assign ack.ready = 1;
-    logic [31:0] lrng = 32'h85ebca6b ^ LSEED; logic land_rdy = 1;
+    logic [31:0] lrng = 32'h85ebca6b ^ LSEED; logic land_rdy = 1; int lcyc = 0;
     always @(posedge nclk) begin
         #1;
         lrng = lrng ^ (lrng << 13); lrng = lrng ^ (lrng >> 17); lrng = lrng ^ (lrng << 5);
-        land_rdy <= !(LANDSTALL_PCT > 0 && (lrng % 100) < LANDSTALL_PCT);
+        lcyc = lcyc + 1;
+        land_rdy <= !(LANDSTALL_PCT > 0 && (lrng % 100) < LANDSTALL_PCT) &&
+                    !(LANDBURST > 0 && LANDPERIOD > 0 && (lcyc + ID * (LANDPERIOD / 2)) % LANDPERIOD < LANDBURST);
     end
     assign wr_req.ready = land_rdy; assign axis_wr.tready = land_rdy;
     initial begin n_acks = 0; n_landed = 0; n_wr_bytes = 0; n_bad = 0; end
@@ -374,7 +378,26 @@ module roce_node #(
         $display("PSNCHK node %0d t=%0t op %02h psn %06h epsn %06h verdict %0d", ID, $time, inst_roce.m_axis_dbg_1.data[7:0],
                  inst_roce.m_axis_dbg_1.data[55:32], inst_roce.m_axis_dbg_1.data[87:64], inst_roce.m_axis_dbg_1.data[103:96]);
 
+    // 2026-10-29: packets back to back at icrc's input: a packet's first beat in the cycle right after a last beat that
+    // ended in 40 / 44 / 56 B. The old icrc.sv (perf_rdma-w32) then masks the next packet's first word wrongly (its ICRC
+    // is wrong: icrc_eq_tb, GAP 0); icrc_fast.sv decides it from the input side. Counted per tail size.
+    int ic_tails[3] = '{0, 0, 0}, ic_b2b[3] = '{0, 0, 0};
+    int ic_last_cyc = -10, ic_last_keep = 0;
+    bit ic_first = 1;
+    always @(negedge nclk) if (inst_roce.trimmer_to_icrc.tvalid && inst_roce.trimmer_to_icrc.tready) begin
+        automatic int k = $countones(inst_roce.trimmer_to_icrc.tkeep);
+        if (ic_first && ic_last_cyc == cyc_n - 1)
+            if (ic_last_keep == 40) ic_b2b[0]++; else if (ic_last_keep == 44) ic_b2b[1]++; else if (ic_last_keep == 56) ic_b2b[2]++;
+        if (inst_roce.trimmer_to_icrc.tlast) begin
+            ic_last_cyc = cyc_n; ic_last_keep = k;
+            if (k == 40) ic_tails[0]++; else if (k == 44) ic_tails[1]++; else if (k == 56) ic_tails[2]++;
+        end
+        ic_first = inst_roce.trimmer_to_icrc.tlast;
+    end
+
     task automatic print_probes();
+        $display("    icrc in %s: packets ending in 40 / 44 / 56 B: %0d / %0d / %0d, the next packet back to back (no gap): %0d / %0d / %0d",
+                 ID ? "B" : "A", ic_tails[0], ic_tails[1], ic_tails[2], ic_b2b[0], ic_b2b[1], ic_b2b[2]);
         $display("    retrans %s: ack updates written %0d read %0d, init records written %0d consumed %0d, inserts %0d, rx retrans req %0d, timer %0d, rt_state %0d, exh state %0d consumeReadInit %0d",
                  ID ? "B" : "A", r_upd_w, r_upd_r, r_init_w, r_init_r, r_ins, r_rxreq, r_timer,
                  inst_roce.rocev2_inst.inst.process_retransmissions_0_U0.rt_state,
@@ -556,7 +579,8 @@ module roce_link #(
     output int   forced,
     output logic stalled,
     output int   tx_pkts,
-    output int   rx_pkts
+    output int   rx_pkts,
+    output int   rxq_max          // 2026-10-29: the most beats the input FIFO held
 );
     typedef struct { logic [511:0] d; logic [63:0] k; logic l; longint t; } beat_t;
     beat_t wire_q[$], rx_q[$], tx_q[$];
@@ -572,7 +596,7 @@ module roce_link #(
     assign m_rx.tdata = ov ? ob.d : '0;
     assign m_rx.tkeep = ov ? ob.k : '0;
     assign m_rx.tlast = ov ? ob.l : 1'b0;
-    initial begin drops = 0; forced = 0; stalled = 0; tx_pkts = 0; rx_pkts = 0; end
+    initial begin drops = 0; forced = 0; stalled = 0; tx_pkts = 0; rx_pkts = 0; rxq_max = 0; end
     int n_data = 0;
     bit forced_pkt = 0;
     bit tx_hs = 0, rx_hs = 0, rx_wait = 0; beat_t tx_b;
@@ -605,7 +629,7 @@ module roce_link #(
                 dropping = force_drop || rx_q.size() + 66 > RXQ;
             end
             if (dropping) begin if (b.l && !forced_pkt) drops <= drops + 1; end
-            else rx_q.push_back(b);
+            else begin rx_q.push_back(b); if (rx_q.size() > rxq_max) rxq_max <= rx_q.size(); end
             in_pkt = !b.l;
         end
         if (rx_hs) begin if (ob.l) rx_pkts <= rx_pkts + 1; ov <= 0; end
@@ -616,11 +640,14 @@ module roce_link #(
 endmodule
 
 module tb_roce_two_node;
-    parameter int NQ = 2, NWR = 2, WR_BYTES = 1 << 20, DELAY = 500, STALL_CYC = 20000, TXBUF = 128, MEM_BITS = 64, FLAG_BYTES = 8, CORRUPT_BEAT = -1;
+    // NWR_B (2026-10-29): node B's rounds (B's stream ends first when < NWR)
+    parameter int NQ = 2, NWR = 2, NWR_B = NWR, WR_BYTES = 1 << 20, DELAY = 500, STALL_CYC = 20000, TXBUF = 128, MEM_BITS = 64, FLAG_BYTES = 8, CORRUPT_BEAT = -1;
     parameter bit VERBOSE = 1;
     parameter int DROP_FIRST = 0, DROP_EVERY = 0, MAX_DROPS = 0;
     parameter int TXSTALL_PCT = 0, SEED = 1;   // 2026-10-28: random transmit back-pressure (roce_link)
+    parameter int RXQ = 512;                   // 2026-10-29: the receivers' input FIFO in beats (the card's rx_crossing: 2048)
     parameter int LANDSTALL_PCT = 0;           // 2026-10-28: random landing back-pressure (roce_node host)
+    parameter int LANDBURST = 0, LANDPERIOD = 0;   // 2026-10-29: landing stalls of LANDBURST cycles every LANDPERIOD (roce_node host)
     parameter bit SEND_A = 1, SEND_B = 1;
     parameter longint TIMEOUT = 64'd300000;
     logic nclk = 0, nresetn = 0;
@@ -630,16 +657,16 @@ module tb_roce_two_node;
     AXI4S #(.AXI4S_DATA_BITS(AXI_NET_BITS)) a_tx (.aclk(nclk), .aresetn(nresetn)), a_rx (.aclk(nclk), .aresetn(nresetn));
     AXI4S #(.AXI4S_DATA_BITS(AXI_NET_BITS)) b_tx (.aclk(nclk), .aresetn(nresetn)), b_rx (.aclk(nclk), .aresetn(nresetn));
     logic sa, sb, st_ab, st_ba;
-    int pa, pb, ka, kb, la, lb, ya, yb, xa, xb, ma, mb, d_ab, d_ba, f_ab, f_ba, t_ab, r_ab, t_ba, r_ba;
+    int pa, pb, ka, kb, la, lb, ya, yb, xa, xb, ma, mb, d_ab, d_ba, f_ab, f_ba, t_ab, r_ab, t_ba, r_ba, q_ab, q_ba;
 
-    roce_node #(.ID(0), .LIP(32'h0A0B0B0A), .RIP(32'h0C0D0D0C), .NQ(NQ), .NWR(NWR), .WR_BYTES(WR_BYTES), .SEND(SEND_A), .MEM_BITS(MEM_BITS), .FLAG_BYTES(FLAG_BYTES), .CORRUPT_BEAT(-1), .VERBOSE(VERBOSE), .PEER_SEND(SEND_B), .LANDSTALL_PCT(LANDSTALL_PCT), .LSEED(SEED * 31 + 5))
+    roce_node #(.ID(0), .LIP(32'h0A0B0B0A), .RIP(32'h0C0D0D0C), .NQ(NQ), .NWR(NWR), .WR_BYTES(WR_BYTES), .SEND(SEND_A), .MEM_BITS(MEM_BITS), .FLAG_BYTES(FLAG_BYTES), .CORRUPT_BEAT(-1), .VERBOSE(VERBOSE), .PEER_SEND(SEND_B), .LANDSTALL_PCT(LANDSTALL_PCT), .LANDBURST(LANDBURST), .LANDPERIOD(LANDPERIOD), .LSEED(SEED * 31 + 5))
         na (.nclk(nclk), .nresetn(nresetn), .m_tx(a_tx), .s_rx(a_rx), .setup_done(sa), .n_posted(pa), .n_acks(ka), .n_landed(la), .n_wr_bytes(ya), .n_bad(xa), .n_memrd(ma));
-    roce_node #(.ID(1), .LIP(32'h0C0D0D0C), .RIP(32'h0A0B0B0A), .NQ(NQ), .NWR(NWR), .WR_BYTES(WR_BYTES), .SEND(SEND_B), .MEM_BITS(MEM_BITS), .FLAG_BYTES(FLAG_BYTES), .CORRUPT_BEAT(CORRUPT_BEAT), .VERBOSE(VERBOSE), .PEER_SEND(SEND_A), .LANDSTALL_PCT(LANDSTALL_PCT), .LSEED(SEED * 131 + 9))
+    roce_node #(.ID(1), .LIP(32'h0C0D0D0C), .RIP(32'h0A0B0B0A), .NQ(NQ), .NWR(NWR_B), .WR_BYTES(WR_BYTES), .SEND(SEND_B), .MEM_BITS(MEM_BITS), .FLAG_BYTES(FLAG_BYTES), .CORRUPT_BEAT(CORRUPT_BEAT), .VERBOSE(VERBOSE), .PEER_SEND(SEND_A), .LANDSTALL_PCT(LANDSTALL_PCT), .LANDBURST(LANDBURST), .LANDPERIOD(LANDPERIOD), .LSEED(SEED * 131 + 9))
         nb (.nclk(nclk), .nresetn(nresetn), .m_tx(b_tx), .s_rx(b_rx), .setup_done(sb), .n_posted(pb), .n_acks(kb), .n_landed(lb), .n_wr_bytes(yb), .n_bad(xb), .n_memrd(mb));
-    roce_link #(.DELAY(DELAY), .STALL_CYC(STALL_CYC), .TXBUF(TXBUF), .DROP_FIRST(DROP_FIRST), .DROP_EVERY(DROP_EVERY), .MAX_DROPS(MAX_DROPS), .TXSTALL_PCT(TXSTALL_PCT), .SEED(SEED))
-        l_ab (.nclk(nclk), .nresetn(nresetn), .s_tx(a_tx), .m_rx(b_rx), .drops(d_ab), .forced(f_ab), .stalled(st_ab), .tx_pkts(t_ab), .rx_pkts(r_ab));
-    roce_link #(.DELAY(DELAY), .STALL_CYC(STALL_CYC), .TXBUF(TXBUF), .DROP_FIRST(DROP_FIRST), .DROP_EVERY(DROP_EVERY), .MAX_DROPS(MAX_DROPS), .TXSTALL_PCT(TXSTALL_PCT), .SEED(SEED * 7919 + 1))
-        l_ba (.nclk(nclk), .nresetn(nresetn), .s_tx(b_tx), .m_rx(a_rx), .drops(d_ba), .forced(f_ba), .stalled(st_ba), .tx_pkts(t_ba), .rx_pkts(r_ba));
+    roce_link #(.DELAY(DELAY), .RXQ(RXQ), .STALL_CYC(STALL_CYC), .TXBUF(TXBUF), .DROP_FIRST(DROP_FIRST), .DROP_EVERY(DROP_EVERY), .MAX_DROPS(MAX_DROPS), .TXSTALL_PCT(TXSTALL_PCT), .SEED(SEED))
+        l_ab (.nclk(nclk), .nresetn(nresetn), .s_tx(a_tx), .m_rx(b_rx), .drops(d_ab), .forced(f_ab), .stalled(st_ab), .tx_pkts(t_ab), .rx_pkts(r_ab), .rxq_max(q_ab));
+    roce_link #(.DELAY(DELAY), .RXQ(RXQ), .STALL_CYC(STALL_CYC), .TXBUF(TXBUF), .DROP_FIRST(DROP_FIRST), .DROP_EVERY(DROP_EVERY), .MAX_DROPS(MAX_DROPS), .TXSTALL_PCT(TXSTALL_PCT), .SEED(SEED * 7919 + 1))
+        l_ba (.nclk(nclk), .nresetn(nresetn), .s_tx(b_tx), .m_rx(a_rx), .drops(d_ba), .forced(f_ba), .stalled(st_ba), .tx_pkts(t_ba), .rx_pkts(r_ba), .rxq_max(q_ba));
 
     // rdma_flow's window at node A: requests it passed to the stack minus the acknowledgements that freed a slot
     int ost = 0, ost_max = 0;
@@ -650,12 +677,15 @@ module tb_roce_two_node;
     end
 
     localparam int PKTS = (WR_BYTES + PMTU_BYTES - 1) / PMTU_BYTES;
-    localparam int WRS = NWR * NQ * (1 + (FLAG_BYTES > 0));        // data + flag WRs per sending node
-    localparam int LANDS = NWR * NQ * (PKTS + (FLAG_BYTES > 0));   // landing writes per receiving node
+    localparam int WRS = NWR * NQ * (1 + (FLAG_BYTES > 0));        // data + flag WRs per sending node (node A)
+    localparam int LANDS = NWR * NQ * (PKTS + (FLAG_BYTES > 0));   // landing writes per receiving node (node B)
+    localparam int WRS_B = NWR_B * NQ * (1 + (FLAG_BYTES > 0));    // node B's
+    localparam int LANDS_B = NWR_B * NQ * (PKTS + (FLAG_BYTES > 0));   // node A's
     longint cyc = 0;
     task automatic report(string why);
         $display("[%0t] %s | cycle %0d | A: posted %0d acks %0d landed %0d (%0d B) | B: posted %0d acks %0d landed %0d (%0d B) | pkts A->B sent %0d taken %0d, B->A sent %0d taken %0d | drops A->B %0d B->A %0d | stall A->B %0d B->A %0d",
                  $time, why, cyc, pa, ka, la, ya, pb, kb, lb, yb, t_ab, r_ab, t_ba, r_ba, d_ab, d_ba, st_ab, st_ba);
+        $display("    input FIFO peak (beats, of RXQ %0d): A->B %0d, B->A %0d", RXQ, q_ab, q_ba);
         $display("    check: wrong landings A %0d B %0d | forced drops A->B %0d B->A %0d | retransmission-buffer reads A %0d B %0d | A outstanding max %0d (window %0d) | MEM_BITS %0d",
                  xa, xb, f_ab, f_ba, ma, mb, ost_max, RDMA_N_WR_OUTSTANDING, MEM_BITS);
         na.print_probes();
@@ -668,7 +698,7 @@ module tb_roce_two_node;
         if (cyc % 50000 == 0 && cyc) report("progress");
         if (st_ab || st_ba) begin report("TB FAIL: receive stall"); $stop; end
         if ((d_ab || d_ba) && !$isunknown(d_ab)) begin end
-        if ((!SEND_A || ka == WRS) && (!SEND_B || kb == WRS) && (!SEND_A || lb == LANDS) && (!SEND_B || la == LANDS) && sa && sb && cyc > 1000) begin
+        if ((!SEND_A || ka == WRS) && (!SEND_B || kb == WRS_B) && (!SEND_A || lb == LANDS) && (!SEND_B || la == LANDS_B) && sa && sb && cyc > 1000) begin
             if (xa || xb) report("TB FAIL: data"); else if (d_ab || d_ba) report("TB DONE with drops"); else report("TB PASS");
             $finish;
         end
