@@ -32,6 +32,8 @@ module roce_node3 #(
     parameter bit          VERBOSE = 1,       // per-packet / per-ACK / trace prints (0: rate runs, much faster)
     parameter bit          PEER_SEND = 1,     // the other node sends (for the receive-side probe window)
     parameter int          LANDSTALL_PCT = 0, // 2026-10-28: the host refuses a landing beat / request at random in this % of cycles
+    parameter int          LANDBURST = 0,     // 2026-10-29: and refuses everything LANDBURST cycles in a row every LANDPERIOD
+    parameter int          LANDPERIOD = 0,    //   cycles (a host write stall of microseconds; 0 = none)
     parameter int          LSEED = 1
 ) (
     input  logic   nclk,
@@ -209,11 +211,13 @@ module roce_node3 #(
 
     // ---- host sinks: always ready; every landed byte is checked against the peer's payload for its address ----
     assign rd_req.ready = 1; assign ack.ready = 1;
-    logic [31:0] lrng = 32'h85ebca6b ^ LSEED; logic land_rdy = 1;
+    logic [31:0] lrng = 32'h85ebca6b ^ LSEED; logic land_rdy = 1; int lcyc = 0;
     always @(posedge nclk) begin
         #1;
         lrng = lrng ^ (lrng << 13); lrng = lrng ^ (lrng >> 17); lrng = lrng ^ (lrng << 5);
-        land_rdy <= !(LANDSTALL_PCT > 0 && (lrng % 100) < LANDSTALL_PCT);
+        lcyc = lcyc + 1;
+        land_rdy <= !(LANDSTALL_PCT > 0 && (lrng % 100) < LANDSTALL_PCT) &&
+                    !(LANDBURST > 0 && LANDPERIOD > 0 && (lcyc + ID * (LANDPERIOD / 3)) % LANDPERIOD < LANDBURST);
     end
     assign wr_req.ready = land_rdy; assign axis_wr.tready = land_rdy;
     initial begin n_acks = 0; n_landed = 0; n_wr_bytes = 0; n_bad = 0; end
@@ -567,7 +571,8 @@ module sw3 #(
     output int   sw_max[3],         // most beats an egress queue held
     output logic stalled[3],        // a node's input refused for STALL_CYC cycles in a row
     output int   tx_pkts[3],
-    output int   rx_pkts[3]
+    output int   rx_pkts[3],
+    output int   rq_max[3]          // 2026-10-29: the most beats a node's input FIFO held
 );
     // beats packed as {last, keep, data} (xsim lost the top 32 data bits of a struct beat in an array of queues)
     typedef logic [576:0] bw_t;
@@ -588,7 +593,7 @@ module sw3 #(
         automatic logic [31:0] ip = {d[8*16 +: 8], d[8*17 +: 8], d[8*18 +: 8], d[8*19 +: 8]};
         return ip == IP0 ? 0 : ip == IP1 ? 1 : ip == IP2 ? 2 : -1;
     endfunction
-    initial for (int i = 0; i < 3; i++) begin sw_drops[i] = 0; nic_drops[i] = 0; sw_max[i] = 0; stalled[i] = 0; tx_pkts[i] = 0; rx_pkts[i] = 0; end
+    initial for (int i = 0; i < 3; i++) begin sw_drops[i] = 0; nic_drops[i] = 0; sw_max[i] = 0; stalled[i] = 0; tx_pkts[i] = 0; rx_pkts[i] = 0; rq_max[i] = 0; end
     bit tx_hs[3], rx_hs[3], rx_wait[3]; bw_t tb[3];
     int bad_route = 0;
     always @(negedge nclk) for (int i = 0; i < 3; i++) begin
@@ -624,7 +629,7 @@ module sw3 #(
                 b = ow[e].pop_front(); void'(owt[e].pop_front());
                 if (!in_pkt[e]) dropping[e] = rq[e].size() + 66 > RXQ;
                 if (dropping[e]) begin if (b[576]) nic_drops[e]++; end
-                else rq[e].push_back(b);
+                else begin rq[e].push_back(b); if (rq[e].size() > rq_max[e]) rq_max[e] = rq[e].size(); end
                 in_pkt[e] = !b[576];
             end
             if (rx_hs[e]) begin if (ob[e][576]) rx_pkts[e]++; o_v[e] <= 0; end
@@ -638,6 +643,7 @@ endmodule
 module tb_roce_three_node;
     parameter int NWR = 20, WR_BYTES = 349568, DL = 250, STALL_CYC = 20000, TXBUF = 128, SWQ = 4096, RXQ = 512, MEM_BITS = 64;
     parameter int POSTGAP = 2000, JITTER = 0, SEED = 1, LANDSTALL_PCT = 0;
+    parameter int LANDBURST = 0, LANDPERIOD = 0;   // 2026-10-29: host landing stalls (roce_node3), the nodes a third of a period apart
     parameter bit VERBOSE = 0;
     parameter longint TIMEOUT = 64'd3000000;
     localparam int NQ = 2;
@@ -650,17 +656,17 @@ module tb_roce_three_node;
     AXI4S #(.AXI4S_DATA_BITS(AXI_NET_BITS)) x1 (.aclk(nclk), .aresetn(nresetn)), y1 (.aclk(nclk), .aresetn(nresetn));
     AXI4S #(.AXI4S_DATA_BITS(AXI_NET_BITS)) x2 (.aclk(nclk), .aresetn(nresetn)), y2 (.aclk(nclk), .aresetn(nresetn));
     logic s[3]; int p[3], k[3], l[3], y[3], x[3], m[3];
-    int sw_drops[3], nic_drops[3], sw_max[3], tx_pkts[3], rx_pkts[3]; logic stalled[3];
+    int sw_drops[3], nic_drops[3], sw_max[3], tx_pkts[3], rx_pkts[3], rq_max[3]; logic stalled[3];
 
-    roce_node3 #(.ID(0), .IP0(IP0), .IP1(IP1), .IP2(IP2), .NQ(NQ), .NWR(NWR), .WR_BYTES(WR_BYTES), .POSTGAP(POSTGAP), .JITTER(JITTER), .MEM_BITS(MEM_BITS), .FLAG_BYTES(0), .VERBOSE(VERBOSE), .LANDSTALL_PCT(LANDSTALL_PCT), .LSEED(SEED * 31 + 5))
+    roce_node3 #(.ID(0), .IP0(IP0), .IP1(IP1), .IP2(IP2), .NQ(NQ), .NWR(NWR), .WR_BYTES(WR_BYTES), .POSTGAP(POSTGAP), .JITTER(JITTER), .MEM_BITS(MEM_BITS), .FLAG_BYTES(0), .VERBOSE(VERBOSE), .LANDSTALL_PCT(LANDSTALL_PCT), .LANDBURST(LANDBURST), .LANDPERIOD(LANDPERIOD), .LSEED(SEED * 31 + 5))
         n0 (.nclk(nclk), .nresetn(nresetn), .m_tx(x0), .s_rx(y0), .setup_done(s[0]), .n_posted(p[0]), .n_acks(k[0]), .n_landed(l[0]), .n_wr_bytes(y[0]), .n_bad(x[0]), .n_memrd(m[0]));
-    roce_node3 #(.ID(1), .IP0(IP0), .IP1(IP1), .IP2(IP2), .NQ(NQ), .NWR(NWR), .WR_BYTES(WR_BYTES), .POSTGAP(POSTGAP), .JITTER(JITTER), .MEM_BITS(MEM_BITS), .FLAG_BYTES(0), .VERBOSE(VERBOSE), .LANDSTALL_PCT(LANDSTALL_PCT), .LSEED(SEED * 131 + 9))
+    roce_node3 #(.ID(1), .IP0(IP0), .IP1(IP1), .IP2(IP2), .NQ(NQ), .NWR(NWR), .WR_BYTES(WR_BYTES), .POSTGAP(POSTGAP), .JITTER(JITTER), .MEM_BITS(MEM_BITS), .FLAG_BYTES(0), .VERBOSE(VERBOSE), .LANDSTALL_PCT(LANDSTALL_PCT), .LANDBURST(LANDBURST), .LANDPERIOD(LANDPERIOD), .LSEED(SEED * 131 + 9))
         n1 (.nclk(nclk), .nresetn(nresetn), .m_tx(x1), .s_rx(y1), .setup_done(s[1]), .n_posted(p[1]), .n_acks(k[1]), .n_landed(l[1]), .n_wr_bytes(y[1]), .n_bad(x[1]), .n_memrd(m[1]));
-    roce_node3 #(.ID(2), .IP0(IP0), .IP1(IP1), .IP2(IP2), .NQ(NQ), .NWR(NWR), .WR_BYTES(WR_BYTES), .POSTGAP(POSTGAP), .JITTER(JITTER), .MEM_BITS(MEM_BITS), .FLAG_BYTES(0), .VERBOSE(VERBOSE), .LANDSTALL_PCT(LANDSTALL_PCT), .LSEED(SEED * 257 + 3))
+    roce_node3 #(.ID(2), .IP0(IP0), .IP1(IP1), .IP2(IP2), .NQ(NQ), .NWR(NWR), .WR_BYTES(WR_BYTES), .POSTGAP(POSTGAP), .JITTER(JITTER), .MEM_BITS(MEM_BITS), .FLAG_BYTES(0), .VERBOSE(VERBOSE), .LANDSTALL_PCT(LANDSTALL_PCT), .LANDBURST(LANDBURST), .LANDPERIOD(LANDPERIOD), .LSEED(SEED * 257 + 3))
         n2 (.nclk(nclk), .nresetn(nresetn), .m_tx(x2), .s_rx(y2), .setup_done(s[2]), .n_posted(p[2]), .n_acks(k[2]), .n_landed(l[2]), .n_wr_bytes(y[2]), .n_bad(x[2]), .n_memrd(m[2]));
     sw3 #(.DL(DL), .TXBUF(TXBUF), .SWQ(SWQ), .RXQ(RXQ), .STALL_CYC(STALL_CYC), .IP0(IP0), .IP1(IP1), .IP2(IP2))
         sw (.nclk(nclk), .nresetn(nresetn), .t0(x0), .t1(x1), .t2(x2), .r0(y0), .r1(y1), .r2(y2),
-            .sw_drops(sw_drops), .nic_drops(nic_drops), .sw_max(sw_max), .stalled(stalled), .tx_pkts(tx_pkts), .rx_pkts(rx_pkts));
+            .sw_drops(sw_drops), .nic_drops(nic_drops), .sw_max(sw_max), .stalled(stalled), .tx_pkts(tx_pkts), .rx_pkts(rx_pkts), .rq_max(rq_max));
 
     localparam int PKTS = (WR_BYTES + PMTU_BYTES - 1) / PMTU_BYTES;
     longint cyc = 0;
@@ -668,6 +674,7 @@ module tb_roce_three_node;
         $display("[%0t] %s | cycle %0d | steps posted %0d/%0d/%0d of %0d | sw drops %0d/%0d/%0d (egress max %0d/%0d/%0d beats of %0d) | nic drops %0d/%0d/%0d | input stalled %0d/%0d/%0d",
                  $time, why, cyc, n0.step, n1.step, n2.step, NWR, sw_drops[0], sw_drops[1], sw_drops[2], sw_max[0], sw_max[1], sw_max[2], SWQ,
                  nic_drops[0], nic_drops[1], nic_drops[2], stalled[0], stalled[1], stalled[2]);
+        $display("    input FIFO peak (beats, of RXQ %0d): node 0 %0d, node 1 %0d, node 2 %0d", RXQ, rq_max[0], rq_max[1], rq_max[2]);
         $display("    node 0: posted %0d acks %0d landed %0d from n1 %0d n2 %0d wrong %0d | tx pkts %0d rx pkts %0d", p[0], k[0], l[0], n0.from_n[1], n0.from_n[2], x[0], tx_pkts[0], rx_pkts[0]);
         $display("    node 1: posted %0d acks %0d landed %0d from n0 %0d n2 %0d wrong %0d | tx pkts %0d rx pkts %0d", p[1], k[1], l[1], n1.from_n[0], n1.from_n[2], x[1], tx_pkts[1], rx_pkts[1]);
         $display("    node 2: posted %0d acks %0d landed %0d from n0 %0d n1 %0d wrong %0d | tx pkts %0d rx pkts %0d", p[2], k[2], l[2], n2.from_n[0], n2.from_n[1], x[2], tx_pkts[2], rx_pkts[2]);

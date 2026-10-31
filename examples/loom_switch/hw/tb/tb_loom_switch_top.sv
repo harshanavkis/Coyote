@@ -1950,6 +1950,20 @@ initial begin
     end
     $display("ok   T38 a read that drops a stream does not hold back the next");
 
+    // --- T39 (2026-10-29): DRAIN_CTL (word 208) resets to 10 ms, is writable and reaches the ingress; the whole suite
+    // drained nothing (word 207 = cycles draining, 137 = rdma messages dropped while draining)
+    begin
+        logic [63:0] v;
+        csr_rd(208, v); `CHECK(v == 64'd2_500_000, $sformatf("T39: DRAIN_CTL reset %0d", v))
+        csr_wr(208, 64'd12345); csr_rd(208, v); `CHECK(v == 64'd12345, $sformatf("T39: DRAIN_CTL reads %0d", v))
+        `CHECK(inst_dut.inst_loom_ingress.drain_cycles == 32'd12345, "T39: the ingress does not see DRAIN_CTL")
+        csr_wr(208, 64'd2_500_000);
+        csr_rd(207, v); `CHECK(v == 64'd0, $sformatf("T39: %0d cycles draining", v))
+        csr_rd(137, v); `CHECK(v == 64'd0, $sformatf("T39: %0d messages dropped while draining", v))
+        `CHECK(!inst_dut.inst_loom_ingress.win_drain, "T39: draining")
+    end
+    $display("ok   T39 DRAIN_CTL: reset 10 ms, writable, at the ingress; nothing drained");
+
     if (errors == 0) $display("TB PASS (tb_loom_switch_top)");
     else             $display("TB FAIL (tb_loom_switch_top): %0d errors", errors);
     $finish;
