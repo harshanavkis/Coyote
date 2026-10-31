@@ -304,7 +304,7 @@ package lynxTypes;
     localparam integer RDMA_MODE_PARSE = 0;
     localparam integer RDMA_MODE_RAW = 1;
     localparam integer RDMA_WR_NET_THRS = 256; // beats
-    localparam integer RDMA_MEM_SHIFT = 27;
+    localparam integer RDMA_MEM_SHIFT = 0;   // 2026-10-30: was 27 = retransmission-buffer slot at bit 39+, beyond the U280 HBM port (ARADDR[32:0]): every slot aliased
 
     // Network TCP/IP
     localparam integer N_TCP_CHANNELS = 2;

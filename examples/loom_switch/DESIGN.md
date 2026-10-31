@@ -783,3 +783,33 @@ limit, the round trip in front of every 32 reads is.
   freeze), 4,096 / 8,192 PASS; 100 us stalls 2,048 FAIL, 4,096 / 8,192 / 65,536 PASS (peak 2,282); window 16 at 2,048 PASS
   (peak 631); window 32 with the 6-bit HLS: no wrong payloads (the hang after a loss remains: HLS D1/D2).
 - Not fixed: any other lost packet still freezes the stack (HLS D1/D2); the drain guard (22) keeps that from resetting hosts.
+  Fixed in 24.
+
+## 24. Retransmissions recover: HLS retransmitter F1-F6, retransmission buffer address (2026-10-30)
+
+- Why: after any lost packet the stack froze (23, HLS D1/D2). Two-node bench with forced drops: the retransmitter stayed in
+  RETRANS_1 when the tail lacked the NAKed PSN and in UPDATE_1 on an invalid entry; rx_exh_fsm waited for a record a NAK
+  never gets; a duplicate ACK released a head entry; one ACK released one entry although ACKs are cumulative (lost ACKs
+  left entries and WRs open); with Loom-style traffic (every 4 KiB packet its own WRITE_ONLY, 2 QPs) the retransmitter in
+  RETRANS_2 blocked on a full retrans2event while TX waited for it to take an insert (deadlock). Once retransmissions ran
+  on hardware (loom-switch-f6), retransmitted packets landed another packet's payload: rdma_mux_retrans addresses the
+  buffer as (vfid|pid|slot<<12) << RDMA_MEM_SHIFT (27), the slot at bit 39+, but the U280 HBM port takes ARADDR[32:0], so
+  every slot aliased to one address (the driver never sets rdma_offs).
+- Change: hw/services/network retransmitter.hpp, ib_transport_protocol.cpp: F1 RETRANS_1 tail without the NAKed PSN ->
+  MAIN; F2 invalid entry in UPDATE_0/1 -> release the lock, invalid record; F3 no record consumed for a NAK; F4 a duplicate
+  ACK (PSN before the head) releases nothing; F5 an ACK releases every entry up to its PSN, one record and one upstream ACK
+  each (UPDATE_2, ACK_MORE); F6 RETRANS_1/2 read the next entry only with room in retrans2event and take a waiting insert
+  when it is full. HLS: retransmitter II 1, 4.60 ns est. (4.14 before). RDMA_MEM_SHIFT 27 -> 0
+  (hw/templates/common/lynx_pkg_tmplt.txt): (vfid|pid|slot) x 4 KiB, <= 32 MiB on the buffer's own channel (axi_mem[0]).
+- TB (tb/roce2 run_retransfix*_20261029.sh, run_loomstyle_20261029.sh, run_f6_20261029.sh, run_m33_20261030.sh, MEM_BITS 33
+  = the HBM port): the unfixed core freezes at the first forced drop; F1-F6: 1-10 forced drops, 1-8 QPs, overflow with
+  lost ACKs all complete, 0 wrong landings, the lossless run cycle-identical to the unfixed core. MEM_BITS 33 with shift
+  27: 9,537 wrong landings; with 0: none.
+- Hardware (loom-switch-f6m, perf_rdma-f6m; ~/loom-experiments e5_ptdma/20261030_2324_incast2): two E810s sent 60 Gb/s
+  each to amy's FPGA port beside rose's U280 traffic, the switch dropped 607,541 frames toward amy; Loom ce_remote --bidir
+  16 MiB x 11 and RDMA rdma_mqp 8 QPs both ways completed, 0 wrong words, 57-174 k retransmissions per card, no freeze or
+  drain. Without loss: RDMA 8/16 QPs both ways at window 32 16/16 (bidir/20261030_1348_qpw32; perf_rdma-w32 froze 3/16);
+  Loom first-after-setup ag 16 MiB at window 32 and unpaced bidir 16 MiB 29/29, no host reset (e5_ptdma/*_lreset3).
+- Open: go-back-N collapses under heavy loss (0.04-0.10 GB/s with 120 Gb/s offered into 100); fresh packets interleave
+  with retransmitted ones and draw extra NAKs (efficiency). loom-switch-f6m post-route WNS -1.76 ns in the ctrl clock (the
+  meta table's per-entry written flags from config_rtl -reset all); perf_rdma-f6m -0.46 (static region only).
