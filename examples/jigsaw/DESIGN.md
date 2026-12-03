@@ -18,8 +18,9 @@ pairs. The device's own small writes (MSI messages, 4 B status words, the first 
 are lost.
 
 **C2. Read side effects.** PCIe performs a read of a non-prefetchable BAR exactly once and at its exact size,
-because a register may change state when it is read. Loom reads whole 64 B lines, merges consecutive reads into one
-request and reads ahead. This is correct for memory and wrong for registers. Read-ahead also assumes that nobody
+because a register may change state when it is read. Loom rounds every read up to whole 64 B lines and reads ahead
+in pages. Both read bytes that nobody asked for, which is harmless for memory and wrong for registers. (Merging
+consecutive reads into one request is harmless: every byte is still read once.) Read-ahead also assumes that nobody
 writes the window, so any write cancels it: a device that reads and writes at the same time reads at 1.04 GB/s, a
 device that only reads at 9.05 GB/s (1 MiB copies, measured).
 
@@ -57,14 +58,22 @@ set of special cases. The design below adds the missing rules once, as a transac
 
 ## 3. Design: a transaction layer with PCIe's rules
 
-Scope: windows and exports bound to a device BAR, and the memory the device writes into. Memory windows (bulk push,
-the collectives path) keep today's behaviour and performance.
+Scope: every window. The rules only add what PCIe requires, so traffic of whole lines (bulk push, the collectives
+path) keeps today's packets, read-ahead and performance; only partial lines, read sizes, ordering points and
+interrupts change.
 
-1. **One message format.** Writes of whole lines travel as today: RDMA writes of whole 64 B lines, one packet per
-   PMTU. Every other transaction is one message of two beats (128 B): a header beat {operation, target reference,
-   byte length, 64-bit byte mask, tag} and one data beat. The operations are a masked write, a read request (exact
-   address and length, at most 64 B), a read answer and an interrupt. Today's 8 B inline store and the line-sized
-   get request become cases of this message (the unification parked in `examples/loom` since 2026-09-04).
+1. **Exact bytes, one rule for every window.**
+   - Writes: the bytes written, and only those, in order. Consecutive full lines are gathered into packets of up to
+     4 KiB, as today. The gatherer already stops at anything that does not continue the packet, so a register
+     write, an MSI message or the partial first and last line of an unaligned DMA is never merged. Nothing needs a
+     separate rule for registers.
+   - Reads: a get fetches exactly the bytes asked for, not whole lines. Consecutive reads may still share one get.
+
+   On the wire both keep today's two shapes, told apart by the export index in the RETH, as today: a real export
+   index is a packet of whole lines to land there; a reserved index is a message for the switch. A write that
+   covers only part of a line becomes a message whose header beat carries the target reference and a 64-bit byte
+   mask, followed by the line (two beats). This generalizes today's 8 B inline store. The get request carries a
+   byte range instead of a number of lines, and its answer carries the requested bytes in whole beats.
 2. **One order per direction.** Each switch has one transmit sequencer. It numbers every outgoing transaction in the
    order in which the switch received it from PCIe: a write's address, a read's request, the device's read data.
    One queue pair per pair of switches keeps this order on the wire. The sequencer replaces the alternating arbiter
@@ -74,9 +83,10 @@ the collectives path) keep today's behaviour and performance.
    released only after every earlier posted write has been performed, that is, after the shell has reported the host
    write complete. While bulk writes without a completion are outstanding, the executor issues one fence write with a
    completion and waits for it. This one rule covers C3 and C4 at both switches.
-4. **Speculation follows the BAR.** For a prefetchable BAR, reads may be merged and read ahead, as today. For a
-   non-prefetchable BAR, every read is performed once, at its exact size. The attribute is taken from the device's
-   configuration space when the binding is set up, not set by hand.
+4. **Read-ahead is the one per-window switch.** Fetching pages before anyone reads them is the only thing a register
+   BAR forbids that rule 1 still allows. It is enabled per window (today one bit for the whole switch, `RD_CTL[8]`)
+   and set from the BAR's prefetchable bit in the device's configuration space when the binding is set up: on for
+   memory and prefetchable BARs, off for register BARs.
 5. **Interrupts are posted writes.** An MSI-X message is a masked write in the same order as the device's data, so
    it arrives after the data. The driver host's switch turns it into an eventfd signal (irqfd for a VM).
 
