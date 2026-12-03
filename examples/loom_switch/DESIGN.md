@@ -840,6 +840,10 @@ limit, the round trip in front of every 32 reads is.
   realigner with reads split at the far host's page and every 40 B), T52 (32 narrow loads in flight). tb_loom_ingress
   models masked writes (all 94 runs pass, backpressure found a double queue push, fixed). T43-T46 (ordering, C3/C4) still
   fail: the sequencer and executor are the next step.
+- RoCE (examples/09_perf_rdma tb/roce2 run_masked_20261203.sh, the m33 configuration of 24): the new shapes through the
+  real stack, each round a WR per QP then a "flag" WR per QP: 4 KiB packets + 128 B masked writes (2 QPs, 64 rounds),
+  192 B answers + 64 B get requests (2 QPs, 128 rounds), 4,032 B answers + 128 B (4 QPs, 5 forced drops each way, 184
+  retransmissions), 64 B + 128 B back to back (256 rounds): all landed, 0 wrong landings, no stall.
 - Open: timing of the realigner (a 1,024-bit byte shifter in loom_rd) and loom_mask_run's run search, to be checked in a
   build; on hardware, QDMA reads and writes shorter than 8 B and at unaligned addresses (jigsaw DESIGN.md U1) and the shape
   in which the bridge presents a CPU load (does arsize carry the load's size?).
