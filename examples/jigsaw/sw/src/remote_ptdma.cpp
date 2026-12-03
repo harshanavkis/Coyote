@@ -40,9 +40,14 @@
 #include <linux/vfio.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <cpuid.h>
+#include <linux/kvm.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <x86intrin.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -435,7 +440,10 @@ int run_selftest(const std::string &bdf, uint64_t ib) {
 //   1  entry -> IOVA of a word in rose's memory: per copy the word appears; the copy's data checked the moment it
 //      does ("interrupt ahead of data"); the eventfd stays 0
 //   2  entry -> IOVA in rose's uwin, no window programmed: the 4 B write reaches the switch (ingress counters)
-//   3  the kernel's entry back: one copy -> the eventfd counts 1
+//   3  entry -> the word again; a waiter thread (spin, or MONITORX/MWAITX) sees it, checks the data, signals an eventfd
+//      that is a KVM irqfd of a one-vCPU guest (MSI route: APIC 0, vector 0x40); the guest's handler counts it and
+//      exits to the host, which timestamps it: doorbell -> word seen -> guest handler, per copy
+//   4  the kernel's entry back: one copy -> the eventfd counts 1
 constexpr int      MSIX_BAR = 5;
 constexpr uint32_t IRQ_DATA = 0x1a5e0001;                // the value our entry writes
 struct MsixEntry { uint32_t lo, hi, data, ctrl; };
@@ -501,8 +509,176 @@ uint64_t eventfd_count(int efd, double wait_us) {        // what the host interr
     uint64_t n = 0;
     return ::read(efd, &n, 8) == 8 ? n : 0;
 }
+void pin(int cpu) {
+    cpu_set_t s; CPU_ZERO(&s); CPU_SET(cpu, &s);
+    pthread_setaffinity_np(pthread_self(), sizeof(s), &s);
+}
+
+// A one-vCPU KVM guest that takes interrupts: the stand-in for the VM. Real mode, x2APIC; IVT[0x40] = a handler that
+// counts the interrupt at 0x500, EOIs and exits to the host (OUT 0x11), so the host timestamps every interrupt the
+// guest takes. Assembled with GNU as (.code16):
+//   0x1000: movl $0x1b,%ecx; rdmsr; orl $0xc00,%eax; wrmsr               IA32_APIC_BASE: x2APIC on
+//           movl $0x80f,%ecx; movl $0x1ff,%eax; xorl %edx,%edx; wrmsr    spurious vector register: APIC on
+//           movw $0x10,%dx; outb %al,%dx; sti; 1: hlt; jmp 1b             ready; wait for interrupts
+//   0x1100: incl 0x500; movl $0x80b,%ecx; xorl %eax,%eax; xorl %edx,%edx; wrmsr (EOI); movw $0x11,%dx; outb %al,%dx; iret
+//   0x1200: iret                                                          spurious vector 0xff
+constexpr uint8_t G_START[] = {0x66, 0xb9, 0x1b, 0x00, 0x00, 0x00, 0x0f, 0x32, 0x66, 0x0d, 0x00, 0x0c, 0x00, 0x00,
+                               0x0f, 0x30, 0x66, 0xb9, 0x0f, 0x08, 0x00, 0x00, 0x66, 0xb8, 0xff, 0x01, 0x00, 0x00,
+                               0x66, 0x31, 0xd2, 0x0f, 0x30, 0xba, 0x10, 0x00, 0xee, 0xfb, 0xf4, 0xeb, 0xfd};
+constexpr uint8_t G_HANDLER[] = {0x66, 0xff, 0x06, 0x00, 0x05, 0x66, 0xb9, 0x0b, 0x08, 0x00, 0x00, 0x66, 0x31, 0xc0,
+                                 0x66, 0x31, 0xd2, 0x0f, 0x30, 0xba, 0x11, 0x00, 0xee, 0xcf};
+constexpr uint32_t G_VECTOR = 0x40, G_GSI = 24;
+void on_sigusr1(int) {}
+
+struct MiniVm {
+    int kvm = -1, vm = -1, vcpu = -1, irqfd = -1;
+    kvm_run *run = nullptr; size_t run_sz = 0;
+    uint8_t *mem = nullptr;
+    static constexpr size_t MEM = 0x10000;
+    std::atomic<uint64_t> taken{0};
+    std::atomic<bool> ready{false}, stop{false}, done{false};
+    std::vector<clk::time_point> t_taken;
+    std::thread th;
+
+    bool fail(const char *what) { printf("vm: %s: %s\n", what, strerror(errno)); return false; }
+    bool create(int efd, size_t max_irqs, int cpu) {
+        irqfd = efd;
+        if ((kvm = ::open("/dev/kvm", O_RDWR | O_CLOEXEC)) < 0) return fail("open /dev/kvm");
+        if ((vm = ioctl(kvm, KVM_CREATE_VM, 0)) < 0) return fail("KVM_CREATE_VM");
+        if (ioctl(vm, KVM_CREATE_IRQCHIP, 0)) return fail("KVM_CREATE_IRQCHIP");
+        mem = static_cast<uint8_t *>(mmap(nullptr, MEM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (mem == MAP_FAILED) { mem = nullptr; return fail("guest memory"); }
+        memcpy(mem + 0x1000, G_START, sizeof(G_START));
+        memcpy(mem + 0x1100, G_HANDLER, sizeof(G_HANDLER));
+        mem[0x1200] = 0xcf;
+        const uint16_t h = 0x1100, sp = 0x1200, z = 0;     // real-mode IVT: offset, segment
+        memcpy(mem + 4 * G_VECTOR, &h, 2); memcpy(mem + 4 * G_VECTOR + 2, &z, 2);
+        memcpy(mem + 4 * 0xff, &sp, 2);    memcpy(mem + 4 * 0xff + 2, &z, 2);
+        kvm_userspace_memory_region r{};
+        r.slot = 0; r.guest_phys_addr = 0; r.memory_size = MEM; r.userspace_addr = reinterpret_cast<uint64_t>(mem);
+        if (ioctl(vm, KVM_SET_USER_MEMORY_REGION, &r)) return fail("KVM_SET_USER_MEMORY_REGION");
+        if ((vcpu = ioctl(vm, KVM_CREATE_VCPU, 0)) < 0) return fail("KVM_CREATE_VCPU");
+        run_sz = size_t(ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0));
+        run = static_cast<kvm_run *>(mmap(nullptr, run_sz, PROT_READ | PROT_WRITE, MAP_SHARED, vcpu, 0));
+        if (run == MAP_FAILED) { run = nullptr; return fail("mmap kvm_run"); }
+        constexpr int NENT = 256;                           // CPUID as KVM supports it (x2APIC included)
+        std::vector<uint64_t> cb((sizeof(kvm_cpuid2) + NENT * sizeof(kvm_cpuid_entry2)) / 8 + 1, 0);
+        auto *cp = reinterpret_cast<kvm_cpuid2 *>(cb.data());
+        cp->nent = NENT;
+        if (ioctl(kvm, KVM_GET_SUPPORTED_CPUID, cp) || ioctl(vcpu, KVM_SET_CPUID2, cp)) return fail("CPUID");
+        kvm_sregs s{};
+        if (ioctl(vcpu, KVM_GET_SREGS, &s)) return fail("KVM_GET_SREGS");
+        for (kvm_segment *g : {&s.cs, &s.ds, &s.es, &s.ss, &s.fs, &s.gs}) { g->base = 0; g->selector = 0; }
+        if (ioctl(vcpu, KVM_SET_SREGS, &s)) return fail("KVM_SET_SREGS");
+        kvm_regs g{}; g.rip = 0x1000; g.rflags = 0x2; g.rsp = 0x8000;
+        if (ioctl(vcpu, KVM_SET_REGS, &g)) return fail("KVM_SET_REGS");
+        // MSI route as QEMU sets one up for a guest's MSI-X vector: GSI 24 -> APIC 0, vector 0x40, fixed, edge
+        std::vector<uint64_t> rb((sizeof(kvm_irq_routing) + sizeof(kvm_irq_routing_entry)) / 8 + 1, 0);
+        auto *rt = reinterpret_cast<kvm_irq_routing *>(rb.data());
+        rt->nr = 1;
+        rt->entries[0].gsi = G_GSI; rt->entries[0].type = KVM_IRQ_ROUTING_MSI;
+        rt->entries[0].u.msi.address_lo = 0xfee00000; rt->entries[0].u.msi.data = G_VECTOR;
+        if (ioctl(vm, KVM_SET_GSI_ROUTING, rt)) return fail("KVM_SET_GSI_ROUTING");
+        kvm_irqfd f{}; f.fd = uint32_t(efd); f.gsi = G_GSI;
+        if (ioctl(vm, KVM_IRQFD, &f)) return fail("KVM_IRQFD");
+        struct sigaction sa{}; sa.sa_handler = on_sigusr1; sigaction(SIGUSR1, &sa, nullptr);
+        t_taken.resize(max_irqs + 8);
+        th = std::thread([this, cpu] { pin(cpu); loop(); });
+        const auto a = clk::now();
+        while (!ready && !done && us(a, clk::now()) < 1e6) {}
+        if (!ready) { printf("vm: the guest did not start\n"); return false; }
+        return true;
+    }
+    void loop() {
+        for (;;) {
+            if (ioctl(vcpu, KVM_RUN, 0) < 0) {
+                if (errno == EINTR && !stop) continue;
+                if (!stop) printf("vm: KVM_RUN: %s\n", strerror(errno));
+                break;
+            }
+            const auto now = clk::now();
+            if (run->exit_reason == KVM_EXIT_IO && run->io.direction == KVM_EXIT_IO_OUT && run->io.port == 0x11) {
+                const uint64_t k = taken.load(std::memory_order_relaxed);
+                if (k < t_taken.size()) t_taken[k] = now;
+                taken.store(k + 1, std::memory_order_release);
+                if (stop) break;
+                continue;
+            }
+            if (run->exit_reason == KVM_EXIT_IO && run->io.direction == KVM_EXIT_IO_OUT && run->io.port == 0x10) { ready = true; continue; }
+            printf("vm: unexpected exit %u\n", run->exit_reason);
+            break;
+        }
+        done = true;
+    }
+    uint32_t guest_count() const { uint32_t c = 0; memcpy(&c, mem + 0x500, 4); return c; }
+    void destroy() {
+        if (th.joinable()) {
+            stop = true;
+            uint64_t one = 1;
+            if (::write(irqfd, &one, 8) != 8) {}            // one more interrupt: the guest exits, the thread ends
+            for (int i = 0; i < 100 && !done; i++) { usleep(1000); if (!done) pthread_kill(th.native_handle(), SIGUSR1); }
+            th.join();
+        }
+        if (vm >= 0 && irqfd >= 0) { kvm_irqfd f{}; f.fd = uint32_t(irqfd); f.gsi = G_GSI; f.flags = KVM_IRQFD_FLAG_DEASSIGN; ioctl(vm, KVM_IRQFD, &f); }
+        if (run) munmap(run, run_sz);
+        if (vcpu >= 0) ::close(vcpu);
+        if (vm >= 0) ::close(vm);
+        if (kvm >= 0) ::close(kvm);
+        if (mem) munmap(mem, MEM);
+        run = nullptr; mem = nullptr; vcpu = vm = kvm = -1;
+    }
+};
+
+// The thread on the driver's host: waits for the interrupt word, checks the copy's data at that moment, clears the
+// word and signals the vector's irqfd. Spin, or MONITORX/MWAITX (the core sleeps until the line is written or the
+// timer of MWAITX_TICKS TSC ticks runs out; a DMA write waking it is what the "before the timer" count shows).
+constexpr uint32_t MWAITX_TICKS = 200000;
+bool has_mwaitx() { unsigned a, b, c, d; return __get_cpuid(0x80000001, &a, &b, &c, &d) && (c & (1u << 29)); }
+struct Waiter {
+    volatile uint32_t *word = nullptr;
+    volatile uint64_t *dst = nullptr;
+    uint64_t n = 0;
+    int efd = -1;
+    bool mwaitx = false;
+    std::atomic<uint64_t> tag{0}, seen{0}, ahead{0}, wakes{0}, early{0};
+    std::atomic<bool> stop{false};
+    std::vector<clk::time_point> t_seen;
+
+    __attribute__((target("mwaitx"))) bool wait_mwaitx() {
+        for (int k = 0; k < 16; k++) {                      // then back to the caller (stop?)
+            _mm_monitorx(const_cast<uint32_t *>(word), 0, 0);
+            if (*word == IRQ_DATA) return true;
+            const uint64_t a = __rdtsc();
+            _mm_mwaitx(2, 0, MWAITX_TICKS);                 // extension bit 1: the timer
+            wakes++;
+            if (__rdtsc() - a < MWAITX_TICKS) early++;
+            if (*word == IRQ_DATA) return true;
+        }
+        return false;
+    }
+    bool wait_spin() {
+        for (int k = 0; k < 1000000; k++) { if (*word == IRQ_DATA) return true; _mm_pause(); }
+        return false;
+    }
+    void loop() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            if (!(mwaitx ? wait_mwaitx() : wait_spin())) continue;
+            const auto now = clk::now();
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t tg = tag.load(std::memory_order_acquire);
+            if (dst[n - 1] != ~tg || dst[0] != tg) ahead++;
+            *word = 0;
+            const uint64_t k = seen.load(std::memory_order_relaxed);
+            if (k < t_seen.size()) t_seen[k] = now;
+            seen.store(k + 1, std::memory_order_release);
+            uint64_t one = 1;
+            if (::write(efd, &one, 8) != 8) printf("waiter: eventfd write failed\n");
+        }
+    }
+};
 
 int run_irq(const std::string &bdf, uint64_t ib, int iters) {
+    pin(33);                                              // node 1 (PTDMA e9:00.2); waiter 34, vCPU 35
     Vfio v;
     if (!v.open(bdf)) { v.close_all(); return 1; }
     v.init_ptdma();
@@ -631,13 +807,66 @@ int run_irq(const std::string &bdf, uint64_t ib, int iters) {
     print_counters("  rose", c0, c1);
     if (done2 != 16 || *word || ev2) ok = false;
 
-    // 3: the kernel's entry back
+    // 3: entry -> the word; waiter -> irqfd -> the guest
+    *word = 0;
+    wr_entry(tab, uint32_t(IB + WORD), uint32_t((IB + WORD) >> 32), IRQ_DATA);
+    print_entry("3 entry 0 -> the word, read back:", rd_entry(tab));
+    for (bool mw : {false, true}) {
+        if (mw && !has_mwaitx()) { printf("irq 3 no MONITORX/MWAITX on this CPU\n"); break; }
+        constexpr uint32_t S = 4096;
+        const uint64_t n = S / 8;
+        for (uint64_t k = 0; k < n; k++) { src[k] = pat(8 * k); dst[k] = POISON; }
+        const int qfd = eventfd(0, EFD_CLOEXEC);            // the vector's irqfd
+        MiniVm vm;
+        if (!vm.create(qfd, size_t(iters), 35)) { vm.destroy(); ::close(qfd); ok = false; break; }
+        Waiter w;
+        w.word = word; w.dst = dst; w.n = n; w.efd = qfd; w.mwaitx = mw;
+        w.t_seen.resize(size_t(iters) + 8);
+        std::thread wt([&w] { pin(34); w.loop(); });
+        std::vector<clk::time_point> t0(static_cast<size_t>(iters));
+        uint64_t lost = 0, notdone = 0;
+        int i = 0;
+        for (; i < iters; i++) {
+            const uint64_t tag = (uint64_t(i + 1) << 32) | 0x3e9;
+            src[0] = tag; src[n - 1] = ~tag; dst[0] = POISON; dst[n - 1] = POISON;
+            w.tag.store(tag, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            t0[size_t(i)] = clk::now();
+            start_copy(S);
+            const auto a = clk::now();
+            while (vm.taken.load(std::memory_order_acquire) <= uint64_t(i) && us(a, clk::now()) < 100000) {}
+            if (vm.taken.load() <= uint64_t(i)) { lost++; break; }
+            if (!head_done(100000)) { notdone++; break; }
+        }
+        w.stop = true;
+        wt.join();
+        const uint64_t got = std::min<uint64_t>(vm.taken.load(), uint64_t(i));
+        std::vector<double> ds, dg;
+        for (uint64_t k = 0; k < got; k++) {
+            ds.push_back(us(t0[k], w.t_seen[k]));
+            dg.push_back(us(w.t_seen[k], vm.t_taken[k]));
+        }
+        const uint32_t gc = vm.guest_count();
+        vm.destroy();
+        ::close(qfd);
+        const uint64_t ev = eventfd_count(efd, 0);
+        printf("irq 3 waiter %-6s: %d copies of %u B, guest took %lu (its counter %u) | doorbell -> word seen p50 %.2f "
+               "p99 %.2f us | word seen -> guest handler's exit p50 %.2f p99 %.2f us | interrupt ahead of data %lu | "
+               "host interrupts %lu", mw ? "mwaitx" : "spin", iters, S, (unsigned long) got, gc, pct(ds, 0.5),
+               pct(ds, 0.99), pct(dg, 0.5), pct(dg, 0.99), (unsigned long) w.ahead.load(), (unsigned long) ev);
+        if (mw) printf(" | mwaitx returns %lu, before the timer (%u ticks) %lu", (unsigned long) w.wakes.load(),
+                       MWAITX_TICKS, (unsigned long) w.early.load());
+        printf("%s%s\n", lost ? " | INTERRUPT LOST" : "", notdone ? " | COPY NOT DONE" : "");
+        if (got != uint64_t(iters) || gc < uint32_t(iters) || w.ahead.load() || ev || lost || notdone) { ok = false; break; }
+    }
+
+    // 4: the kernel's entry back
     wr_entry(tab, kern.lo, kern.hi, kern.data);
-    print_entry("3 entry 0 restored, read back:", rd_entry(tab));
+    print_entry("4 entry 0 restored, read back:", rd_entry(tab));
     start_copy(4096);
     const bool d3 = head_done(100000);
     const uint64_t n3 = eventfd_count(efd, 100000);
-    printf("irq 3 kernel's entry: copy 4096 B %s, host interrupts %lu\n", d3 ? "done" : "NOT DONE", (unsigned long) n3);
+    printf("irq 4 kernel's entry: copy 4096 B %s, host interrupts %lu\n", d3 ? "done" : "NOT DONE", (unsigned long) n3);
     if (!d3 || n3 != 1) ok = false;
     printf("irq: pending bits (PBA) %#x\n", tab[0x1000 / 4]);
 

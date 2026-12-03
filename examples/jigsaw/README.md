@@ -56,8 +56,10 @@ vfio-pci ignores config writes to the MSI-X capability and drops region writes i
 table's BAR be mmapped (`VFIO_REGION_INFO_CAP_MSIX_MAPPABLE`). `--irq` enables MSI-X through `VFIO_DEVICE_SET_IRQS`
 (an eventfd), then rewrites entry 0 through the mapping of BAR5 (PTDMA: one vector, table at 0): 0 the kernel's
 entry (the eventfd counts), 1 entry -> a word in rose's memory (the word appears after the copy's data, no host
-interrupt), 2 entry -> rose's uwin (the write reaches the switch), 3 the kernel's entry back. Measured 2026-12-03
-(`20261203_1651_irq_rose`): all pass. The image on the cards drops writes under 8 B, so an MSI-X write (4 B) lands on
+interrupt), 2 entry -> rose's uwin (the write reaches the switch), 3 entry -> the word, a waiter thread (spin or
+MONITORX/MWAITX) signals an eventfd that is the KVM irqfd of a one-vCPU guest (real mode, x2APIC, 41 B of code) and
+the guest's handler takes the interrupt, 4 the kernel's entry back. Measured 2026-12-03 (`20261203_1710_irq_rose`):
+all pass. The image on the cards drops writes under 8 B, so an MSI-X write (4 B) lands on
 amy only with an image that has masked writes (`loom_switch` DESIGN.md 25).
 
 ## Build (on clara)
