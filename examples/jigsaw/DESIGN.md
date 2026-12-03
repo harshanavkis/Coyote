@@ -59,8 +59,8 @@ set of special cases. The design below adds the missing rules once, as a transac
 ## 3. Design: a transaction layer with PCIe's rules
 
 Scope: every window. The rules only add what PCIe requires, so traffic of whole lines (bulk push, the collectives
-path) keeps today's packets, read-ahead and performance; only partial lines, read sizes, ordering points and
-interrupts change.
+path) keeps today's packets, read-ahead and performance; only partial lines, read sizes and ordering points change.
+Interrupts need nothing of their own (rule 5).
 
 1. **Exact bytes, one rule for every window.**
    - Writes: the bytes written, and only those, in order. Consecutive full lines are gathered into packets of up to
@@ -79,18 +79,34 @@ interrupts change.
    One queue pair per pair of switches keeps this order on the wire. The sequencer replaces the alternating arbiter
    on `sq_wr` and the exceptions to the queue order in `loom_ingress`.
 3. **One executor per switch, with PCIe's ordering rules.** The receiving switch performs transactions in sequence
-   order. Posted writes are issued at once and pipelined. A read request, the answer to a read and an interrupt are
-   released only after every earlier posted write has been performed, that is, after the shell has reported the host
-   write complete. A bulk write asks for no completion only when the next packet is already announced and is another
-   bulk write; otherwise it asks for one. So the write before every read request, answer or interrupt reports when it
-   is complete, and the executor waits for that report; no extra write is needed. This one rule covers C3 and C4 at
-   both switches.
-4. **Read-ahead is the one per-window switch.** Fetching pages before anyone reads them is the only thing a register
-   BAR forbids that rule 1 still allows. It is enabled per window (today one bit for the whole switch, `RD_CTL[8]`)
-   and set from the BAR's prefetchable bit in the device's configuration space when the binding is set up: on for
-   memory and prefetchable BARs, off for register BARs.
-5. **Interrupts are posted writes.** An MSI-X message is a masked write in the same order as the device's data, so
-   it arrives after the data. The driver host's switch turns it into an eventfd signal (irqfd for a VM).
+   order. Posted writes are issued at once and pipelined. A read request and the answer to a read are released only
+   after every earlier posted write has been performed, that is, after the shell has reported the host write
+   complete. A bulk write asks for no completion only when the next packet is already announced and is another bulk
+   write; otherwise it asks for one. So the write before every read request or answer reports when it is complete,
+   and the executor waits for that report; no extra write is needed. This one rule covers C3 and C4 at both
+   switches. An interrupt is a posted write (rule 5) and is not held.
+4. **Read-ahead is set per switch, by the switch's role.** Fetching pages before anyone reads them is the only thing a
+   register BAR forbids that rule 1 still allows. The switch has one bit for it (`RD_CTL[8]`), and the roles decide
+   it. The driver's switch runs with read-ahead off: there the CPU reads registers and small structures. The device's
+   switch runs with it on: there the reads are the device's DMA reads of the driver's memory, large and sequential.
+   A GPU fits the same split: its bulk transfers are DMA by its copy engines, and VRAM to host memory is a push. The
+   exception is a CPU reading VRAM through a BAR, which is rare and slow even locally. Open: read-ahead is safe only
+   if a reader learns of new data through Loom (a doorbell or flag landing at the device's switch drops its
+   prefetched pages). A device that polls host memory for entries the CPU writes, without a doorbell, could read a
+   stale prefetched page (inference, untested).
+5. **Interrupts are posted writes; software turns them into interrupts.** An MSI-X message is a 4 B write to the
+   address in the device's MSI-X table. Setup points each real entry at an interrupt word in the driver's memory,
+   reached through the device host's window, so the switches see the message as one more device write: a masked
+   write (rule 1) in the device's order (rules 2 and 3) that lands after the data. Nothing in the switch is specific
+   to interrupts. On the driver's host a thread waits on the words and signals each vector's eventfd, which for a VM
+   is a KVM irqfd; QEMU keeps the guest's own MSI-X table and routes, as it does for vfio-pci. On the device's host,
+   vfio-pci ignores config writes to the MSI-X capability and drops region writes into the table, but lets the
+   table's BAR be mmapped: setup enables MSI-X through `VFIO_DEVICE_SET_IRQS`, then rewrites the entries. Checked on
+   PTDMA (rose, 2026-12-03, `remote_ptdma --irq`; the word in rose's memory, because the old image drops 4 B writes):
+   1,000 of 1,000 messages per size reached the word after the data, the host's own interrupt never fired, the
+   message woke a thread waiting in MONITORX/MWAITX, and word to a one-vCPU KVM guest's handler took 6.0 us (p50,
+   including the test guest's exit to the host). If the thread's latency or its core matter, the driver's switch
+   could raise a host interrupt itself (Coyote's notify path); not built.
 
 ## 4. Open questions (2026-12-03)
 
@@ -120,5 +136,6 @@ interrupts change.
   by a read of the same register, both under load (T48-T55). The two-node RoCE testbench (`09_perf_rdma/hw/tb/roce2`)
   for the new message shapes through the stack.
 - **Hardware (amy and rose):** r0 to r4 unchanged; `ptdma_q` with plain 4 B register writes (`pair8=0`) driven
-  remotely; status ahead of data 0 in ten runs of 1,000 copies of 1 MiB; unaligned PTDMA copies; the full
-  `regress.sh` regression for the new bitstream.
+  remotely; status ahead of data 0 in ten runs of 1,000 copies of 1 MiB; unaligned PTDMA copies; `remote_ptdma --irq`
+  with the MSI-X entry pointed through rose's window (the message lands in amy's interrupt word after the data); the
+  full `regress.sh` regression for the new bitstream.
