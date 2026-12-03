@@ -35,11 +35,17 @@
  * declare allow_peer2peer are accepted.
  *
  * @param device vFPGA whose region is exported
- * @param region EXPORT_REGION_* (which BAR region)
+ * EXPORT_REGION_PCI_BAR exports a BAR of another PCI device instead (e.g. a
+ * device driven from another host through Loom windows); the device must be
+ * bound to vfio-pci, so no live kernel driver's registers are handed out.
+ *
+ * @param region EXPORT_REGION_* (which BAR region); for EXPORT_REGION_PCI_BAR
+ *               the BAR index sits in bits 8..15
  * @param offset byte offset into the region, page aligned
  * @param size   bytes to export, page aligned, within the region
+ * @param target EXPORT_REGION_PCI_BAR only: (domain << 16) | (bus << 8) | devfn
  * @return a dma-buf file descriptor (>= 0), or a negative error
  */
-int vfpga_export_dmabuf(struct vfpga_dev *device, uint32_t region, uint64_t offset, uint64_t size);
+int vfpga_export_dmabuf(struct vfpga_dev *device, uint32_t region, uint64_t offset, uint64_t size, uint64_t target);
 
 #endif // _VFPGA_EXPORT_H_

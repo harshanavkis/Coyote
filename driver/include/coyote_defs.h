@@ -452,6 +452,8 @@ extern bool en_hmm;
 // Regions IOCTL_EXPORT_DMABUF can export (a BAR range of this card)
 #define EXPORT_REGION_CTRL_USER 0   // the vFPGA's AXI-Lite user control region
 #define EXPORT_REGION_UWIN 1        // the vFPGA's user data window (EN_UWIN shells)
+#define EXPORT_REGION_PCI_BAR 2     // a BAR of ANOTHER PCI device bound to vfio-pci (Jigsaw on Loom): region field =
+                                    // EXPORT_REGION_PCI_BAR | (bar << 8), arg[3] in = (domain << 16) | (bus << 8) | devfn
 
 // Reconfiguration IOCTL calls; see reconfig_ops.c for more details
 #define IOCTL_ALLOC_HOST_RECONFIG_MEM _IOW('P', 1, unsigned long)

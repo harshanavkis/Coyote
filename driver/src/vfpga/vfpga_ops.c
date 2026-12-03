@@ -342,13 +342,14 @@ long vfpga_dev_ioctl(struct file *file, unsigned int command, unsigned long arg)
         // Map (attach) DMA Buffer
         // Args: DMA Buffer file descriptor (fd), virtual address, Coyote thread ID (ctid), target memory block (applicable only to Versal devices)
         // Export a BAR region of this vFPGA as a dma-buf (for a peer device to import)
-        // Args: region (EXPORT_REGION_*), offset, size; returns the dma-buf fd in arg[3]
+        // Args: region (EXPORT_REGION_*), offset, size, target (EXPORT_REGION_PCI_BAR: the PCI device); returns the
+        // dma-buf fd in arg[3]
         case IOCTL_EXPORT_DMABUF:
             ret_val = copy_from_user(&tmp, (unsigned long *) arg, 4 * sizeof(unsigned long));
             if (ret_val != 0) {
                 pr_warn("user data could not be coppied, return %d\n", ret_val);
             } else {
-                int fd = vfpga_export_dmabuf(device, (uint32_t) tmp[0], tmp[1], tmp[2]);
+                int fd = vfpga_export_dmabuf(device, (uint32_t) tmp[0], tmp[1], tmp[2], tmp[3]);
                 if (fd < 0) {
                     ret_val = fd;
                 } else {

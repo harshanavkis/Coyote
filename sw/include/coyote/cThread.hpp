@@ -244,6 +244,20 @@ protected:
 	int exportDmabuf(uint32_t region, uint64_t offset, uint64_t len);
 
 	/**
+	 * @brief Exports a BAR range of ANOTHER PCI device as a dma-buf, so this
+	 * card (importDmabuf) can reach the device's registers peer-to-peer
+	 * (Jigsaw on Loom). The device must be bound to vfio-pci, with memory
+	 * decoding on. The caller owns the returned fd and closes it when done.
+	 *
+	 * @param bdf PCI address, "dddd:bb:dd.f"
+	 * @param bar BAR index (0..5)
+	 * @param offset Byte offset into the BAR, page aligned
+	 * @param len Bytes to export, page aligned
+	 * @return The dma-buf file descriptor
+	 */
+	int exportPciBar(const std::string &bdf, uint32_t bar, uint64_t offset, uint64_t len);
+
+	/**
 	 * @brief Binds a buffer's card memory to the user data window's HBM region
 	 * (EN_UWIN_HBM shells, Versal): buffer offset x becomes uwin offset x, so
 	 * what a peer writes into the exported window (exportDmabuf with

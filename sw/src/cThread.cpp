@@ -387,6 +387,23 @@ int cThread::exportDmabuf(uint32_t region, uint64_t offset, uint64_t len) {
     return static_cast<int>(tmp[3]);
 }
 
+int cThread::exportPciBar(const std::string &bdf, uint32_t bar, uint64_t offset, uint64_t len) {
+    DBG1("cThread: Called exportPciBar, " << bdf << " BAR " << bar << ", offset " << offset << ", length " << len);
+    unsigned int dom, bus, dev, fn;
+    if (sscanf(bdf.c_str(), "%x:%x:%x.%x", &dom, &bus, &dev, &fn) != 4 || bus > 0xff || dev > 0x1f || fn > 0x7) {
+        throw std::runtime_error("ERROR: exportPciBar: bad PCI address " + bdf);
+    }
+    uint64_t tmp[MAX_USER_ARGS];
+    tmp[0] = static_cast<uint64_t>(EXPORT_REGION_PCI_BAR | (bar << 8));
+    tmp[1] = offset;
+    tmp[2] = len;
+    tmp[3] = (static_cast<uint64_t>(dom) << 16) | (bus << 8) | (dev << 3) | fn;
+    if (ioctl(fd, IOCTL_EXPORT_DMABUF, &tmp)) {
+        throw std::runtime_error("ERROR: IOCTL_EXPORT_DMABUF (PCI BAR " + bdf + ") failed");
+    }
+    return static_cast<int>(tmp[3]);
+}
+
 void cThread::uwinHbmBind(void *vaddr, uint64_t len) {
     DBG1("cThread: Called uwinHbmBind, vaddr " << vaddr << ", length " << len);
     uint64_t tmp[MAX_USER_ARGS];
