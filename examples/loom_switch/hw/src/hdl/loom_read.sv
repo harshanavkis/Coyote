@@ -10,24 +10,27 @@ import lynxTypes::*;
  * window is a get from the far export reference base + offset:
  *
  *   1. AR: take a read slot (N_SLOTS, a ring; R answers in AR order), look
- *      the address up (loom_table ub_*), and work out the 64 B lines the
- *      read's beats fall in: from the line of araddr to the line of its last
- *      beat (INCR or FIXED; a burst stays inside its 4 KiB page, so a read
- *      is at most 64 lines).
+ *      the address up (loom_table ub_*), and work out the bytes the read
+ *      reads (examples/jigsaw/DESIGN.md 3.1): from araddr to the end of its
+ *      last beat (INCR: (arlen + 1) beats of 2^arsize B from araddr
+ *      rounded down to arsize; FIXED: one beat's bytes, read once and
+ *      answered on every beat; a burst stays inside its 4 KiB page, so a
+ *      read is at most 4 KiB; a WRAP burst is not served).
  *   2. Reads that continue each other share one get: a read of the same
  *      window and page that starts at the byte where the previous one ended
  *      joins the open get; the get is sent when a read that does not
  *      continue it arrives, when it reaches the end of its page (so at most
  *      4 KiB), or after CO_WAIT cycles with no read joining. Nothing is
- *      fetched before a read asks for it. A get is a request through
- *      loom_ingress (s_get), in its queue order: ref = the window's far
- *      reference + the offset of the first line, word = {lines [63:48],
- *      return reference [47:0]}, the return reference being its first
- *      read's slot: {RRET_EXP, slot * 8 KiB}.
- *   3. The far loom_rx / loom_rd answer as for any get: the lines as one
- *      rdma packet to return reference + offset (a get is at most 4 KiB, one
- *      PMTU), or, if the far side rejected the request, only the word, all
- *      ones, to return reference + len. This switch's loom_rx sees RRET_EXP
+ *      fetched before a read asks for it, and every byte is read once. A
+ *      get is a request through loom_ingress (s_get), in its queue order:
+ *      ref = the window's far reference + the offset of its first byte,
+ *      word = {bytes [63:48], return reference [47:0]}, the return
+ *      reference being its first read's slot: {RRET_EXP, slot * 8 KiB}.
+ *   3. The far loom_rx / loom_rd answer as for any get: the lines its bytes
+ *      fall in (each byte on its lane) as one rdma packet to return
+ *      reference + offset (a get is at most 4 KiB of bytes in one page, so
+ *      one PMTU), or, if the far side rejected the request, only a masked
+ *      write of all ones after them. This switch's loom_rx sees RRET_EXP
  *      and hands the lines to the region's buffer (s_land), and the end of
  *      the packet (or the rejection) to this module as the get's completion
  *      (s_cmp): 8 KiB per region in the reference space, so return
@@ -74,7 +77,8 @@ import lynxTypes::*;
  * offset).
  *
  * A read that cannot be served - no window, a local window, past the
- * window's end, a burst wider than the bus or crossing its 4 KiB page - or
+ * window's end, a burst wider than the bus, crossing its 4 KiB page or
+ * wrapping - or
  * that the far side rejected, is answered OKAY with all ones (the value a
  * failed PCIe read returns), and counted (cnt_fail; cnt_far_err for the far
  * side's, once per get). Nothing times out: a read whose answer never comes
@@ -254,7 +258,8 @@ logic [UWIN_BITS-1:0]         o_win;     // the window (its start in the uwin)
 logic [UWIN_BITS-13:0]        o_page;
 logic [12:0]                  o_next;    // where in the page a continuing read starts; 4096: none can
 logic [5:0]                   o_l0;      // its first line in the page
-logic [6:0]                   o_nl;      // lines
+logic [11:0]                  o_b0;      // its first byte in the page
+logic [12:0]                  o_bend;    // the end of its bytes in the page
 logic [PID_BITS-1:0]          o_pid;
 logic [VADDR_BITS-1:0]        o_ref;
 logic [$clog2(CO_WAIT+1)-1:0] o_age;     // cycles since a read last joined
@@ -272,13 +277,15 @@ assign ub_ce2  = (ast == A_L1);
 wire [14:0] ar_lo   = {3'b0, s_araddr[11:0]};
 wire [14:0] ar_al   = ar_lo & ~((15'd1 << s_arsize) - 15'd1);
 wire [14:0] ar_last = (s_arburst == 2'b00) ? ar_lo : ar_al + ({7'd0, s_arlen} << s_arsize);
-wire        ar_bad  = (s_arsize > 3'd6) || (ar_last[14:12] != 3'd0);
-// Where a read continuing this one starts (a fixed burst: none can)
+wire        ar_bad  = (s_arsize > 3'd6) || (ar_last[14:12] != 3'd0) || (s_arburst == 2'b10);
+// Where a read continuing this one starts (a fixed burst: none can), and
+// where its bytes end
 wire [12:0] ar_next = (s_arburst == 2'b00) ? 13'h1000 : 13'(ar_last + (15'd1 << s_arsize));
+wire [12:0] ar_bend = 13'(((s_arburst == 2'b00) ? ar_al : ar_last) + (15'd1 << s_arsize));
 
 logic [UWIN_BITS-1:0] a_addr;
 logic [5:0]           a_lastl;      // the line of its last beat
-logic [12:0]          a_next;
+logic [12:0]          a_next, a_bend;
 logic                 a_bad, a_incr;
 logic [SLOT_W-1:0]    a_slot;
 
@@ -286,7 +293,7 @@ wire [UWIN_BITS-1:0] a_line   = {a_addr[UWIN_BITS-1:6], 6'b0};    // the first l
 wire [6:0]           a_nlines = 7'(a_lastl) - 7'(a_addr[11:6]) + 7'd1;
 wire [UWIN_BITS:0]   a_end    = {1'b0, a_line} + {{(UWIN_BITS-12){1'b0}}, a_nlines, 6'b0};
 wire                 a_ok     = ub_hit && ub_route && !a_bad && ((LEN_BITS+1)'(a_end) <= ub_end);
-wire [LEN_BITS-1:0]  a_off    = LEN_BITS'(a_line - ub_ustart);
+wire [LEN_BITS-1:0]  a_off    = LEN_BITS'(a_addr - ub_ustart);       // its first byte, in the window
 wire                 a_join   = o_v && a_ok && (ub_ustart == o_win) && (a_addr[UWIN_BITS-1:12] == o_page) &&
                                 ({1'b0, a_addr[11:0]} == o_next);
 
@@ -325,7 +332,8 @@ wire pf_take = pf_v && !a_req && m_get_ready;
 assign m_get_valid = a_req || pf_v;
 assign m_get_pid   = a_req ? g_pid  : pf_pid;
 assign m_get_ref   = a_req ? g_ref  : pf_ref;
-assign m_get_word  = a_req ? g_word : {9'd0, pf_nl, RRET_EXP, 40'({REG_W'(N_SLOTS + int'(pf_idx)), 13'd0})};
+assign m_get_word  = a_req ? g_word : {3'd0, pf_nl, 6'd0, RRET_EXP, 40'({REG_W'(N_SLOTS + int'(pf_idx)), 13'd0})};
+wire [15:0] o_bytes = 16'(o_bend) - 16'(o_b0);
 wire [SLOT_W-1:0] g_slot = g_word[13 +: SLOT_W];
 
 always_ff @(posedge aclk) begin
@@ -339,13 +347,14 @@ always_ff @(posedge aclk) begin
         A_IDLE: if (o_close) begin
             g_pid  <= o_pid;
             g_ref  <= o_ref;
-            g_word <= {9'd0, o_nl, RRET_EXP, 40'({REG_W'(o_slot), 13'd0})};
+            g_word <= {o_bytes, RRET_EXP, 40'({REG_W'(o_slot), 13'd0})};
             o_v    <= 1'b0;
             ast    <= A_REQ;
         end else if (ar_hs) begin
             a_addr  <= s_araddr;
             a_lastl <= ar_last[11:6];
             a_next  <= ar_next;
+            a_bend  <= ar_bend;
             a_bad   <= ar_bad;
             a_incr  <= (s_arburst == 2'b01);
             a_slot  <= wp[SLOT_W-1:0];
@@ -374,7 +383,7 @@ always_ff @(posedge aclk) begin
             if (o_v) begin
                 g_pid  <= o_pid;
                 g_ref  <= o_ref;
-                g_word <= {9'd0, o_nl, RRET_EXP, 40'({REG_W'(o_slot), 13'd0})};
+                g_word <= {o_bytes, RRET_EXP, 40'({REG_W'(o_slot), 13'd0})};
             end
             ast <= o_v ? A_REQ : A_IDLE;
             o_v <= 1'b0;
@@ -382,7 +391,7 @@ always_ff @(posedge aclk) begin
             m_get[a_slot] <= o_slot;
             m_l0 [a_slot] <= o_l0;
             o_next <= a_next;
-            o_nl   <= 7'(a_lastl) - 7'(o_l0) + 7'd1;
+            o_bend <= a_bend;
             o_age  <= '0;
             ast    <= A_IDLE;
         end else begin
@@ -390,7 +399,7 @@ always_ff @(posedge aclk) begin
             if (o_v) begin
                 g_pid  <= o_pid;
                 g_ref  <= o_ref;
-                g_word <= {9'd0, o_nl, RRET_EXP, 40'({REG_W'(o_slot), 13'd0})};
+                g_word <= {o_bytes, RRET_EXP, 40'({REG_W'(o_slot), 13'd0})};
             end
             ast <= o_v ? A_REQ : A_IDLE;
             o_v <= a_ok;
@@ -400,7 +409,8 @@ always_ff @(posedge aclk) begin
                 o_page <= a_addr[UWIN_BITS-1:12];
                 o_next <= a_next;
                 o_l0   <= a_addr[11:6];
-                o_nl   <= a_nlines;
+                o_b0   <= a_addr[11:0];
+                o_bend <= a_bend;
                 o_pid  <= ub_pid;
                 o_ref  <= ub_base + VADDR_BITS'(a_off);
                 o_age  <= '0;

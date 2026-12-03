@@ -36,7 +36,14 @@ import lynxTypes::*;
  * wrapping, pages wanted after a drop, the ramp's bounds, no stream while old
  * blocks are out, read-ahead switched off mid-stream, the default start rule
  * (T37), no quiet time after a drop by a read (T38); T34 reads in flight
- * across the slot pointers' wrap.
+ * across the slot pointers' wrap. PCIe's rules (examples/jigsaw/DESIGN.md,
+ * T40-T47, written to fail on the build before the transaction layer):
+ * exact bytes for stores, unaligned DMA, loads and MSI messages; a read's
+ * answer behind the device's earlier writes, at both switches; a read
+ * behind the same requester's earlier write, at both switches. Exact bytes
+ * in depth (T48-T52): every mask shape on both routes, export bounds, every
+ * load size at every lane and the burst kinds, the realigner with reads the
+ * shell splits anywhere, narrow loads in flight.
  */
 module tb_loom_switch_top;
 
@@ -95,6 +102,7 @@ localparam logic [47:0] R6 = {8'd7, 40'h20_0000};
 localparam logic [63:0] RA_EARLY = 64'h200;         // RD_CTL[9]: a stream starts on the second consecutive read
 localparam logic [63:0] RA_FIRST = RA_EARLY | (64'd2 << 24);   // ... and 2 pages ahead at the start: the first build
 localparam longint      U7 = 64'h050_0000;            // window 7: rdma, export 7 here at 0, 1 MiB (read-ahead)
+localparam longint      U8 = 64'h060_0000;            // window 8 (T51): rdma, export 7 here at 0x5800 (half a page off)
 localparam logic [47:0] R7 = {8'd7, 40'h0};
 
 function automatic logic [AXI_DATA_BITS-1:0] pat(input longint uaddr);
@@ -126,9 +134,9 @@ endfunction
 function automatic logic [AXI_DATA_BITS/8-1:0] hkeep(input int n);
     return (n >= 64) ? '1 : ((AXI_DATA_BITS/8)'(1) << n) - 1;
 endfunction
-// A get request word: len bytes (a multiple of 64) back to reference ret
+// A get request word: len bytes back to reference ret
 function automatic logic [63:0] gword(input int len, input logic [47:0] ret);
-    return {16'(len / 64), ret};
+    return {16'(len), ret};
 endfunction
 
 // ---------------------------------------------------------------------------
@@ -284,9 +292,12 @@ end
 
 // Host-read mock: every sq_rd answered in order on axis_host_recv[1] with
 // exactly the len bytes at vaddr, packed from lane 0 as the shell's DMA read
-// delivers them (the last beat's tkeep from the byte count), with gaps under
-// bp. Memory holds hpat(line) in every 64 B line: a read of whole lines
-// returns hpat(vaddr + 64 j).
+// delivers them: one DMA read per host page touched (hfrag bytes, 4 KiB; T51
+// sets it smaller to split reads anywhere), each from lane 0 with its last
+// beat partial (tkeep from the byte count) and tlast; gaps under bp. Memory
+// holds hpat(line) in every 64 B line: a read of whole lines returns
+// hpat(vaddr + 64 j).
+int hfrag = 4096;
 req_t rdq [$];
 always @(posedge aclk) if (aresetn && sq_rd.valid && sq_rd.ready) rdq.push_back(sq_rd.data);
 initial begin
@@ -295,16 +306,26 @@ initial begin
         if (rdq.size() > 0) begin
             req_t r;
             int n;
+            longint fa, fe, re;
             r = rdq[0];
-            n = (int'(r.len) + 63) / 64;
-            for (int j = 0; j < n; j++) begin
-                while (bp && $urandom_range(0, 2) == 0) @(negedge aclk);
-                axis_host_recv[1].tdata = hbeat(longint'(r.vaddr) + 64*j, int'(r.len) - 64*j);
-                axis_host_recv[1].tkeep = hkeep(int'(r.len) - 64*j);
-                axis_host_recv[1].tlast = (j == n - 1); axis_host_recv[1].tvalid = 1;
-                do @(posedge aclk); while (!axis_host_recv[1].tready);
-                @(negedge aclk);
-                axis_host_recv[1].tvalid = 0;
+            fa = longint'(r.vaddr);
+            re = fa + longint'(r.len);
+            n = 0;
+            while (fa < re) begin
+                fe = (fa / hfrag + 1) * hfrag;
+                if (fe > re) fe = re;
+                for (longint b = fa; b < fe; b += 64) begin
+                    int nb;
+                    nb = int'((fe - b > 64) ? 64 : fe - b);
+                    while (bp && $urandom_range(0, 2) == 0) @(negedge aclk);
+                    axis_host_recv[1].tdata = hbeat(b, nb);
+                    axis_host_recv[1].tkeep = hkeep(nb);
+                    axis_host_recv[1].tlast = (b + 64 >= fe); axis_host_recv[1].tvalid = 1;
+                    do @(posedge aclk); while (!axis_host_recv[1].tready);
+                    @(negedge aclk);
+                    axis_host_recv[1].tvalid = 0;
+                end
+                fa = fe;
             end
             void'(rdq.pop_front());
         end
@@ -473,9 +494,9 @@ task automatic rx_get(input int idx, input longint off, input logic [63:0] gw);
     rx_lock.put();
 endtask
 
-// The response to a get of len bytes from export base + soff, back to ret:
-// the read, then wr_rd's packets (each its own beats in n_d), then the
-// completion carrying cval
+// The response to a get of len bytes (whole lines) from export base + soff,
+// back to ret: the read, then wr_rd's packets (each its own beats in n_d),
+// then the completion: a masked write of cval (8 B) at ret + len
 task automatic exp_get(input string name, input logic [47:0] base, input longint soff, input int len,
                        input int pid, input logic [47:0] ret, input logic [63:0] cval);
     int at = 0;
@@ -504,22 +525,30 @@ task automatic exp_get(input string name, input logic [47:0] base, input longint
     `CHECK(wr_rd.size() == 1, $sformatf("%s: %0d requests after the data, want the completion", name, wr_rd.size()))
     if (wr_rd.size() == 0) return;
     r = wr_rd.pop_front();
-    `CHECK(r.opcode == RC_RDMA_WRITE_ONLY && r.vaddr == {8'hFF, 40'd0} && r.len == 64 && r.pid == 5,
+    `CHECK(r.opcode == RC_RDMA_WRITE_ONLY && r.vaddr == {8'hFF, 40'd0} && r.len == 128 && r.pid == 5,
            $sformatf("%s: completion request va %h len %0d", name, r.vaddr, r.len))
+    `CHECK(n_d.size() >= 2, $sformatf("%s: completion: %0d beats", name, n_d.size()))
+    if (n_d.size() < 2) return;
     h = n_d.pop_front(); void'(n_l.pop_front());
-    `CHECK(h[63:0] == {28'd0, 28'd8, 8'd2} && h[127:64] == 64'(ret + 48'(len)) && h[191:128] == cval,
-           $sformatf("%s: completion %h at %h, want %h at %h", name, h[191:128], h[127:64], cval, ret + 48'(len)))
+    `CHECK(h[63:0] == {28'd0, 28'd64, 8'd4} && h[127:64] == 64'(ret + 48'(len)) && h[191:128] == 64'hFF,
+           $sformatf("%s: completion header %h, want 8 B at %h", name, h[191:0], ret + 48'(len)))
+    h = n_d.pop_front();
+    `CHECK(h[63:0] == cval && n_l.pop_front(), $sformatf("%s: completion %h, want %h", name, h[63:0], cval))
 endtask
 
-// An inline store: RETH {0xFF, 0}, one beat {op 2, len 8; the word's
-// reference {idx, off}; data}
+// An 8 B store as a masked write: RETH {0xFF, 0}, a header beat {op 4, len
+// 64; the line's reference {idx, off rounded down to 64}; the mask of the
+// word}, then the line with data on the word's lanes (off 8 B-aligned)
 task automatic rx_inline(input int idx, input longint off, input logic [63:0] data);
     logic [AXI_DATA_BITS-1:0] b [$];
-    logic [AXI_DATA_BITS-1:0] h = '0;
-    h[63:0] = {28'd0, 28'd8, 8'd2}; h[127:64] = {16'b0, 8'(idx), 40'(off)}; h[191:128] = data;
-    b.push_back(h);
+    logic [AXI_DATA_BITS-1:0] h = '0, d = '0;
+    int lane;
+    lane = int'(off % 64);
+    h[63:0] = {28'd0, 28'd64, 8'd4}; h[127:64] = {16'b0, 8'(idx), 40'(off - lane)}; h[191:128] = 64'hFF << lane;
+    d[8*lane +: 64] = data;
+    b.push_back(h); b.push_back(d);
     rx_lock.get();
-    rx_packet(64, b, {8'hFF, 40'd0});
+    rx_packet(128, b, {8'hFF, 40'd0});
     rx_lock.put();
 endtask
 
@@ -663,6 +692,26 @@ task automatic uwr_s(input longint uaddr, input int beats, input logic [63:0] fs
     uwin_lock.put();
 endtask
 
+// Runs of consecutive bytes in a mask: the writes it lands as
+function automatic int nruns(input logic [63:0] m);
+    int n = 0;
+    for (int i = 0; i < 64; i++) if (m[i] && (i == 0 || !m[i-1])) n++;
+    return n;
+endfunction
+
+// A masked write from the far side: RETH {0xFF, 0}, the header {op 4, len 64;
+// the line's reference {idx, line_off}; mask}, then the line d
+task automatic rx_masked(input int idx, input longint line_off, input logic [63:0] mask,
+                         input logic [AXI_DATA_BITS-1:0] d);
+    logic [AXI_DATA_BITS-1:0] b [$];
+    logic [AXI_DATA_BITS-1:0] h = '0;
+    h[63:0] = {28'd0, 28'd64, 8'd4}; h[127:64] = {16'b0, 8'(idx), 40'(line_off)}; h[191:128] = mask;
+    b.push_back(h); b.push_back(d);
+    rx_lock.get();
+    rx_packet(128, b, {8'hFF, 40'd0});
+    rx_lock.put();
+endtask
+
 task automatic replay_net();
     netreq_t pk [$];
     logic [AXI_DATA_BITS-1:0] nd [$], b [$];
@@ -740,20 +789,26 @@ function automatic longint beat_addr(input longint a, input int i, input int siz
     return al + (longint'(i) << size);
 endfunction
 
-// The R beats of a read at window offset woff: each the line its address
-// falls in, as the far host reads it (hpat at the window's far address
-// fbase + line; window 3: export 7 + 0x3000), or all ones for a read that
-// fails
+// The R beats of a read at window offset woff: on each beat the bytes it
+// carries (AXI: from its address to the end of its 2^size container), as the
+// far host holds them (hpat at the window's far address fbase + line;
+// window 3: export 7 + 0x3000), or all ones for a read that fails
 task automatic exp_read(input string name, input longint woff, input int arlen, input int size = 6,
                         input int burst = 1, input int id = 0, input bit fail = 0,
                         input logic [47:0] fbase = X7 + 48'h3000);
     for (int i = 0; i <= arlen; i++) begin
-        longint line = beat_addr(woff, i, size, burst) & ~64'h3F;
-        logic [AXI_DATA_BITS-1:0] want;
+        longint a    = beat_addr(woff, i, size, burst);
+        longint line = a & ~64'h3F;
+        int     lo   = int'(a % 64);
+        int     hi   = int'((a & ~((64'd1 << size) - 1)) % 64) + (1 << size);
+        logic [AXI_DATA_BITS-1:0] want, got;
         want = fail ? '1 : hpat(fbase + 48'(line));
         `CHECK(r_d.size() != 0, $sformatf("%s: R beat %0d missing", name, i))
         if (r_d.size() == 0) return;
-        `CHECK(r_d.pop_front() == want && r_id.pop_front() == id && r_l.pop_front() == (i == arlen) &&
+        got = r_d.pop_front();
+        for (int l = lo; l < hi; l++)
+            `CHECK(got[8*l +: 8] == want[8*l +: 8], $sformatf("%s: R beat %0d (line %h) byte %0d", name, i, line, l))
+        `CHECK(r_id.pop_front() == id && r_l.pop_front() == (i == arlen) &&
                r_rs.pop_front() == 2'b00, $sformatf("%s: R beat %0d (line %h)", name, i, line))
     end
 endtask
@@ -783,7 +838,7 @@ task automatic loop_gets(input string name, input int want_gets, input bit rever
         for (int j = 0; j < net_req[i].beats; j++) begin
             logic [AXI_DATA_BITS-1:0] d;
             d = n_d.pop_front(); void'(n_l.pop_front());
-            if (net_req[i].va == {8'hFF, 40'd0} && d[7:0] == 8'd3) reqs.push_back(d);
+            if (net_req[i].va == {8'hFF, 40'd0} && j == 0 && d[7:0] == 8'd3) reqs.push_back(d);
         end
     end
     if (want_gets >= 0)
@@ -819,15 +874,18 @@ task automatic loop_gets(input string name, input int want_gets, input bit rever
     quiesce();
 endtask
 
-// Get request k of the last loop_gets: from far reference fref, lines lines,
-// back to read slot slot (any slot if negative)
-task automatic chk_get(input string name, input int k, input logic [47:0] fref, input int lines, input int slot = -1);
+// Get request k of the last loop_gets: from far reference fref, bytes
+// bytes, back to read slot slot (any slot if negative); chk_get: whole lines
+task automatic chk_getb(input string name, input int k, input logic [47:0] fref, input int bytes, input int slot = -1);
     `CHECK(lg_reqs.size() > k, $sformatf("%s: no get request %0d", name, k))
     if (lg_reqs.size() <= k) return;
-    `CHECK(lg_reqs[k][127:64] == 64'(fref) && lg_reqs[k][191:176] == 16'(lines) && lg_reqs[k][175:168] == 8'hFE &&
+    `CHECK(lg_reqs[k][127:64] == 64'(fref) && lg_reqs[k][191:176] == 16'(bytes) && lg_reqs[k][175:168] == 8'hFE &&
            (slot < 0 || lg_reqs[k][167:128] == 40'(slot * 8192)),
-           $sformatf("%s: get from %h, %0d lines, back to %h; want %h, %0d lines, slot %0d", name,
-                     lg_reqs[k][127:64], lg_reqs[k][191:176], lg_reqs[k][167:128], fref, lines, slot))
+           $sformatf("%s: get from %h, %0d B, back to %h; want %h, %0d B, slot %0d", name,
+                     lg_reqs[k][127:64], lg_reqs[k][191:176], lg_reqs[k][167:128], fref, bytes, slot))
+endtask
+task automatic chk_get(input string name, input int k, input logic [47:0] fref, input int lines, input int slot = -1);
+    chk_getb(name, k, fref, 64 * lines, slot);
 endtask
 
 // ---------------------------------------------------------------------------
@@ -881,10 +939,12 @@ initial begin
         h = h0_d.pop_front();
         `CHECK(h[63:0] == p1[191:128] && h0_k.pop_front() == 64'hFF, "T3 local store: data")
         r = wr_ing.pop_front();
-        `CHECK(r.opcode == RC_RDMA_WRITE_ONLY && r.len == 64 && r.vaddr == {8'hFF, 40'd0}, "T3 rdma store: request")
+        `CHECK(r.opcode == RC_RDMA_WRITE_ONLY && r.len == 128 && r.vaddr == {8'hFF, 40'd0}, "T3 rdma store: request")
         h = n_d.pop_front();
-        `CHECK(h[63:0] == {28'd0, 28'd8, 8'd2} && h[127:64] == 64'(B2 + 48'h200) &&
-               h[191:128] == p2[63:0], "T3 rdma store: inline message")
+        `CHECK(h[63:0] == {28'd0, 28'd64, 8'd4} && h[127:64] == 64'(B2 + 48'h200) &&
+               h[191:128] == 64'hFF, "T3 rdma store: masked write header")
+        h = n_d.pop_front();
+        `CHECK(h[63:0] == p2[63:0], "T3 rdma store: masked write line")
     end
     $display("ok   T3 stores");
     clear();
@@ -1005,7 +1065,8 @@ initial begin
         n_local_t7 = n_local;
         `CHECK(n_local >= 2 && beats == 128 && n_st == 16,
                $sformatf("T7: ingress %0d local packets (%0d beats), %0d rdma stores", n_local, beats, n_st))
-        `CHECK(h0_d.size() == 128 && n_d.size() == 16, $sformatf("T7: %0d host / %0d net beats", h0_d.size(), n_d.size()))
+        // (each rdma store a masked write: header and line)
+        `CHECK(h0_d.size() == 128 && n_d.size() == 32, $sformatf("T7: %0d host / %0d net beats", h0_d.size(), n_d.size()))
         for (int j = 0; j < 128; j++) `CHECK(h0_d[j] == pat(U1 + 64'h8000 + 64*j), $sformatf("T7: host beat %0d", j))
         `CHECK(wr_rx.size() == 24 && h1_d.size() == 24, $sformatf("T7: %0d rx landings", wr_rx.size()))
         for (int k = 0; k < 24 && k < wr_rx.size(); k++)
@@ -1123,9 +1184,9 @@ initial begin
 
     // --- T11: a read of an rdma window is a get request: an 8 B load at
     //     window 3 offset 0x48 asks export 7 (window 3's far reference) for
-    //     the line at 0x3040, back to read slot 0 (op 3; lane1 = the
-    //     reference, lane2 = {1 line, {0xFE, slot 0}}); answered by loopback,
-    //     R is that line ---
+    //     exactly its 8 B at 0x3048, back to read slot 0 (op 3; lane1 = the
+    //     reference, lane2 = {8 B, {0xFE, slot 0}}); answered by loopback,
+    //     R carries them on their lanes ---
     begin
         logic [63:0] g0, g1, y0 [8], y1 [8];
         program_win(3, 1, 5, 0, R3, 64'h1_0000, U3);
@@ -1138,8 +1199,8 @@ initial begin
         quiesce();
         `CHECK(wr_ing.size() == 1 && wr_ing[0].opcode == RC_RDMA_WRITE_ONLY && wr_ing[0].vaddr == {8'hFF, 40'd0} &&
                wr_ing[0].len == 64 && wr_ing[0].pid == 5, $sformatf("T11: %0d ingress requests", wr_ing.size()))
-        `CHECK(n_d.size() == 1 && n_d[0][63:0] == {28'd0, 28'd8, 8'd3} && n_d[0][127:64] == 64'(R3 + 48'h40) &&
-               n_d[0][191:128] == {16'd1, 8'hFE, 40'd0}, "T11: get request message")
+        `CHECK(n_d.size() == 1 && n_d[0][63:0] == {28'd0, 28'd8, 8'd3} && n_d[0][127:64] == 64'(R3 + 48'h48) &&
+               n_d[0][191:128] == {16'd8, 8'hFE, 40'd0}, $sformatf("T11: get request message %h", n_d[0][191:0]))
         `CHECK(r_d.size() == 0 && rd_log.size() == 0 && wr_rd.size() == 0, "T11: answered before the far side")
         csr_rd(136, g1); `CHECK(g1 - g0 == 1, $sformatf("T11: %0d get requests counted", g1 - g0))
         loop_gets("T11", 1);
@@ -1174,9 +1235,10 @@ initial begin
     end
     $display("ok   T12 get answered");
 
-    // --- T12b: bad requests get the error completion only (all ones at
-    //     ret + len) and no read: no export, past the export's end, len 0,
-    //     misaligned source, misaligned return ---
+    // --- T12b: bad requests get the error completion only (8 B of all ones
+    //     after the lines the bytes fall in) and no read: no export, past the
+    //     export's end, len 0, a source not on a line into memory, misaligned
+    //     return ---
     begin
         logic [63:0] e0, e1;
         logic [47:0] ret [5];
@@ -1191,10 +1253,14 @@ initial begin
         rx_get(7, 64'h3000,            gword(lens[4], ret[4]));
         quiesce();
         `CHECK(rd_log.size() == 0, $sformatf("T12b: %0d host reads for bad requests", rd_log.size()))
-        `CHECK(wr_rd.size() == 5 && n_d.size() == 5, $sformatf("T12b: %0d completions", wr_rd.size()))
-        for (int i = 0; i < 5 && i < n_d.size(); i++)
-            `CHECK(wr_rd[i].vaddr == {8'hFF, 40'd0} && n_d[i][191:128] == '1 && n_d[i][127:64] == 64'(ret[i] + 48'(lens[i])),
-                   $sformatf("T12b: completion %0d: %h at %h", i, n_d[i][191:128], n_d[i][127:64]))
+        `CHECK(wr_rd.size() == 5 && n_d.size() == 10, $sformatf("T12b: %0d completions", wr_rd.size()))
+        for (int i = 0; i < 5 && 2*i + 1 < n_d.size(); i++) begin
+            int src  = (i == 3) ? 8 : 0;                       // the source's byte in its line
+            int alen = (src + lens[i] + 63) / 64 * 64;
+            `CHECK(wr_rd[i].vaddr == {8'hFF, 40'd0} && wr_rd[i].len == 128 && n_d[2*i][191:128] == 64'hFF &&
+                   n_d[2*i][127:64] == 64'(ret[i] + 48'(alen)) && n_d[2*i+1][63:0] == '1,
+                   $sformatf("T12b: completion %0d: %h at %h", i, n_d[2*i+1][63:0], n_d[2*i][127:64]))
+        end
         csr_rd(139, e1);
         `CHECK(e1 - e0 == 5, $sformatf("T12b: %0d error completions counted", e1 - e0))
         clear();
@@ -1247,7 +1313,7 @@ initial begin
                     if (d != pat(U2 + longint'(net_req[i].va - B2) + 64*j)) bad++;
                     ing_beats++;
                 end else if (net_req[i].va == {8'hFF, 40'd0}) begin
-                    cmps++;
+                    cmps += (j == 0);
                 end else begin
                     longint k = longint'(net_req[i].va[39:0]) / 64'h2_0000;
                     longint at = longint'(net_req[i].va[39:0]) % 64'h2_0000;
@@ -1458,14 +1524,15 @@ initial begin
 
     // --- T21: CPU loads chain inside lines: 12 x 32 B loads (arsize 5) from
     //     0xB020, each where the last ended, then two 64 B loads (the first
-    //     unaligned, 0xB1A0): one get of the 8 lines 0xB000-0xB1FF ---
+    //     unaligned, 0xB1A0: its bytes end at its 64 B container's end,
+    //     0xB1C0): one get of exactly the bytes 0xB020-0xB1FF (480 B) ---
     begin
         clear();
         for (int k = 0; k < 12; k++) uread(U3 + 64'hB020 + 32*k, 0, 5, 1, k);
         uread(U3 + 64'hB1A0, 0, 6, 1, 12);
         uread(U3 + 64'hB1C0, 0, 6, 1, 13);
         loop_gets("T21", 1);
-        chk_get("T21", 0, R3 + 48'hB000, 8);
+        chk_getb("T21", 0, R3 + 48'hB020, 480);
         for (int k = 0; k < 12; k++) exp_read($sformatf("T21 load %0d", k), 64'hB020 + 32*k, 0, 5, 1, k);
         exp_read("T21 load 12", 64'hB1A0, 0, 6, 1, 12);
         exp_read("T21 load 13", 64'hB1C0, 0, 6, 1, 13);
@@ -2307,6 +2374,191 @@ initial begin
                      (wr_rx.size() != 0) ? wr_rx[wr_rx.size() - 1].vaddr : 48'h0))
     clear();
     $display("%s T47 (C5) an MSI message (4 B) lands after the data", (errors == e0) ? "ok  " : "FAIL");
+
+    // --- T48: masked writes of every shape land exactly, one write per run
+    //     of bytes, through Loom (window 3) and on a local window (window 1),
+    //     without and with backpressure: a single byte at every lane, every
+    //     other byte (32 runs), all but one byte, the two end bytes, 8 B
+    //     runs with gaps, 4 B in a line's first 8, 60 B, 16 random masks ---
+    e0 = errors;
+    for (int pass = 0; pass < 2; pass++) begin
+        logic [63:0] masks [$];
+        int nr;
+        masks.delete();
+        nr = 0;
+        for (int l = 0; l < 64; l++) masks.push_back(64'd1 << l);
+        masks.push_back(64'h5555_5555_5555_5555); masks.push_back(64'hAAAA_AAAA_AAAA_AAAA);
+        masks.push_back(~(64'd1 << 17));          masks.push_back(64'h8000_0000_0000_0001);
+        masks.push_back(64'h00FF_00FF_00FF_00FF); masks.push_back(64'hF0);
+        masks.push_back(64'h0FFF_FFFF_FFFF_FFF0);
+        for (int k = 0; k < 16; k++) masks.push_back({$urandom, $urandom});
+        foreach (masks[k]) nr += nruns(masks[k]);
+        bp = pass;
+        clear(); wexp.delete();
+        foreach (masks[k]) uwr_s(U3 + 64'h8000 + 64'h2000 * pass + 64*k, 1, masks[k], masks[k]);
+        replay_net();
+        landed_rx();
+        chk_landed($sformatf("T48 window 3, bp %0d", pass), U3, X7 + 48'h3000);
+        `CHECK(wr_rx.size() == nr, $sformatf("T48 window 3, bp %0d: %0d landing writes for %0d runs", pass, wr_rx.size(), nr))
+        foreach (wr_rx[i]) `CHECK(wr_rx[i].last && h1_l[i] && h1_k[i] == hkeep(int'(wr_rx[i].len)),
+                                  $sformatf("T48: landing write %0d: last %0d tlast %0d keep %h", i, wr_rx[i].last, h1_l[i], h1_k[i]))
+        clear(); wexp.delete();
+        foreach (masks[k]) uwr_s(U1 + 64'h4_0000 + 64'h2000 * pass + 64*k, 1, masks[k], masks[k]);
+        quiesce();
+        landed_local();
+        chk_landed($sformatf("T48 window 1, bp %0d", pass), U1, B1);
+        `CHECK(wr_ing.size() == nr, $sformatf("T48 window 1, bp %0d: %0d local writes for %0d runs", pass, wr_ing.size(), nr))
+        clear();
+    end
+    bp = 0;
+    $display("%s T48 masked writes of every shape land exactly, one write per run", (errors == e0) ? "ok  " : "FAIL");
+
+    // --- T49: a masked write lands only inside its export (export 2, 1 MiB):
+    //     its last byte lands; a byte one past its end, an empty mask and an
+    //     export that is not there are dropped and counted; a packet behind
+    //     them still lands ---
+    e0 = errors;
+    begin
+        logic [63:0] d0, d1;
+        logic [AXI_DATA_BITS-1:0] ln;
+        clear();
+        csr_rd(41, d0);
+        ln = pat(64'h77);
+        rx_masked(2, 64'hF_FFC0, 64'h8000_0000_0000_0000, ln);
+        rx_masked(2, 64'h10_0000, 64'h1, ln);
+        rx_masked(2, 64'h100, 64'h0, ln);
+        rx_masked(9, 64'h0, 64'hFF, ln);
+        rx_bulk(2, 64'h200, 128);
+        quiesce();
+        csr_rd(41, d1);
+        `CHECK(d1 - d0 == 3, $sformatf("T49: %0d dropped, want 3", d1 - d0))
+        `CHECK(wr_rx.size() == 2 && wr_rx[0].vaddr == X2 + 48'hF_FFFF && wr_rx[0].len == 1 &&
+               wr_rx[1].vaddr == X2 + 48'h200 && wr_rx[1].len == 128,
+               $sformatf("T49: %0d landing writes (want the last byte, then the packet)", wr_rx.size()))
+        begin
+            logic [AXI_DATA_BITS-1:0] b0;
+            logic [AXI_DATA_BITS/8-1:0] k0;
+            b0 = (h1_d.size() != 0) ? h1_d[0] : '0;
+            k0 = (h1_k.size() != 0) ? h1_k[0] : '0;
+            `CHECK(h1_d.size() == 3 && b0[7:0] === ln[511:504] && k0 === 64'h1,
+                   $sformatf("T49: %0d beats; the last byte landed as %h keep %h", h1_d.size(), b0[7:0], k0))
+        end
+        clear();
+    end
+    $display("%s T49 a masked write lands only inside its export", (errors == e0) ? "ok  " : "FAIL");
+
+    // --- T50: loads of every size at every lane read exactly their bytes at
+    //     the far side and answer them on their lanes; a narrow INCR burst
+    //     (8 x 1 B from 0x2601), an INCR burst whose first beat is partial
+    //     (4 x 16 B from 0x2638: 56 B), a FIXED burst (4 beats of the same
+    //     4 B: read once), a chain of 2 B loads over three lines (one get);
+    //     a WRAP burst is not served (all ones, no get) ---
+    e0 = errors;
+    for (int sz = 0; sz <= 6; sz++)
+        for (int lane = 0; lane < 64; lane += (1 << sz)) begin
+            longint off;
+            off = 64'h2000 + 64*sz + lane;
+            uread(U3 + off, 0, sz, 1, lane);
+            loop_gets("T50", 1);
+            `CHECK(lg_rd.size() == 1 && lg_rd[0].vaddr == X7 + 48'h3000 + 48'(off) && lg_rd[0].len == (1 << sz),
+                   $sformatf("T50: a %0d B load at +%0h: the far side read %0d B at +%0h", 1 << sz, off,
+                             (lg_rd.size() != 0) ? int'(lg_rd[0].len) : -1, (lg_rd.size() != 0) ? lg_rd[0].vaddr - X7 - 48'h3000 : 0))
+            exp_read("T50", off, 0, sz, 1, lane);
+            `CHECK(r_d.size() == 0, "T50: extra R beats")
+            clear();
+        end
+    begin
+        longint off [4];
+        int arl [4], asz [4], abu [4], want [4];
+        off  = '{64'h2601, 64'h2638, 64'h2704, 64'h2800};
+        arl  = '{7, 3, 3, 3};
+        asz  = '{0, 4, 2, 4};
+        abu  = '{1, 1, 0, 2};
+        want = '{8, 56, 4, 0};
+        for (int k = 0; k < 4; k++) begin
+            uread(U3 + off[k], arl[k], asz[k], abu[k], k);
+            loop_gets($sformatf("T50 burst %0d", k), (want[k] > 0) ? 1 : 0);
+            if (want[k] > 0)
+                `CHECK(lg_rd.size() == 1 && lg_rd[0].vaddr == X7 + 48'h3000 + 48'(off[k]) && lg_rd[0].len == want[k],
+                       $sformatf("T50 burst %0d: the far side read %0d B at +%0h, want %0d at +%0h", k,
+                                 (lg_rd.size() != 0) ? int'(lg_rd[0].len) : -1,
+                                 (lg_rd.size() != 0) ? lg_rd[0].vaddr - X7 - 48'h3000 : 0, want[k], off[k]))
+            exp_read($sformatf("T50 burst %0d", k), off[k], arl[k], asz[k], abu[k], k, want[k] == 0);
+            `CHECK(r_d.size() == 0, "T50: extra R beats")
+            clear();
+        end
+        for (int k = 0; k < 60; k++) uread(U3 + 64'h2902 + 2*k, 0, 1, 1, k);
+        loop_gets("T50 chain", 1);
+        chk_getb("T50 chain", 0, R3 + 48'h2902, 120);
+        `CHECK(lg_rd.size() == 1 && lg_rd[0].len == 120, "T50 chain: the far side's read")
+        for (int k = 0; k < 60; k++) exp_read($sformatf("T50 chain %0d", k), 64'h2902 + 2*k, 0, 1, 1, k);
+        clear();
+    end
+    $display("%s T50 loads of every size at every lane, and bursts, read exactly their bytes", (errors == e0) ? "ok  " : "FAIL");
+
+    // --- T51: the realigner. Window 8's far reference is half a page off
+    //     (export 7 + 0x5800), so a read may cross the far host's page
+    //     (0x6000) and the shell returns it as two DMA reads, each from lane
+    //     0: 4 lines from 0x7C0 (crossing it), and 2 B loads chained across
+    //     it from 0x7F2. Then the host-read mock splits every read every
+    //     40 B (any boundary): loads of every size at odd lanes, a whole
+    //     page, a chain of 4 B loads from 0x3A04 ---
+    e0 = errors;
+    program_win(8, 1, 5, 0, {8'd7, 40'h5800}, 64'h1000, U8);
+    begin
+        clear();
+        uread(U8 + 64'h7C0, 3, 6, 1, 1);
+        loop_gets("T51 across the far page", 1);
+        `CHECK(lg_rd.size() == 1 && lg_rd[0].vaddr == X7 + 48'h5FC0 && lg_rd[0].len == 256, "T51: the far side's read across its page")
+        exp_read("T51 across the far page", 64'h7C0, 3, 6, 1, 1, 0, X7 + 48'h5800);
+        clear();
+        for (int k = 0; k < 20; k++) uread(U8 + 64'h7F2 + 2*k, 0, 1, 1, k);
+        loop_gets("T51 chain across the far page", 1);
+        `CHECK(lg_rd.size() == 1 && lg_rd[0].vaddr == X7 + 48'h5FF2 && lg_rd[0].len == 40, "T51: the far side's chained read")
+        for (int k = 0; k < 20; k++) exp_read($sformatf("T51 chain %0d", k), 64'h7F2 + 2*k, 0, 1, 1, k, 0, X7 + 48'h5800);
+        clear();
+        hfrag = 40;
+        for (int sz = 0; sz <= 6; sz++)
+            for (int lane = 1; lane < 64; lane += 21) begin
+                longint off;
+                int l;
+                l   = lane & ~((1 << sz) - 1);
+                off = 64'h3000 + 64*sz + l;
+                uread(U3 + off, 0, sz, 1, sz);
+                loop_gets("T51 split", 1);
+                exp_read($sformatf("T51 split: %0d B at +%0h", 1 << sz, off), off, 0, sz, 1, sz);
+                clear();
+            end
+        uread(U3 + 64'h4000, 63, 6, 1, 7);
+        loop_gets("T51 split page", 1);
+        `CHECK(lg_rd.size() == 1 && lg_rd[0].len == 4096, "T51: the page's read")
+        exp_read("T51 split page", 64'h4000, 63, 6, 1, 7);
+        clear();
+        for (int k = 0; k < 50; k++) uread(U3 + 64'h3A04 + 4*k, 0, 2, 1, k);
+        loop_gets("T51 split chain", 1);
+        chk_getb("T51 split chain", 0, R3 + 48'h3A04, 200);
+        for (int k = 0; k < 50; k++) exp_read($sformatf("T51 split chain %0d", k), 64'h3A04 + 4*k, 0, 2, 1, k);
+        clear();
+        hfrag = 4096;
+    end
+    $display("%s T51 the realigner: reads split by the shell land on their lanes", (errors == e0) ? "ok  " : "FAIL");
+
+    // --- T52: 32 narrow loads in flight at once (4 B, each in its own line
+    //     at its own lane): 32 gets, each read exactly, back to back through
+    //     the realigner; all answered ---
+    e0 = errors;
+    begin
+        clear();
+        for (int k = 0; k < 32; k++) uread(U3 + 64'h6000 + 68*k, 0, 2, 1, k);
+        loop_gets("T52", 32);
+        `CHECK(lg_rd.size() == 32, $sformatf("T52: %0d far reads", lg_rd.size()))
+        foreach (lg_rd[k])
+            `CHECK(lg_rd[k].vaddr == X7 + 48'h9000 + 48'(68*k) && lg_rd[k].len == 4, $sformatf("T52: far read %0d", k))
+        for (int k = 0; k < 32; k++) exp_read($sformatf("T52 load %0d", k), 64'h6000 + 68*k, 0, 2, 1, k);
+        `CHECK(r_d.size() == 0, "T52: extra R beats")
+        clear();
+    end
+    $display("%s T52 32 narrow loads in flight", (errors == e0) ? "ok  " : "FAIL");
 
     if (errors == 0) $display("TB PASS (tb_loom_switch_top)");
     else             $display("TB FAIL (tb_loom_switch_top): %0d errors", errors);

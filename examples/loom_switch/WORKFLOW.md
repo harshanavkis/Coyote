@@ -265,16 +265,18 @@ queue).
    | B | `0x4000`–`0x4FFF` | filling |
    | C | `0x5000`–`0x57FF` | the fence's partial beat (a store in window 2, which doesn't continue the run) |
 
-   The fence beat itself becomes a **store**: one 8 B word, queued behind C.
-   Packets and stores share one queue, so nothing overtakes anything.
+   The fence beat itself becomes a **masked write**: its line with the byte
+   mask of its 8 B, queued behind C. Packets and masked writes share one
+   queue, so nothing overtakes anything.
 8. **Send.** Each packet becomes one request to the RoCE stack, posted only
    while fewer than `TX_CTL` packets are unacked:
    ```
    A: sq_wr {RC_RDMA_WRITE_ONLY, RAW, STRM_RDMA, pid 0, vaddr 0x0100_0000_3000, len 4096, last 1}
    B:                                                    vaddr 0x0100_0000_4000, len 4096
    C:                                                    vaddr 0x0100_0000_5000, len 2048
-   fence: {RC_RDMA_WRITE_ONLY, vaddr 0xFF00_0000_0000 (INLINE_EXP), len 64}
-          + one beat {lane0: op WRITE_INLINE, len 8; lane1: 0x0200_0000_0000; lane2: the count}
+   fence: {RC_RDMA_WRITE_ONLY, vaddr 0xFF00_0000_0000 (INLINE_EXP), len 128}
+          + a header beat {lane0: op WRITE_MASKED, len 64; lane1: 0x0200_0000_0000; lane2: mask 0xFF}
+          + the line (the count in lane 0)
    ```
    - Bulk payload follows its request with **no header**.
    - `vaddr` becomes the packet's RETH, so it says where that packet lands.
@@ -303,9 +305,10 @@ queue).
     ahead, while A's beats are still streaming. `last = 0`: no completion
     writeback per packet. The shell ends each write by its byte count.
 12. **The fence.** Its announcement says `INLINE_EXP`, so `loom_rx` waits for
-    its beat, looks up export 2 from the beat's lane 1, and posts the exact
-    8 B: `sq_wr {LOCAL_WRITE, pid 1, 0x7f3a_0120_0000, 8, last 1}` with the
-    count in lane 0.
+    its header, looks up export 2 from lane 1, and writes exactly the masked
+    bytes, one write per run of consecutive bytes (here one):
+    `sq_wr {LOCAL_WRITE, pid 1, 0x7f3a_0120_0000, 8, last 1}` with the count
+    in lane 0.
 13. **The shell's write path (rose U280).**
     - `local_credits_host_wr` queues up to 4 requests on stream 1. It splits
       each at PMTU and releases one only once all its data is in its 512-beat
@@ -330,10 +333,9 @@ The same as §4, from step 5 on. Only the producer changes.
    `memcpy(w + 0x3000, buf, 10240); _mm_sfence(); *(uint64_t *)(w + 0x0100_0000) = n; _mm_sfence();`.
 2. The write-combining buffers flush whole 64 B lines as full-line writes,
    which become full beats and join packets exactly like the copy engine's
-   bursts. Anything flushed partially (an 8 B store, a 32 B half line)
-   arrives with partial byte enables and becomes **stores**. Each whole 8 B
-   word is one inline message, and partial words are dropped and counted
-   (CSR 93).
+   bursts. Anything flushed partially (an 8 B store, a 32 B half line, a
+   1 B store) arrives with partial byte enables and becomes one **masked
+   write**: exactly the bytes enabled.
 3. The flag store closes the open packet and follows it, so rose sees the
    data before the flag.
    The write-combining buffers flush lines in no fixed address order, so
@@ -345,12 +347,8 @@ The same as §4, from step 5 on. Only the producer changes.
 The window doesn't care what produced the writes: a copy engine, a CPU, or
 anything else that can write a PCIe address.
 
-**Limit (prototype).** Only whole, aligned 8 B words are delivered. A byte or
-4 B store, or the tail of a copy whose length is not a multiple of 8, arrives
-as a partial word and is dropped (CSR 93). Copy whole words: `memcpy` of a
-multiple of 8 bytes, or `cThread::uwinWrite`, which stores each aligned word
-once. Carrying a byte mask in the store message would lift this; it is not
-built.
+Every byte written is delivered, whatever the store's size or alignment
+(2026-12-03, DESIGN 25; before, only whole aligned 8 B words were).
 
 ## 6. Other endpoints
 
@@ -405,34 +403,38 @@ on the wire a get is two writes.
     the window puts, reading it gets.
 - **The read (reader's U280, `loom_read`).** A read of the window (AXI AR on
   the uwin) takes one of 64 read slots, looks its address up in the window
-  table, and works out the 64 B lines its beats fall in (at most 64: a burst
-  stays inside its 4 KiB page). Reads that continue each other share one get
+  table, and works out the bytes it reads (from its address to the end of
+  its last beat; at most 4 KiB: a burst stays inside its 4 KiB page). Reads
+  that continue each other share one get
   (DESIGN 7): a read of the same window and page starting where the last one
   ended joins the open get, which is sent when a read that does not continue
   it arrives, at the end of its page, or after 32 cycles with no read
   joining. `loom_ingress` sends the get as one 64 B inline message with op
-  `GET_REQ` (3): lane 1 = the window's reference + the first line's offset,
-  lane 2 = the request word `{lines [63:48], {0xFE, slot * 8 KiB}}`, the slot
+  `GET_REQ` (3): lane 1 = the window's reference + the first byte's offset,
+  lane 2 = the request word `{bytes [63:48], {0xFE, slot * 8 KiB}}`, the slot
   being the get's first read's. It goes out in the ingress queue's order,
   after the packet being gathered (closed first), so a read leaves after
   every write taken before it.
 - **rose.**
   - `loom_rx` checks the source against its exports: export there, in
-    bounds, 64 B-aligned, length not 0. It hands `loom_rd` a job.
-  - `loom_rd` reads the lines (`sq_rd`, host stream 1), up to 32 jobs ahead,
-    and sends them back in PMTU packets, RETH = the return reference +
-    offset, each posted once its data is buffered. Then one inline store of
-    the request word to return reference + length: the completion.
-  - A rejected request gets that store only, carrying all ones.
+    bounds, length not 0, and at most one packet of lines for a switch's
+    read (whole lines for a get into memory). It hands `loom_rd` a job.
+  - `loom_rd` reads exactly those bytes (`sq_rd`, host stream 1), up to 32
+    jobs ahead, puts each on its lane (the shell returns them packed from
+    lane 0), and sends back the lines they fall in, in PMTU packets, RETH =
+    the return reference + offset, each posted once its data is buffered.
+    A get into memory then gets the request word as a masked write of 8 B
+    after the lines: the completion.
+  - A rejected request gets that completion only, carrying all ones.
   - The answers share `sq_wr`, the ack window and the payload stream with
     rose's own ingress, in request order.
 - **Back on the reader's U280.** `loom_rx` sees export index 0xFE: the
   answer's lines go into the slot's buffer (URAM, 4 KiB per slot) instead of
   host memory, and the completion marks the get done (8 KiB of reference
-  space per slot, so return reference + length still names the slot when
-  the word is all ones). `loom_read` answers R in AR order: each beat is the
-  line its address falls in, from its get's buffer, which is kept until the
-  get's last read is answered.
+  space per slot, so the completion's reference still names the slot).
+  `loom_read` answers R in AR order: each beat is the line its address falls
+  in, from its get's buffer, which is kept until the get's last read is
+  answered; the beat's bytes are those the read asked for.
 - **Failures.** A read with no window, on a local window, past the window's
   end, or rejected by rose returns all ones (what a failed PCIe read
   returns), counted at words 194 (per read) and 195 (per get). Nothing times out: a read whose answer

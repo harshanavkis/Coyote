@@ -106,6 +106,9 @@ interrupts change.
 - **U4, order inside the U280.** The device's writes enter the U280 through the AXI bridge, its read data through the
   H2C engine. Whether the IP keeps them in PCIe order is unknown. The sequencer (3.2) is only as good as that order.
   To be measured on hardware.
+- **U5, the size of a load.** The switch learns a read's bytes from the AXI read the bridge presents: araddr, arsize and
+  arlen. If the bridge presents a 4 B load as a full-width read (arsize 6), the switch reads to the end of the line, and
+  exact reads (3.1) need the bridge's byte enables some other way. To be tested on hardware.
 
 ## 5. Verification
 

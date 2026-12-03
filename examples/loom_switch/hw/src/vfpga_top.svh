@@ -134,6 +134,7 @@ logic                  job_valid, job_ready, job_err;
 logic [PID_BITS-1:0]   job_pid;
 logic [VADDR_BITS-1:0] job_va;
 logic [22:0]           job_len;
+logic [5:0]            job_lane;
 logic [47:0]           job_ret;
 logic [63:0]           job_cval;
 logic cnt_rd_job, cnt_rd_err, cnt_rd_pkt, cnt_rd_cmp, cnt_rd_wait, cnt_rd_starve;
@@ -321,7 +322,7 @@ loom_rx #(.N_SLOTS(N_RD_REG)) inst_loom_rx (
     .wr_req(rx_wr_req), .wr_valid(rx_wr_valid),
     .wr_ready(sq_wr.ready),
     .m_job_valid(job_valid), .m_job_ready(job_ready), .m_job_pid(job_pid), .m_job_va(job_va),
-    .m_job_len(job_len), .m_job_ret(job_ret), .m_job_cval(job_cval), .m_job_err(job_err),
+    .m_job_len(job_len), .m_job_lane(job_lane), .m_job_ret(job_ret), .m_job_cval(job_cval), .m_job_err(job_err),
     .m_land_valid(land_valid), .m_land_line(land_line), .m_land_data(land_data),
     .m_cmp_valid(rcmp_valid), .m_cmp_slot(rcmp_slot), .m_cmp_err(rcmp_err),
     .s_tdata(rxf_tdata), .s_tkeep(rxf_tkeep),
@@ -344,10 +345,10 @@ loom_rx #(.N_SLOTS(N_RD_REG)) inst_loom_rx (
 loom_rd #(.NET_DEST(0), .RD_DEST(1), .RD_AHEAD(32), .BUF_BEATS(512)) inst_loom_rd (
     .aclk(aclk), .aresetn(aresetn),
     .s_job_valid(job_valid), .s_job_ready(job_ready), .s_job_pid(job_pid), .s_job_va(job_va),
-    .s_job_len(job_len), .s_job_ret(job_ret), .s_job_cval(job_cval), .s_job_err(job_err),
+    .s_job_len(job_len), .s_job_lane(job_lane), .s_job_ret(job_ret), .s_job_cval(job_cval), .s_job_err(job_err),
     .qp_pid(rd_qp_pid),
     .rd_req(sq_rd.data), .rd_valid(sq_rd.valid), .rd_ready(sq_rd.ready),
-    .s_tdata(axis_host_recv[1].tdata), .s_tvalid(axis_host_recv[1].tvalid),
+    .s_tdata(axis_host_recv[1].tdata), .s_tkeep(axis_host_recv[1].tkeep), .s_tvalid(axis_host_recv[1].tvalid),
     .s_tready(axis_host_recv[1].tready),
     .wr_req(rd_wr_req), .wr_valid(rd_wr_valid),
     .wr_ready(sq_wr.ready && !rx_takes_wr && sel_rd),

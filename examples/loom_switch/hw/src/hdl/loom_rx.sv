@@ -10,25 +10,32 @@ import lynxTypes::*;
  *
  *   bulk packet:  land its payload at export.base + offset under export.pid,
  *                 if offset + len <= export.len - else drop it, counted
- *   inline store: index INLINE_EXP, one 64 B beat {lane0 op WRITE_INLINE,
- *                 len 8; lane1 the word's reference; lane2 data} - land the
- *                 exact 8 B
- *   get request:  the same beat with op GET_REQ {lane1 the reference to read
- *                 here; lane2 the request word {len/64 [63:48], the
- *                 requester's return reference [47:0]}} - a job for loom_rd
- *                 (m_job), which reads and writes back. A request with no
- *                 export, out of bounds, len 0 or not 64 B-aligned (source or
- *                 return) is still a job, marked err: loom_rd answers it with
- *                 the error completion only. The beat waits while the job
- *                 queue is full.
+ *   masked write: index INLINE_EXP, 128 B: a header beat {lane0 op
+ *                 WRITE_MASKED, len 64; lane1 the line's reference; lane2
+ *                 the 64-bit byte mask}, then the line - write exactly the
+ *                 masked bytes: one write per run of consecutive bytes
+ *                 (loom_mask_run), lowest first, each with last = 1 and
+ *                 tlast, its bytes from lane 0. Dropped (counted) if no
+ *                 export holds the masked bytes or the mask is empty.
+ *   get request:  index INLINE_EXP, one 64 B beat {lane0 op GET_REQ, len 8;
+ *                 lane1 the reference to read here (any byte); lane2 the
+ *                 request word {bytes [63:48], the requester's return
+ *                 reference [47:0]}} - a job for loom_rd (m_job), which
+ *                 reads exactly those bytes and writes back the lines they
+ *                 fall in. A request with no export, out of bounds, no
+ *                 bytes, a return reference not 64 B-aligned, more lines
+ *                 than one packet (a switch's read, RRET_EXP), or partial
+ *                 lines into memory (any other return) is still a job,
+ *                 marked err: loom_rd answers it with the error completion
+ *                 only. The beat waits while the job queue is full.
  *   read answer:  a packet whose index is RRET_EXP answers one of THIS
  *                 switch's gets (loom_read): its RETH is {RRET_EXP, region *
  *                 8 KiB + offset}, and its lines go to the region's buffer
  *                 (m_land) instead of host memory. A get is one packet (at
  *                 most 4 KiB), so its last beat completes the get (m_cmp:
  *                 the region, no error). A get the far side rejected is
- *                 answered by an inline store of all ones to RRET_EXP
- *                 (m_cmp with the error).
+ *                 answered by a masked write to RRET_EXP (m_cmp with the
+ *                 error).
  *
  * The stack announces every packet on rq_wr (its RETH address and payload
  * length) before the packet's beats arrive (axis_mux_user_rq passes a
@@ -42,15 +49,15 @@ import lynxTypes::*;
  * ahead of the one streaming: the shell always has the next descriptor,
  * which is what lets the host write path run at the wire's rate. The data
  * side follows the same order: it streams each posted packet's beats,
- * drains a dropped one's, and lands an inline store (whose target is in its
- * beat, so the generator waits for it - writes leave in stream order).
+ * drains a dropped one's, and lands a masked write (whose target is in its
+ * header, so the generator waits for it - writes leave in stream order).
  *
  * Bulk writes go with last = 0: no completion writeback (a writeback per
  * packet costs the host write path ~28 cycles a packet) and no tlast; the
  * shell ends them by byte count, as it ends every FIRST/MIDDLE fragment
  * (axis_mux_host_sink counts beats; mmu_arbiter sets last on the DMA
- * request itself). The 8 B store keeps last = 1 and tlast, the form proven
- * on hardware.
+ * request itself). A masked write's runs keep last = 1 and tlast, the form
+ * of the 8 B store proven on hardware.
  *
  * Beats nothing announced are swallowed and counted (cnt_rx_orphan): the
  * head of a packet the stack streamed and then dropped must not land.
@@ -94,13 +101,16 @@ module loom_rx #(
     input  logic                        s_tlast,
     /* verilator lint_on UNUSED */
 
-    // Get jobs (to loom_rd): read len bytes at va under pid, write them back
-    // to ret, then cval to ret + len; err = answer with the error completion
+    // Get jobs (to loom_rd): read len bytes at va under pid, write the lines
+    // they fall in back to ret (the first byte on lane `lane`, its offset in
+    // its line as the requester names it), then cval after them; err =
+    // answer with the error completion only
     output logic                        m_job_valid,
     input  logic                        m_job_ready,
     output logic [PID_BITS-1:0]         m_job_pid,
     output logic [VADDR_BITS-1:0]       m_job_va,
     output logic [22:0]                 m_job_len,
+    output logic [5:0]                  m_job_lane,
     output logic [47:0]                 m_job_ret,
     output logic [63:0]                 m_job_cval,
     output logic                        m_job_err,
@@ -139,8 +149,8 @@ module loom_rx #(
     output logic                        cnt_rx_rq_ovfl   // an rq_wr arrived with the queue full (must be 0)
 );
 
-localparam [7:0] MSG_OP_WRITE_INLINE = 8'd2;   // keep in sync with loom_ingress.sv
-localparam [7:0] MSG_OP_GET_REQ      = 8'd3;
+localparam [7:0] MSG_OP_GET_REQ      = 8'd3;   // keep in sync with loom_ingress.sv / loom_rd.sv
+localparam [7:0] MSG_OP_WRITE_MASKED = 8'd4;
 localparam [7:0] INLINE_EXP          = 8'hFF;
 localparam [7:0] RRET_EXP            = 8'hFE;  // keep in sync with loom_read.sv
 localparam integer SLOT_W = $clog2(N_SLOTS);
@@ -216,7 +226,7 @@ logic [PID_BITS-1:0]   l_pid;
 logic [VADDR_BITS-1:0] l_va;
 logic [PLEN_W-1:0]     l_len;
 logic [LINE_W-1:0]     l_line;       // a read answer's first line in the slot buffer
-logic                  g_block;      // an inline store is between L and its landing
+logic                  g_block;      // a message for this switch is between L and its end
 
 // Posted-ahead packets, for the data side: {line, kind, beats}
 logic [LINE_W+BTS_W+1:0] oq_mem [RX_WR_OUTSTANDING];
@@ -229,7 +239,7 @@ wire                   oq_full  = (oq_cnt == OQ_W'(RX_WR_OUTSTANDING));
 wire [39:0]  e_off   = e_addr[39:0];
 assign xa_idx = e_addr[47:40];
 wire [40:0]  e_end   = {1'b0, e_off} + 41'(e_len);
-wire e_inline = (xa_idx == INLINE_EXP) && (e_len == PLEN_W'(64));
+wire e_inline = (xa_idx == INLINE_EXP) && ((e_len == PLEN_W'(64)) || (e_len == PLEN_W'(128)));
 wire e_ok     = xa_hit && (e_len != '0) && (e_len[5:0] == 6'b0) && (e_end <= {1'b0, xa_len});
 // A read answer: whole lines inside the first 4 KiB of a slot's 8 KiB
 wire e_rret   = (xa_idx == RRET_EXP);
@@ -242,51 +252,72 @@ wire l_post  = l_valid && (l_kind == K_WRITE) && !oq_full;
 wire l_pass  = l_valid && (l_kind != K_WRITE) && !oq_full;
 wire l_done  = (l_post && wr_ready) || l_pass;
 wire l_load  = e_valid && !g_block && (!l_valid || l_done) &&
-               !(l_pass && (l_kind == K_INLINE));          // nothing after an inline until it lands
+               !(l_pass && (l_kind == K_INLINE));          // nothing after a message until it is done
 assign e_pop = l_load;
 
 // ---------------------------------------------------------------------------
 // Data side
 // ---------------------------------------------------------------------------
-typedef enum logic [2:0] { D_IDLE, D_WRITE, D_DROP, D_INL_HDR, D_INL_DATA, D_RRET } dstate_t;
+typedef enum logic [2:0] { D_IDLE, D_WRITE, D_DROP, D_INL_HDR, D_MRUN, D_MBEAT, D_MDROP, D_RRET } dstate_t;
 dstate_t dstate;
 logic [BTS_W-1:0]      d_left;
 logic [LINE_W-1:0]     d_line;
-logic [63:0]           d_inline;
+// a masked write being written: its target, its bytes not yet written
+logic [PID_BITS-1:0]   x_pid;
+logic [VADDR_BITS-1:0] x_va;
+logic [63:0]           x_mask;
+logic                  x_first;
+logic [5:0]            r_start, run_start;
+logic [6:0]            r_len, run_len;
+logic [63:0]           run_rest;
+
+loom_mask_run inst_run (.mask(x_mask), .start(run_start), .len(run_len), .rest(run_rest));
 
 wire oq_take = (dstate == D_IDLE) && !oq_empty;
 wire [BTS_W-1:0] oq_beats = oq_mem[oq_rp][BTS_W-1:0];
 wire [1:0]       oq_kind  = oq_mem[oq_rp][BTS_W +: 2];
 wire [LINE_W-1:0] oq_line = oq_mem[oq_rp][BTS_W+2 +: LINE_W];
 
-// An inline store's header, on the stream
+// A message's header, on the stream
 wire [7:0]       i_op  = s_tdata[7:0];
 wire [27:0]      i_len = s_tdata[35:8];
 wire [VADDR_BITS-1:0] i_ref = s_tdata[64 +: VADDR_BITS];
 assign xb_idx = i_ref[47:40];
-wire [40:0]      i_end = {1'b0, i_ref[39:0]} + 41'd8;
-wire i_ok = (s_tdata[63:36] == '0) && (i_op == MSG_OP_WRITE_INLINE) && (i_len == 28'd8) &&
-            (i_ref[2:0] == 3'b0) && xb_hit && (i_end <= {1'b0, xb_len});
 wire i_here = (dstate == D_INL_HDR) && s_tvalid;
-// A rejected get's completion: an inline store to RRET_EXP (lane1 = the
-// region's return reference + len, lane2 all ones)
-wire rr_is = (s_tdata[63:36] == '0) && (i_op == MSG_OP_WRITE_INLINE) && (i_len == 28'd8) &&
-             (i_ref[47:40] == RRET_EXP);
-wire rr_ok = rr_is && (i_ref[39:13+SLOT_W] == '0);
-wire i_post = i_here && i_ok && !rr_is;
 
-// A get request: lane1 = i_ref, the source here; lane2 the request word
-wire        g_is   = (s_tdata[63:36] == '0) && (i_op == MSG_OP_GET_REQ) && (i_len == 28'd8);
-wire [63:0] g_word = s_tdata[128 +: 64];
-wire [22:0] g_len  = {g_word[63:48], 6'b0};
-wire [40:0] g_end  = {1'b0, i_ref[39:0]} + 41'(g_len);
-wire g_ok   = xb_hit && (g_word[63:48] != 16'd0) && (i_ref[5:0] == 6'b0) &&
-              (g_word[5:0] == 6'b0) && (g_end <= {1'b0, xb_len});
+// A masked write: lane1 = the line's reference, lane2 the byte mask; its
+// bytes must lie in the export (up to the last masked one)
+wire        m_is   = (s_tdata[63:36] == '0) && (i_op == MSG_OP_WRITE_MASKED) && (i_len == 28'd64) &&
+                     (d_left == BTS_W'(2));
+wire [63:0] i_mask = s_tdata[128 +: 64];
+logic [5:0] i_hi;                                 // the last masked byte
+always_comb begin
+    i_hi = 6'd0;
+    for (int i = 0; i < 64; i++) if (i_mask[i]) i_hi = 6'(i);
+end
+wire [40:0] m_end  = {1'b0, i_ref[39:0]} + 41'(i_hi) + 41'd1;
+// to RRET_EXP: a rejected get's completion (loom_rd), for the region named
+wire        rr_is  = m_is && (i_ref[47:40] == RRET_EXP);
+wire        rr_ok  = rr_is && (i_ref[39:13+SLOT_W] == '0);
+wire        m_ok   = m_is && !rr_is && (i_mask != 64'd0) && xb_hit && (m_end <= {1'b0, xb_len});
+
+// A get request: lane1 = i_ref, the source here; lane2 the request word.
+// The answer is the lines the bytes fall in: one packet for a switch's read
+// (RRET_EXP), whole lines for any other return
+wire        g_is    = (s_tdata[63:36] == '0) && (i_op == MSG_OP_GET_REQ) && (i_len == 28'd8);
+wire [63:0] g_word  = s_tdata[128 +: 64];
+wire [15:0] g_bytes = g_word[63:48];
+wire        g_rret  = (g_word[47:40] == RRET_EXP);
+wire [40:0] g_end   = {1'b0, i_ref[39:0]} + 41'(g_bytes);
+wire [16:0] g_span  = 17'(i_ref[5:0]) + 17'(g_bytes);
+wire g_ok   = xb_hit && (g_bytes != 16'd0) && (g_word[5:0] == 6'b0) && (g_end <= {1'b0, xb_len}) &&
+              (g_rret ? (g_span <= 17'd4096) : ((i_ref[5:0] == 6'b0) && (g_bytes[5:0] == 6'b0)));
 
 assign m_job_valid = i_here && g_is;
 assign m_job_pid   = xb_pid;
 assign m_job_va    = xb_base + VADDR_BITS'(i_ref[39:0]);
-assign m_job_len   = g_len;
+assign m_job_len   = 23'(g_bytes);
+assign m_job_lane  = i_ref[5:0];
 assign m_job_ret   = g_word[47:0];
 assign m_job_cval  = g_word;
 assign m_job_err   = !g_ok;
@@ -295,24 +326,25 @@ assign m_job_err   = !g_ok;
 wire   rret_end    = (dstate == D_RRET) && s_tvalid && (d_left == BTS_W'(1));
 assign m_cmp_valid = rret_end || (i_here && rr_ok);
 assign m_cmp_slot  = rret_end ? d_line[LINE_W-1:6] : i_ref[13 +: SLOT_W];
-assign m_cmp_err   = !rret_end && (s_tdata[128 +: 64] == '1);
+assign m_cmp_err   = !rret_end;
 
 // A read answer's lines, to the slot buffer
 assign m_land_valid = (dstate == D_RRET) && s_tvalid;
 assign m_land_line  = d_line;
 assign m_land_data  = s_tdata;
 
-// The write: the generator's, or (while it waits) an inline store's
-assign wr_valid = l_post || i_post;
+// The write: the generator's, or (while it waits) a masked write's run
+wire run_post = (dstate == D_MRUN) && s_tvalid;
+assign wr_valid = l_post || run_post;
 always_comb begin
     wr_req        = '0;
     wr_req.opcode = LOCAL_WRITE;
     wr_req.strm   = STRM_HOST;
     wr_req.dest   = 1;            // this module's own host stream (axis_host_send[1])
-    if (i_post) begin
-        wr_req.pid   = xb_pid;
-        wr_req.vaddr = xb_base + VADDR_BITS'(i_ref[39:0]);
-        wr_req.len   = LEN_BITS'(8);
+    if (run_post) begin
+        wr_req.pid   = x_pid;
+        wr_req.vaddr = x_va + VADDR_BITS'(run_start);
+        wr_req.len   = LEN_BITS'(run_len);
         wr_req.last  = 1'b1;
     end else begin
         wr_req.pid   = l_pid;
@@ -346,7 +378,7 @@ always_ff @(posedge aclk) begin
 
         // posted-ahead queue
         if (l_done) begin
-            oq_mem[oq_wp] <= {l_line, l_kind, (l_kind == K_INLINE) ? BTS_W'(1) : beats_of(l_len)};
+            oq_mem[oq_wp] <= {l_line, l_kind, beats_of(l_len)};
             oq_wp <= (oq_wp == RX_WR_OUTSTANDING - 1) ? '0 : oq_wp + 1'b1;
         end
         if (oq_take) oq_rp <= (oq_rp == RX_WR_OUTSTANDING - 1) ? '0 : oq_rp + 1'b1;
@@ -377,16 +409,33 @@ always_ff @(posedge aclk) begin
                 d_line <= d_line + 1'b1;
                 if (d_left == BTS_W'(1)) dstate <= D_IDLE;
             end
-            // an inline store: post its 8 B write (or drop it), then the
-            // beat; a get request: hand it to loom_rd; a read's completion:
-            // hand it to loom_read
+            // a message's header: a get request goes to loom_rd; a masked
+            // write is written run by run from its line (or its line is
+            // dropped); a masked write to RRET_EXP is a read's completion,
+            // for loom_read
             D_INL_HDR: if (i_here) begin
-                d_inline <= s_tdata[128 +: 64];
-                if (g_is)          begin if (m_job_ready) begin dstate <= D_IDLE; g_block <= 1'b0; end end
-                else if (rr_is || !i_ok) begin dstate <= D_IDLE; g_block <= 1'b0; end
-                else if (wr_ready) dstate <= D_INL_DATA;
+                x_pid   <= xb_pid;
+                x_va    <= xb_base + VADDR_BITS'(i_ref[39:0]);
+                x_mask  <= i_mask;
+                x_first <= 1'b1;
+                if (g_is) begin
+                    if (m_job_ready) begin dstate <= D_IDLE; g_block <= 1'b0; end
+                end else if (m_ok)                  dstate <= D_MRUN;
+                else if (d_left == BTS_W'(2))       dstate <= D_MDROP;
+                else begin dstate <= D_IDLE; g_block <= 1'b0; end
             end
-            D_INL_DATA: if (m_tready) begin
+            D_MRUN: if (run_post && wr_ready) begin
+                r_start <= run_start;
+                r_len   <= run_len;
+                x_first <= 1'b0;
+                dstate  <= D_MBEAT;
+            end
+            D_MBEAT: if (m_tready) begin
+                x_mask <= run_rest;
+                if (run_rest == 64'd0) begin dstate <= D_IDLE; g_block <= 1'b0; end
+                else dstate <= D_MRUN;
+            end
+            D_MDROP: if (s_tvalid) begin
                 dstate  <= D_IDLE;
                 g_block <= 1'b0;
             end
@@ -400,14 +449,16 @@ wire nothing = (dstate == D_IDLE) && oq_empty && !l_valid && (e_cnt == '0);
 
 always_comb begin
     s_tready = ((dstate == D_WRITE) && m_tready) ||
-               (dstate == D_DROP) || (dstate == D_RRET) ||
-               ((dstate == D_INL_HDR) && (g_is ? m_job_ready : (rr_is || !i_ok || wr_ready))) ||
+               (dstate == D_DROP) || (dstate == D_RRET) || (dstate == D_MDROP) ||
+               ((dstate == D_INL_HDR) && (!g_is || m_job_ready)) ||
+               ((dstate == D_MBEAT) && m_tready && (run_rest == 64'd0)) ||
                nothing;
 
-    if (dstate == D_INL_DATA) begin
-        // constructed beat: the exact 8 B, LSB-aligned
-        m_tdata  = {{(AXI_DATA_BITS-64){1'b0}}, d_inline};
-        m_tkeep  = {{(AXI_DATA_BITS/8-8){1'b0}}, 8'hFF};
+    if (dstate == D_MBEAT) begin
+        // a run of the masked write: its bytes from lane 0 (the line stays
+        // on the input until its last run)
+        m_tdata  = s_tdata >> {r_start, 3'b000};
+        m_tkeep  = (r_len >= 7'd64) ? '1 : ~({(AXI_DATA_BITS/8){1'b1}} << r_len);
         m_tlast  = 1'b1;
         m_tvalid = 1'b1;
     end else begin
@@ -421,8 +472,8 @@ end
 assign busy = !nothing;
 
 wire w_end = (dstate == D_WRITE) && s_tvalid && m_tready && (d_left == BTS_W'(1));
-assign cnt_rx_fwd       = w_end || ((dstate == D_INL_DATA) && m_tready);
-assign cnt_rx_drop      = (l_pass && (l_kind == K_DROP)) || (i_here && !i_ok && !g_is && !rr_is) ||
+assign cnt_rx_fwd       = w_end || ((dstate == D_MBEAT) && m_tready && (run_rest == 64'd0));
+assign cnt_rx_drop      = (l_pass && (l_kind == K_DROP)) || (i_here && !g_is && !m_ok && !rr_is) ||
                           (i_here && rr_is && !rr_ok);
 assign cnt_rx_orphan    = nothing && s_tvalid;
 assign cnt_rx_move      = (dstate == D_WRITE) &&  s_tvalid &&  m_tready;
@@ -431,7 +482,7 @@ assign cnt_rx_stall     = (dstate == D_WRITE) &&  s_tvalid && !m_tready;
 assign cnt_rx_bp        = s_tvalid && !s_tready;
 assign cnt_rx_req       = e_push;
 assign cnt_rx_pkt       = l_post && wr_ready;
-assign cnt_rx_store     = i_post && wr_ready;
+assign cnt_rx_store     = run_post && wr_ready && x_first;
 assign cnt_rx_post_wait = wr_valid && !wr_ready;
 assign cnt_rx_at_limit  = l_valid && oq_full;
 assign cnt_rx_pkt_wait  = (dstate == D_IDLE) && oq_empty && s_tvalid && !nothing;

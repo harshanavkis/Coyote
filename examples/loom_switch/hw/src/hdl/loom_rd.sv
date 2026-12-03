@@ -9,18 +9,24 @@ import lynxTypes::*;
  * a get window, loom_rx validated it against this host's exports, and this
  * module
  *
- *   1. reads len bytes at va under pid from local memory (sq_rd, host
- *      stream RD_DEST), up to RD_AHEAD jobs ahead of the one being sent;
- *   2. writes them back as self-describing RDMA writes, PMTU each, RETH =
- *      the requester's return reference + offset, exactly as the ingress
- *      sends a copy (the requester's loom_rx lands them in its export);
- *   3. then one inline store of the request word to return reference + len:
- *      the requester's completion. A get answering a switch's read (return
- *      export RRET_EXP, loom_read) is one packet of at most 4 KiB, whose end
- *      the requester takes as the completion: it gets no store. An err job
- *      (a request loom_rx rejected) gets only that store, with all ones
- *      instead of the word (a valid request word is never all ones: its
- *      return export would be 0xFF).
+ *   1. reads exactly len bytes at va under pid from local memory (sq_rd,
+ *      host stream RD_DEST), up to RD_AHEAD jobs ahead of the one being
+ *      sent. The shell returns them packed from lane 0 (each DMA read's
+ *      last beat partial, tkeep); the realigner puts every byte on its
+ *      lane, the first on `lane` (its offset in its line as the requester
+ *      names it), so the job becomes the lines its bytes fall in, in the
+ *      requester's frame (alen bytes: lane + len, rounded up to 64; the
+ *      lanes outside the bytes read are zero);
+ *   2. writes the lines back as self-describing RDMA writes, PMTU each,
+ *      RETH = the requester's return reference + offset, exactly as the
+ *      ingress sends a copy (the requester's loom_rx lands them);
+ *   3. then the request word to return reference + alen, as a masked write
+ *      of 8 B: the requester's completion. A get answering a switch's read
+ *      (return export RRET_EXP, loom_read) is one packet of at most 4 KiB,
+ *      whose end the requester takes as the completion: it gets no
+ *      completion. An err job (a request loom_rx rejected) gets only the
+ *      completion, with all ones instead of the word (a valid request word
+ *      is never all ones: its return export would be 0xFF).
  *
  * A packet is posted only when all its beats are buffered here (BUF_BEATS),
  * so a response never holds the shared payload stream waiting on a host
@@ -28,8 +34,8 @@ import lynxTypes::*;
  * on the QP owned by qp_pid, through the same sq_wr and payload stream as
  * the ingress; the top level keeps the payload in request order.
  *
- * len is a multiple of 64 (loom_rx checks): the read data arrives as len/64
- * full beats, which is what is counted.
+ * A get into memory (any return but RRET_EXP) is whole lines (loom_rx
+ * checks), so its answer is exactly its bytes.
  */
 module loom_rd #(
     parameter integer NET_DEST  = 0,
@@ -47,6 +53,7 @@ module loom_rd #(
     input  logic [PID_BITS-1:0]         s_job_pid,
     input  logic [VADDR_BITS-1:0]       s_job_va,
     input  logic [22:0]                 s_job_len,
+    input  logic [5:0]                  s_job_lane,
     input  logic [47:0]                 s_job_ret,
     input  logic [63:0]                 s_job_cval,
     input  logic                        s_job_err,
@@ -59,6 +66,7 @@ module loom_rd #(
     output logic                        rd_valid,
     input  logic                        rd_ready,
     input  logic [AXI_DATA_BITS-1:0]    s_tdata,
+    input  logic [AXI_DATA_BITS/8-1:0]  s_tkeep,
     input  logic                        s_tvalid,
     output logic                        s_tready,
 
@@ -87,17 +95,18 @@ module loom_rd #(
     output logic                        cnt_starve   // a packet waited for its read data
 );
 
-localparam [7:0] MSG_OP_WRITE_INLINE = 8'd2;   // keep in sync with loom_ingress.sv / loom_rx.sv
+localparam [7:0] MSG_OP_WRITE_MASKED = 8'd4;   // keep in sync with loom_ingress.sv / loom_rx.sv
 localparam [7:0] INLINE_EXP          = 8'hFF;
 localparam [7:0] RRET_EXP            = 8'hFE;   // keep in sync with loom_read.sv / loom_rx.sv
 localparam integer PKT_BEATS = PMTU_BYTES / 64;
-localparam integer JW        = PID_BITS + VADDR_BITS + 23 + 48 + 64 + 1;
+localparam integer JW        = PID_BITS + VADDR_BITS + 23 + 6 + 48 + 64 + 1;
 localparam integer CW        = $clog2(BUF_BEATS + 1);
 
 typedef struct packed {
     logic [PID_BITS-1:0]   pid;
     logic [VADDR_BITS-1:0] va;
     logic [22:0]           len;
+    logic [5:0]            lane;              // the first byte's lane (its offset in its line, as the requester names it)
     logic [47:0]           ret;
     logic [63:0]           cval;
     logic                  err;
@@ -109,7 +118,7 @@ typedef struct packed {
 logic jq_full, jq_empty, jq_wbusy, jq_rbusy, jq_pop;
 job_t jq_out, jq_in;
 
-assign jq_in = '{pid: s_job_pid, va: s_job_va, len: s_job_len, ret: s_job_ret,
+assign jq_in = '{pid: s_job_pid, va: s_job_va, len: s_job_len, lane: s_job_lane, ret: s_job_ret,
                  cval: s_job_cval, err: s_job_err};
 assign s_job_ready = !jq_full && !jq_wbusy;
 
@@ -181,7 +190,78 @@ always_ff @(posedge aclk) begin
 end
 
 // ---------------------------------------------------------------------------
-// Read data buffer: the reads' beats, in order, across jobs
+// Realigner: each read's bytes, packed from lane 0 as the shell delivers them
+// (n = the beat's tkeep, a run from lane 0), onto their lanes: the job's
+// first byte goes to its lane; a line goes out each time one is full,
+// and the last, partial one when the job's bytes are all in. The reads
+// issued, in order (rlq_*): their first lane and bytes.
+// ---------------------------------------------------------------------------
+logic [5:0]  rlq_s   [RD_AHEAD];
+logic [22:0] rlq_len [RD_AHEAD];
+logic [$clog2(RD_AHEAD):0] rlq_wp, rlq_rp;
+wire  rlq_empty = (rlq_wp == rlq_rp);
+
+logic        rl_act, rl_flush;         // a read's bytes coming; its last line to go out
+logic [22:0] rl_left;                  // its bytes still to come
+logic [6:0]  rl_f;                     // bytes in rl_c (lanes 0..rl_f-1)
+logic [AXI_DATA_BITS-1:0] rl_c;        // the line being filled
+logic        bf_s_ready;
+
+logic [6:0]  in_k;                     // bytes in the beat (tkeep)
+always_comb begin
+    in_k = 7'd64;
+    for (int i = 63; i >= 0; i--) if (!s_tkeep[i]) in_k = 7'(i);
+end
+wire [6:0]  in_n   = (23'(in_k) > rl_left) ? 7'(rl_left) : in_k;
+wire [AXI_DATA_BITS-1:0]   in_d = s_tdata & ((in_n >= 7'd64) ? '1 : ~({AXI_DATA_BITS{1'b1}} << {in_n, 3'b000}));
+wire [2*AXI_DATA_BITS-1:0] rl_w = {{AXI_DATA_BITS{1'b0}}, in_d} << {rl_f[5:0], 3'b000};
+wire [AXI_DATA_BITS-1:0]   rl_a = rl_c | rl_w[AXI_DATA_BITS-1:0];
+wire [7:0]  rl_tot = 8'(rl_f) + 8'(in_n);
+wire        rl_full = (rl_tot >= 8'd64);
+wire [7:0]  rl_f2  = rl_full ? rl_tot - 8'd64 : rl_tot;
+
+assign s_tready = rl_act && !rl_flush && bf_s_ready;
+wire   rl_hs    = s_tvalid && s_tready;
+wire   rl_out_v = rl_flush || (rl_hs && rl_full);
+wire [AXI_DATA_BITS-1:0] rl_out_d = rl_flush ? rl_c : rl_a;
+
+always_ff @(posedge aclk) begin
+    if (!aresetn) begin
+        rlq_wp   <= '0;
+        rlq_rp   <= '0;
+        rl_act   <= 1'b0;
+        rl_flush <= 1'b0;
+    end else begin
+        if (jq_pop && !jq_out.err) begin
+            rlq_s  [rlq_wp[$clog2(RD_AHEAD)-1:0]] <= jq_out.lane;
+            rlq_len[rlq_wp[$clog2(RD_AHEAD)-1:0]] <= jq_out.len;
+            rlq_wp <= rlq_wp + 1'b1;
+        end
+        if (!rl_act && !rlq_empty) begin
+            rl_act  <= 1'b1;
+            rl_left <= rlq_len[rlq_rp[$clog2(RD_AHEAD)-1:0]];
+            rl_f    <= 7'(rlq_s[rlq_rp[$clog2(RD_AHEAD)-1:0]]);
+            rl_c    <= '0;
+            rlq_rp  <= rlq_rp + 1'b1;
+        end else if (rl_flush) begin
+            if (bf_s_ready) begin
+                rl_flush <= 1'b0;
+                rl_act   <= 1'b0;
+            end
+        end else if (rl_hs) begin
+            rl_left <= rl_left - 23'(in_n);
+            rl_c    <= rl_full ? rl_w[2*AXI_DATA_BITS-1:AXI_DATA_BITS] : rl_a;
+            rl_f    <= 7'(rl_f2);
+            if (rl_left == 23'(in_n)) begin
+                if (rl_f2 != 8'd0) rl_flush <= 1'b1;
+                else               rl_act   <= 1'b0;
+            end
+        end
+    end
+end
+
+// ---------------------------------------------------------------------------
+// Read data buffer: the jobs' lines, in order, across jobs
 // ---------------------------------------------------------------------------
 logic [AXI_DATA_BITS-1:0] bf_tdata;
 logic bf_tvalid, bf_tready;
@@ -196,8 +276,8 @@ xpm_fifo_axis #(
     .USE_ADV_FEATURES("0000")
 ) inst_buf (
     .s_aresetn(aresetn), .s_aclk(aclk), .m_aclk(aclk),
-    .s_axis_tvalid(s_tvalid), .s_axis_tready(s_tready),
-    .s_axis_tdata(s_tdata), .s_axis_tstrb('0), .s_axis_tkeep('1),
+    .s_axis_tvalid(rl_out_v), .s_axis_tready(bf_s_ready),
+    .s_axis_tdata(rl_out_d), .s_axis_tstrb('0), .s_axis_tkeep('1),
     .s_axis_tlast(1'b0), .s_axis_tid('0), .s_axis_tdest('0), .s_axis_tuser('0),
     .m_axis_tvalid(bf_tvalid), .m_axis_tready(bf_tready),
     .m_axis_tdata(bf_tdata), .m_axis_tstrb(), .m_axis_tkeep(),
@@ -208,7 +288,7 @@ xpm_fifo_axis #(
     .sbiterr_axis(), .dbiterr_axis()
 );
 
-wire bf_push = s_tvalid && s_tready;
+wire bf_push = rl_out_v && bf_s_ready;
 wire bf_pop  = bf_tvalid && bf_tready;
 always_ff @(posedge aclk) begin
     if (!aresetn) bf_cnt <= '0;
@@ -216,15 +296,18 @@ always_ff @(posedge aclk) begin
 end
 
 // ---------------------------------------------------------------------------
-// Stage B: the head job's packets, then its completion
+// Stage B: the head job's packets (its lines), then its completion (a masked
+// write: header, then the line holding the word)
 // ---------------------------------------------------------------------------
-typedef enum logic [2:0] { S_IDLE, S_WAIT, S_REQ, S_DATA, S_CREQ, S_CDATA } sstate_t;
+typedef enum logic [2:0] { S_IDLE, S_WAIT, S_REQ, S_DATA, S_CREQ, S_CHDR, S_CDATA } sstate_t;
 sstate_t st;
 job_t    cur;
 logic [22:0] off;              // bytes sent of cur
 logic [6:0]  d_left;           // beats left in the packet being sent
 
-wire [22:0] left   = cur.len - off;
+wire [23:0] c_span = 24'(cur.lane) + 24'(cur.len) + 24'd63;
+wire [22:0] alen   = {c_span[22:6], 6'b0};    // the lines cur's bytes fall in
+wire [22:0] left   = alen - off;
 wire [12:0] plen   = (left > 23'(PMTU_BYTES)) ? 13'(PMTU_BYTES) : 13'(left);
 wire [6:0]  pbeats = 7'(plen >> 6);
 
@@ -250,7 +333,8 @@ always_ff @(posedge aclk) begin
                 st  <= (left != 23'(plen)) ? S_WAIT : (cur.ret[47:40] == RRET_EXP) ? S_IDLE : S_CREQ;
             end
         end
-        S_CREQ: if (wr_valid && wr_ready) st <= S_CDATA;
+        S_CREQ: if (wr_valid && wr_ready) st <= S_CHDR;
+        S_CHDR: if (m_tready) st <= S_CDATA;
         S_CDATA: if (m_tready) st <= S_IDLE;
         default: st <= S_IDLE;
     endcase
@@ -269,7 +353,7 @@ always_comb begin
     wr_req.last   = 1'b1;
     if (st == S_CREQ) begin
         wr_req.vaddr = {INLINE_EXP, 40'd0};
-        wr_req.len   = LEN_BITS'(64);
+        wr_req.len   = LEN_BITS'(128);
     end else begin
         wr_req.vaddr = VADDR_BITS'(cur.ret) + VADDR_BITS'(off);
         wr_req.len   = LEN_BITS'(plen);
@@ -278,22 +362,25 @@ end
 assign wr_valid  = ((st == S_REQ) || (st == S_CREQ)) && win_ok;
 assign rdma_post = wr_valid && wr_ready;
 
-// Completion: an inline store {lane0 op WRITE_INLINE, len 8; lane1 return
-// reference + len; lane2 the request word, or all ones for an err job}
-wire [63:0] c_q0 = {28'd0, 28'd8, MSG_OP_WRITE_INLINE};
-wire [63:0] c_q1 = {16'd0, cur.ret + 48'(cur.len)};
-wire [63:0] c_q2 = cur.err ? 64'hFFFF_FFFF_FFFF_FFFF : cur.cval;
+// Completion: a masked write of 8 B {header: lane0 op WRITE_MASKED, len 64;
+// lane1 return reference + alen; lane2 mask 0xFF} {line: lane 0 the request
+// word, or all ones for an err job}
+wire [63:0] c_q0 = {28'd0, 28'd64, MSG_OP_WRITE_MASKED};
+wire [63:0] c_q1 = {16'd0, cur.ret + 48'(alen)};
+wire [63:0] c_q2 = 64'hFF;
+wire [63:0] c_d  = cur.err ? 64'hFFFF_FFFF_FFFF_FFFF : cur.cval;
 
 assign bf_tready = (st == S_DATA) && m_tready;
 
 always_comb begin
-    m_tdata  = (st == S_CDATA) ? {{(AXI_DATA_BITS-192){1'b0}}, c_q2, c_q1, c_q0} : bf_tdata;
+    m_tdata  = (st == S_CHDR)  ? {{(AXI_DATA_BITS-192){1'b0}}, c_q2, c_q1, c_q0} :
+               (st == S_CDATA) ? {{(AXI_DATA_BITS-64){1'b0}}, c_d} : bf_tdata;
     m_tkeep  = '1;
-    m_tlast  = (st == S_CDATA) || (d_left == 7'd1);
-    m_tvalid = (st == S_CDATA) || ((st == S_DATA) && bf_tvalid);
+    m_tlast  = (st == S_CDATA) || ((st == S_DATA) && (d_left == 7'd1));
+    m_tvalid = (st == S_CHDR) || (st == S_CDATA) || ((st == S_DATA) && bf_tvalid);
 end
 
-assign busy = !jq_empty || !aq_empty || (st != S_IDLE) || (bf_cnt != '0);
+assign busy = !jq_empty || !aq_empty || (st != S_IDLE) || (bf_cnt != '0) || rl_act || !rlq_empty;
 
 assign cnt_job    = jq_pop;
 assign cnt_err    = (st == S_CDATA) && m_tready && cur.err;

@@ -9,18 +9,20 @@ import lynxTypes::*;
  *
  * Every test lists its bursts; a reference packetiser turns them into the
  * packets expected (route, pid, target, beats, payload), and the checker
- * compares the requests, inline messages and payload beats exactly, in
- * order. An rdma packet is self-describing: its request's vaddr (the RETH)
+ * compares the requests, messages and payload beats exactly, in order. An rdma packet is self-describing: its request's vaddr (the RETH)
  * is the binding's far export reference plus the offset, and its payload
  * follows with no header.
  *
  * Covers: aligned packets on both routes, a run that starts mid-packet,
  * back-to-back bursts over several packets, 1-beat bursts at one a cycle,
  * alternating windows, an offset gap in one window, drops (past the
- * window's end, unmapped, invalid entry), a 64 MiB window, 8 B stores (lone,
- * several in one beat, inside a run, a flag behind bulk, partial words
- * dropped), writes that start inside a line (32 B half-lines, 8 B stores at
- * their own address, a burst from line+32), backpressure everywhere, the
+ * window's end, unmapped, invalid entry), a 64 MiB window, partial beats as
+ * masked writes (lone words, several runs in one beat, an empty beat, bytes
+ * that are not whole words, inside a run, a flag behind bulk; on the rdma
+ * route one message with the byte mask and the line, on the local route one
+ * write per run of bytes), writes that start inside a line (32 B
+ * half-lines, 8 B stores at their own address, a burst from line+32),
+ * backpressure everywhere, the
  * debug counters (drop reasons, burst sizes, misaligned bursts, and every
  * cycle a W beat waits counted under exactly one reason), a discarded burst
  * inside a run, get requests in a stream (after a burst is answered, after
@@ -172,8 +174,11 @@ typedef struct {
 } burst_t;
 
 typedef struct {
-    bit                    store;   // an 8 B store; else a packet
-    logic [63:0]           data;    // the store's word
+    bit                    store;   // a masked write (rdma: the message; local: one run); else a packet
+    logic [63:0]           data;
+    logic [63:0]           mask;    // rdma masked write: its byte mask
+    int                    rstart;  // local run: its first byte in the line, and its bytes
+    int                    rlen;
     bit                    route;
     logic [PID_BITS-1:0]   pid, dst_pid;
     logic [VADDR_BITS-1:0] va;
@@ -183,9 +188,9 @@ typedef struct {
 
 burst_t bursts [$];
 pkt_t   exp_pkts [$];
-longint exp_units [$];   // per burst: packet beats and stores up to and including it
-longint cuts [$];        // where get requests left (packet beats and stores before each)
-int     exp_drops, exp_store_drops;
+longint exp_units [$];   // per burst: packet beats and masked-write units (a message, a run) up to and including it
+longint cuts [$];        // where get requests left (units before each)
+int     exp_drops, exp_masked;
 int     exp_nowin, exp_oob, exp_b1, exp_b4, exp_bmore, exp_mis;
 
 function automatic longint line_of(input longint uaddr);
@@ -215,9 +220,9 @@ task automatic model();
     exp_pkts.delete();
     exp_units.delete();
     exp_drops = 0;
-    exp_store_drops = 0;
+    exp_masked = 0;
     exp_nowin = 0; exp_oob = 0; exp_b1 = 0; exp_b4 = 0; exp_bmore = 0; exp_mis = 0;
-    p.store = 0; p.data = 0;
+    p.store = 0; p.data = 0; p.mask = 0; p.rstart = 0; p.rlen = 0;
     foreach (bursts[k]) begin
         longint off;
         bit oob;
@@ -237,22 +242,32 @@ task automatic model();
             int cap = PKT_BEATS;
             logic [63:0] sb = bursts[k].strb[j];
             if (sb != '1) begin
-                // stores: close the open packet, then one per whole word
-                bit bad = 0;
+                // a masked write: nothing for an empty beat; else close the
+                // open packet, then one message (rdma) or one write per run
+                // of bytes (local)
+                pkt_t st;
+                logic [63:0] m;
+                if (sb == '0) continue;
                 if (open) begin exp_pkts.push_back(p); open = 0; end
-                for (int l = 0; l < 8; l++) begin
-                    if (sb[8*l +: 8] == 8'hFF) begin
-                        pkt_t st;
-                        logic [AXI_DATA_BITS-1:0] line = pat(W[wi].ustart + o);
-                        st.store = 1; st.route = W[wi].route; st.pid = W[wi].pid;
-                        st.dst_pid = W[wi].dst_pid; st.va = W[wi].base + o + 8*l;
-                        st.uaddr = W[wi].ustart + o; st.beats = 0;
-                        st.data = line[64*l +: 64];
+                st.store = 1; st.route = W[wi].route; st.pid = W[wi].pid; st.dst_pid = W[wi].dst_pid;
+                st.uaddr = W[wi].ustart + o; st.beats = 0; st.data = 0; st.mask = sb;
+                exp_masked++;
+                if (W[wi].route) begin
+                    st.va = W[wi].base + o; st.rstart = 0; st.rlen = 0;
+                    exp_pkts.push_back(st);
+                    units++;
+                end else begin
+                    m = sb;
+                    while (m != 0) begin
+                        int s = 0, n = 0;
+                        while (!m[s]) s++;
+                        while (s + n < 64 && m[s + n]) n++;
+                        st.va = W[wi].base + o + s; st.rstart = s; st.rlen = n;
                         exp_pkts.push_back(st);
                         units++;
-                    end else if (sb[8*l +: 8] != 8'h00) bad = 1;
+                        for (int i = 0; i < n; i++) m[s + i] = 1'b0;
+                    end
                 end
-                exp_store_drops += bad;
                 continue;
             end
             // a get request that left here closed the open packet
@@ -386,6 +401,12 @@ logic [AXI_DATA_BITS/8-1:0] host_keep [$];
 bit   host_last [$], net_last [$];
 int   n_burst = 0, n_drop = 0, n_pkt_local = 0, n_pkt_rdma = 0, n_post = 0;
 int   n_store = 0, n_store_drop = 0;
+// runs of consecutive bytes in a mask (the local route's writes for it)
+function automatic int nruns(input logic [63:0] m);
+    int n = 0;
+    for (int i = 0; i < 64; i++) if (m[i] && (i == 0 || !m[i-1])) n++;
+    return n;
+endfunction
 int   n_full = 0, n_part = 0;
 int   n_dbg [N_DBG];
 int   n_get = 0;
@@ -396,8 +417,9 @@ bit   check_rate = 0;    // the next run's bursts must go in at one beat a cycle
 longint cyc = 0, w_first = -1, w_last = 0, w_beats = 0;
 longint w_starts [$];
 bit     w_mid = 0;
-// For the get order: B answered, and packet beats and stores the write path
-// queued or gathered, so far; a get's snapshot of both when it arrives
+// For the get order: B answered, and packet beats and masked-write units the
+// write path queued or gathered, so far; a get's snapshot of both when it
+// arrives
 int     b_hs = 0;
 longint units_taken = 0;
 bit     g_armed = 0;
@@ -410,7 +432,7 @@ typedef struct {
     logic [VADDR_BITS-1:0] ref_;
     logic [63:0]           word;
     int                    bseen;   // bursts answered before it was presented
-    longint                taken;   // packet beats and stores the write path had queued or gathered by then
+    longint                taken;   // packet beats and masked-write units the write path had queued or gathered by then
 } grec_t;
 gtrig_t gtrigs [$];      // the next run's
 gtrig_t g_q [$];
@@ -472,7 +494,7 @@ always @(posedge aclk) if (aresetn) begin
         g_armed = 0;
     end
     b_hs        += axi.bvalid && axi.bready;
-    units_taken += dut.good_beat + (dut.part_store && !dut.pq_full);
+    units_taken += dut.good_beat + (dut.part_push ? (dut.b_route ? 1 : nruns(dut.wb.strb)) : 0);
     if (wr_valid && wr_req.strm == STRM_RDMA) `CHECK(win_ok, "rdma request presented while the window is shut")
 end
 
@@ -507,10 +529,12 @@ end
 // ---------------------------------------------------------------------------
 // Run one test: send, wait for everything to drain, compare
 // ---------------------------------------------------------------------------
-// What left, in order: a packet (its payload beats from `first` in pay), a
-// store, or a get request (va = the far reference, data = the request word)
+// What left, in order: a packet (its payload beats from `first` in pay), an
+// rdma masked write (data = its mask, its line at `first`), a get request (va
+// = the far reference, data = the request word), or a local run (va, beats =
+// its bytes, its beat at `first`)
 typedef struct {
-    int                    kind;    // 0 packet, 1 store, 2 get
+    int                    kind;    // 0 packet, 1 rdma masked write, 2 get, 3 local run
     bit                    route;
     logic [PID_BITS-1:0]   pid;
     logic [VADDR_BITS-1:0] va;
@@ -581,19 +605,27 @@ task automatic run(input string name);
                    $sformatf("%s req %0d: local request op %0h strm %0d dest %0d", name, i, r.opcode, r.strm, r.dest))
         end
         if (o.route && r.vaddr == {8'hFF, 40'd0}) begin
-            // inline message: a store (op WRITE_INLINE) or a get (op GET_REQ)
+            // a message for the far switch: a get (op GET_REQ, one beat) or a
+            // masked write (op WRITE_MASKED: the header, then the line)
             logic [AXI_DATA_BITS-1:0] h = net_beats.pop_front();
-            `CHECK(r.len == 64 && net_last.pop_front(), $sformatf("%s req %0d: inline message len %0d / no tlast", name, i, r.len))
+            bit hl = net_last.pop_front();
             o.kind = (h[7:0] == 8'd3) ? 2 : 1;
-            `CHECK(h[63:0] == {28'd0, 28'd8, (o.kind == 2) ? 8'd3 : 8'd2} && h[127:64+VADDR_BITS] == '0 &&
-                   h[AXI_DATA_BITS-1:192] == '0,
-                   $sformatf("%s req %0d: inline message %h", name, i, h[191:0]))
+            `CHECK(r.len == ((o.kind == 2) ? 64 : 128) && hl == (o.kind == 2),
+                   $sformatf("%s req %0d: message len %0d, header tlast %0d", name, i, r.len, hl))
+            `CHECK(h[63:0] == ((o.kind == 2) ? {28'd0, 28'd8, 8'd3} : {28'd0, 28'd64, 8'd4}) &&
+                   h[127:64+VADDR_BITS] == '0 && h[AXI_DATA_BITS-1:192] == '0,
+                   $sformatf("%s req %0d: message header %h", name, i, h[191:0]))
             o.va = h[64 +: VADDR_BITS]; o.data = h[191:128];
-        end else if (!o.route && r.len == 8) begin
-            logic [AXI_DATA_BITS-1:0] d = host_beats.pop_front();
-            `CHECK(host_keep.pop_front() == 64'hFF && host_last.pop_front(),
-                   $sformatf("%s req %0d: local store beat keep / last", name, i))
-            o.kind = 1; o.va = r.vaddr; o.data = d[63:0];
+            if (o.kind == 1) begin
+                pay.push_back(net_beats.pop_front());
+                `CHECK(net_last.pop_front(), $sformatf("%s req %0d: masked write's line without tlast", name, i))
+            end
+        end else if (!o.route && r.len < 64) begin
+            logic [63:0] k = host_keep.pop_front();
+            pay.push_back(host_beats.pop_front());
+            `CHECK(k == ~(64'hFFFF_FFFF_FFFF_FFFF << r.len) && host_last.pop_front(),
+                   $sformatf("%s req %0d: local run of %0d B: keep %h / last", name, i, r.len, k))
+            o.kind = 3; o.va = r.vaddr; o.beats = int'(r.len);
         end else begin
             o.kind = 0; o.va = r.vaddr; o.beats = r.len / 64;
             `CHECK(r.len % 64 == 0 && o.beats > 0 && o.beats <= PKT_BEATS, $sformatf("%s req %0d: packet len %0d", name, i, r.len))
@@ -627,7 +659,8 @@ task automatic run(input string name);
             end else begin
                 ng.push_back(obs[i]); ng_at.push_back(u);
                 u += (obs[i].kind == 0) ? obs[i].beats : 1;
-                if (obs[i].kind == 1) begin n_st++; n_st_rdma += obs[i].route; end
+                if (obs[i].kind == 1) begin n_st++; n_st_rdma++; end
+                else if (obs[i].kind == 3) n_st++;
                 else if (obs[i].route) begin
                     n_rdma++;
                     if (obs[i].beats == PKT_BEATS) e_full++; else e_part++;
@@ -648,9 +681,25 @@ task automatic run(input string name);
         if (i >= ng.size()) break;
         o = ng[i];
         if (e.store) begin
-            `CHECK(o.kind == 1 && o.route == e.route && o.pid == e.pid && o.va == e.va && o.data == e.data,
-                   $sformatf("%s pkt %0d: kind %0d route %0d va %h data %h, expected a store at %h data %h",
-                             name, i, o.kind, o.route, o.va, o.data, e.va, e.data))
+            // a masked write: an rdma message (its masked bytes on their
+            // lanes) or a local run (its bytes from lane 0)
+            logic [AXI_DATA_BITS-1:0] want, got;
+            int bad;
+            want = pat(e.uaddr);
+            got  = (o.first < pay.size()) ? pay[o.first] : '0;
+            bad  = 0;
+            if (e.route) begin
+                `CHECK(o.kind == 1 && o.pid == e.pid && o.va == e.va && o.data == e.mask,
+                       $sformatf("%s pkt %0d: kind %0d route %0d va %h mask %h, expected a masked write at %h mask %h",
+                                 name, i, o.kind, o.route, o.va, o.data, e.va, e.mask))
+                for (int b = 0; b < 64; b++) if (e.mask[b] && got[8*b +: 8] !== want[8*b +: 8]) bad++;
+            end else begin
+                `CHECK(o.kind == 3 && o.pid == e.pid && o.va == e.va && o.beats == e.rlen,
+                       $sformatf("%s pkt %0d: kind %0d route %0d va %h x %0d B, expected a local run at %h x %0d B",
+                                 name, i, o.kind, o.route, o.va, o.beats, e.va, e.rlen))
+                for (int b = 0; b < e.rlen; b++) if (got[8*b +: 8] !== want[8*(e.rstart + b) +: 8]) bad++;
+            end
+            `CHECK(bad == 0, $sformatf("%s pkt %0d: %0d bytes wrong", name, i, bad))
         end else begin
             `CHECK(o.kind == 0 && o.route == e.route && o.pid == e.pid && o.va == e.va && o.beats == e.beats,
                    $sformatf("%s pkt %0d: kind %0d route %0d pid %0d va %h x %0d, expected route %0d pid %0d va %h x %0d",
@@ -676,9 +725,9 @@ task automatic run(input string name);
            $sformatf("%s: counters local %0d rdma %0d post %0d get %0d", name, n_pkt_local, n_pkt_rdma, n_post, n_get))
     `CHECK(n_full == e_full && n_part == e_part,
            $sformatf("%s: rdma packets full %0d partial %0d, expected %0d / %0d", name, n_full, n_part, e_full, e_part))
-    `CHECK(n_store == n_st && n_store_drop == exp_store_drops,
-           $sformatf("%s: counters store %0d store_drop %0d, expected %0d / %0d",
-                     name, n_store, n_store_drop, n_st, exp_store_drops))
+    `CHECK(n_store == exp_masked && n_store_drop == 0,
+           $sformatf("%s: counters masked writes %0d store_drop %0d, expected %0d / 0",
+                     name, n_store, n_store_drop, exp_masked))
     `CHECK(n_dbg[8] == exp_nowin && n_dbg[9] == exp_oob,
            $sformatf("%s: drops no window %0d past end %0d, expected %0d / %0d", name, n_dbg[8], n_dbg[9], exp_nowin, exp_oob))
     `CHECK(n_dbg[10] == exp_b1 && n_dbg[11] == exp_b4 && n_dbg[12] == exp_bmore && n_dbg[13] == exp_mis,
@@ -692,8 +741,8 @@ task automatic run(input string name);
                          w_beats, w_last - w_first + 1, n_dbg[3]))
     check_rate = 0;
     cpb = (w_starts.size() > 1) ? real'(w_starts[$] - w_starts[0]) / (w_starts.size() - 1) : 0.0;
-    $display("%s %s: %0d bursts, %0d local + %0d rdma packets, %0d stores, %0d gets, %0d drops, input %0d beats in %0d cycles (%0.2f a burst, %0d waiting on a lookup)",
-             (errors == e0) ? "ok  " : "FAIL", name, n_bursts, n_local, n_rdma, n_st, n_gt, exp_drops,
+    $display("%s %s: %0d bursts, %0d local + %0d rdma packets, %0d masked writes, %0d gets, %0d drops, input %0d beats in %0d cycles (%0.2f a burst, %0d waiting on a lookup)",
+             (errors == e0) ? "ok  " : "FAIL", name, n_bursts, n_local, n_rdma, exp_masked, n_gt, exp_drops,
              w_beats, w_last - w_first + 1, cpb, n_dbg[3]);
     bursts.delete();
     gtrigs.delete();
@@ -706,7 +755,7 @@ function automatic void add(input longint uaddr, input int beats, input bit gap 
     bursts.push_back(b);
 endfunction
 
-// One beat with these strobes (a set of 8 B stores)
+// One beat with these strobes (a masked write)
 function automatic void add_st(input longint uaddr, input logic [63:0] strb, input bit gap = 0);
     add(uaddr, 1, gap);
     bursts[bursts.size()-1].strb[0] = strb;
@@ -793,8 +842,9 @@ task automatic suite(input string tag);
     add(W5 + 64'h400_0000 - 128, 4);
     run({tag, "64 MiB window"});
 
-    // stores: lone words on both routes, several in one beat, an empty beat,
-    // a partial word next to a whole one
+    // masked writes: lone words on both routes, several runs in one beat, an
+    // empty beat, bytes that are not whole words next to a whole one, and a
+    // single byte
     add_st(W1 + 64'h2000, word(3));
     add_st(W2 + 64'h2000, word(7));
     add_st(W1 + 64'h2040, word(0) | word(2) | word(5));
@@ -802,6 +852,12 @@ task automatic suite(input string tag);
     add_st(W1 + 64'h2080, 64'h0);
     add_st(W1 + 64'h20C0, 64'h0F << 8 | word(4));
     add_st(W2 + 64'h20C0, 64'h01);
+    add_st(W1 + 64'h2100, 64'h5555_5555_5555_5555);
+    add_st(W2 + 64'h2100, 64'hAAAA_AAAA_AAAA_AAAA);
+    add_st(W1 + 64'h2140, ~(64'd1 << 17));
+    add_st(W2 + 64'h2140, 64'h8000_0000_0000_0001);
+    add_st(W1 + 64'h2180, 64'h8000_0000_0000_0000);
+    add_st(W1 + 64'h21C0, 64'h00FF_00FF_00FF_00FF);
     run({tag, "stores"});
 
     // a flag behind bulk, on each route; a store inside a run closes the
@@ -961,7 +1017,8 @@ end
 
 initial begin
     #20ms;
-    $display("TB FAIL (tb_loom_ingress): timeout");
+    $display("TB FAIL (tb_loom_ingress): timeout: ostate %0d pq_empty %0d pk_open %0d w_v %0d b_act %0d df_tvalid %0d b_seen %0d",
+             dut_ost, dut.pq_empty, dut.pk_open, dut.w_v, dut.b_act, dut.df_tvalid, b_seen);
     $finish;
 end
 

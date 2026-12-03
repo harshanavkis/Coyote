@@ -813,3 +813,33 @@ limit, the round trip in front of every 32 reads is.
 - Open: go-back-N collapses under heavy loss (0.04-0.10 GB/s with 120 Gb/s offered into 100); fresh packets interleave
   with retransmitted ones and draw extra NAKs (efficiency). loom-switch-f6m post-route WNS -1.76 ns in the ctrl clock (the
   meta table's per-entry written flags from config_rtl -reset all); perf_rdma-f6m -0.46 (static region only).
+
+## 25. Exact bytes: masked writes, byte-exact gets (2026-12-03)
+
+- Why: a driver reaching a device through Loom needs PCIe's access sizes (examples/jigsaw/DESIGN.md, C1, C2, C5). A beat
+  that was not full became 8 B stores and every partly written 8 B word was dropped: a 4 B register write, an MSI
+  message and the first and last bytes of an unaligned DMA were lost. A read fetched the whole lines its bytes fall in,
+  which reads registers nobody asked for. Reproduced in simulation first: tb_loom_switch_top T40-T42, T47 failed.
+- Change (one rule for every window; whole lines keep today's packets):
+  - loom_ingress: a partial beat is one masked write, queued with its line in the data FIFO in one cycle. rdma route: a
+    128 B message {INLINE_EXP}: header {op WRITE_MASKED 4, len 64; the line's reference; the 64-bit byte mask}, then the
+    line. Local route: one write per run of consecutive bytes (loom_mask_run), lowest first, the run's bytes from lane 0,
+    tkeep its length, last 1. The 8 B inline store (op 2) is gone; CSR 93 is 0. The W buffer keeps the strobes and their
+    all/none flags (computed on the way in, off the data FIFO's write-enable path).
+  - loom_rx: lands a masked write as one write per run (last 1, tlast), drops it if its last masked byte is past the
+    export or the mask is empty; a masked write to RRET_EXP is a rejected get's completion. Get requests carry bytes, not
+    lines (word [63:48]); a get for a switch's read (RRET_EXP) may start at any byte if its lines fit one packet; a get
+    into memory must be whole lines. The job carries the first byte's lane as the requester names it.
+  - loom_rd: reads exactly the bytes; a realigner puts the shell's packed bytes (tkeep, any DMA split) on their lanes, so
+    the answer is the lines they fall in, in the requester's frame (lanes outside the bytes zero). The completion is a
+    masked write of 8 B after those lines.
+  - loom_read: a read's bytes are from araddr to the end of its last beat (FIXED: one beat's, read once); a get asks for
+    exactly the bytes of the reads it holds; WRAP bursts are not served (all ones).
+- TB: tb_loom_switch_top T40-T42, T47 pass; T48 (every mask shape, one write per run, both routes, backpressure), T49
+  (export bounds), T50 (every load size at every lane; narrow, partial-first, FIXED, WRAP bursts; a chain), T51 (the
+  realigner with reads split at the far host's page and every 40 B), T52 (32 narrow loads in flight). tb_loom_ingress
+  models masked writes (all 94 runs pass, backpressure found a double queue push, fixed). T43-T46 (ordering, C3/C4) still
+  fail: the sequencer and executor are the next step.
+- Open: timing of the realigner (a 1,024-bit byte shifter in loom_rd) and loom_mask_run's run search, to be checked in a
+  build; on hardware, QDMA reads and writes shorter than 8 B and at unaligned addresses (jigsaw DESIGN.md U1) and the shape
+  in which the bridge presents a CPU load (does arsize carry the load's size?).

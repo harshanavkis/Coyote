@@ -21,17 +21,21 @@ import lynxTypes::*;
  *          every packet says where that packet lands. The far loom_rx needs
  *          no header, no message and no end-of-transfer: it lands each
  *          packet on its own, the moment the stack announces it.
- *   store, local: sq_wr {LOCAL_WRITE, 8 B} + one beat, data in lane 0
- *   store, rdma: a 64 B inline message, RETH = {INLINE_EXP, 0}:
- *          {lane0 = op WRITE_INLINE, len 8; lane1 = base+off (the remote
- *          reference of the word); lane2 = data}, which loom_rx lands as
- *          the exact 8 B write
- *   get request (a read of an rdma window, from loom_read on s_get): the
- *          same message with op GET_REQ: lane1 = the far reference to read
- *          from, lane2 the request word {len/64 [63:48], return reference
- *          [47:0]}. The far loom_rx/loom_rd read len bytes there and write
- *          them back to the return reference (a read slot of THIS switch),
- *          then the word itself to return reference + len.
+ *   masked write, local: one sq_wr {LOCAL_WRITE} + one beat per run of
+ *          consecutive bytes in the line's strobes (loom_mask_run), lowest
+ *          first: vaddr = base+off + the run's first byte, len = its bytes,
+ *          the bytes from lane 0, tkeep = len
+ *   masked write, rdma: a 128 B message, RETH = {INLINE_EXP, 0}: a header
+ *          beat {lane0 = op WRITE_MASKED, len 64; lane1 = base+off (the
+ *          remote reference of the line); lane2 = the 64-bit byte mask}, then
+ *          the line; loom_rx writes exactly the masked bytes
+ *   get request (a read of an rdma window, from loom_read on s_get): one
+ *          64 B message, RETH = {INLINE_EXP, 0}: {lane0 = op GET_REQ, len 8;
+ *          lane1 = the far reference to read from (any byte); lane2 the
+ *          request word {bytes [63:48], return reference [47:0]}}. The far
+ *          loom_rx/loom_rd read exactly those bytes and write the lines
+ *          they fall in back to the return reference (a read slot of THIS
+ *          switch).
  *
  * PACKETS. Full beats (all 64 strobes) that continue the same binding at the
  * next offset are gathered into one packet, up to PMTU (64 beats) on either
@@ -45,12 +49,13 @@ import lynxTypes::*;
  * forwarded; the data FIFO holds several, so the next one gathers while the
  * last one leaves.
  *
- * STORES. A beat that is not full is a set of 8 B stores: every aligned 8 B
- * word whose strobes are all set is one store, in lane order, one per cycle.
- * A word with only some of its strobes set is dropped and counted
- * (cnt_store_drop, once per beat); words with none are nothing. A CPU
- * write-combining buffer that fills a whole line hands over a full beat,
- * which joins packets like bulk.
+ * MASKED WRITES. A beat that is not full is one masked write: exactly the
+ * bytes its strobes name, whatever their number and alignment (a 4 B
+ * register write, an MSI message, the first and last line of an unaligned
+ * DMA; examples/jigsaw/DESIGN.md 3.1). It closes an open packet first, then
+ * is queued with its line in the data FIFO, in one cycle. A beat with no
+ * strobes is nothing. A CPU write-combining buffer that fills a whole line
+ * hands over a full beat, which joins packets like bulk.
  *
  * ORDER. One queue for packets, stores and get requests: they leave in the
  * order their beats arrived, across bindings, so a flag stored after data
@@ -115,8 +120,8 @@ module loom_ingress #(
     // cnt_dbg bits: 0/1 host/net output valid and not ready; 2 sending a
     // packet with the data FIFO empty; 3-7 a beat at the W buffer's head and
     // not taken, by reason: 3 no burst looked up yet, 4 the B slot busy, 5
-    // data FIFO full, 6 queue full, 7 a partial beat still sending its
-    // stores (the bus waits only while the buffer is full); 8/9 a
+    // data FIFO full, 6 queue full, 7 a partial beat closing the open
+    // packet first (the bus waits only while the buffer is full); 8/9 a
     // burst dropped for no window / past the window's end; 10-12 bursts of
     // 1, 2-4, more than 4 beats; 13 a burst whose address is not 64 B-aligned
     parameter integer N_DBG        = 14,
@@ -182,8 +187,8 @@ module loom_ingress #(
     output logic                        cnt_drop,       // a burst discarded
     output logic                        cnt_pkt_local,  // a local packet sent (last beat)
     output logic                        cnt_pkt_rdma,   // an rdma packet sent (last beat)
-    output logic                        cnt_store,      // a store sent
-    output logic                        cnt_store_drop, // a beat with a partial 8 B word
+    output logic                        cnt_store,      // a masked write sent
+    output logic                        cnt_store_drop, // 0: no byte is dropped (was: a beat with a partial 8 B word)
     output logic                        cnt_flush,      // a packet closed by the idle timer
     output logic                        cnt_win_wait,   // an rdma request waited on the window
     output logic                        cnt_req_wait,   // an rdma request waited on wr_ready
@@ -195,8 +200,8 @@ module loom_ingress #(
     output logic [N_DBG-1:0]            cnt_dbg         // debug pulses, listed at N_DBG
 );
 
-localparam [7:0] MSG_OP_WRITE_INLINE = 8'd2;   // keep in sync with loom_rx.sv
-localparam [7:0] MSG_OP_GET_REQ      = 8'd3;
+localparam [7:0] MSG_OP_GET_REQ      = 8'd3;   // keep in sync with loom_rx.sv / loom_rd.sv
+localparam [7:0] MSG_OP_WRITE_MASKED = 8'd4;
 localparam [7:0] INLINE_EXP          = 8'hFF;  // RETH export index of an inline message
 localparam integer PKT_BEATS  = PMTU_BYTES / 64;
 localparam integer BEAT_W     = $clog2(PKT_BEATS + 1);
@@ -276,16 +281,18 @@ end
 
 // ---------------------------------------------------------------------------
 // W buffer: the bus hands a beat over whenever there is room, looked up or
-// not, and the burst stage takes beats from the head. Strobes are kept as
-// two bits per 8 B word.
+// not, and the burst stage takes beats from the head, with its strobes and
+// whether they are all set or none (worked out on the way in: the 64-input
+// AND stays off the path into the data FIFO's write enable).
 // ---------------------------------------------------------------------------
 localparam integer WB_DEPTH = 8;
 
 typedef struct packed {
-    logic                     last;
-    logic [7:0]               all;        // per 8 B word: all strobes set
-    logic [7:0]               bad;        // some, not all
-    logic [AXI_DATA_BITS-1:0] data;
+    logic                       last;
+    logic                       full;     // every strobe set
+    logic                       none;     // no strobe set
+    logic [AXI_DATA_BITS/8-1:0] strb;
+    logic [AXI_DATA_BITS-1:0]   data;
 } wbeat_t;
 
 wbeat_t wb_mem [WB_DEPTH];
@@ -298,10 +305,9 @@ logic w_hs;                               // the burst stage takes it
 always_comb begin
     wb_in.last = axi_udata.wlast;
     wb_in.data = axi_udata.wdata;
-    for (int l = 0; l < 8; l++) begin
-        wb_in.all[l] = &axi_udata.wstrb[8*l +: 8];
-        wb_in.bad[l] = |axi_udata.wstrb[8*l +: 8] && !wb_in.all[l];
-    end
+    wb_in.strb = axi_udata.wstrb;
+    wb_in.full = &axi_udata.wstrb;
+    wb_in.none = (axi_udata.wstrb == '0);
 end
 
 assign axi_udata.wready = !wb_full;
@@ -344,28 +350,17 @@ logic   pk_open;
 wire w_in   = w_v && b_act;
 wire b_room = !wb.last || !bq_valid || axi_udata.bready;
 
-// The beat presented (the head): full, or a set of stores
-wire        w_full = &wb.all;
-wire  [7:0] wd_all = wb.all;
-wire  [7:0] wd_bad = wb.bad;
-
-// Stores of a partial beat go out one word per cycle; st_done holds the words
-// of the presented beat already queued
-logic [7:0] st_done;
-wire  [7:0] st_rem  = wd_all & ~st_done;
-wire  [7:0] st_one  = st_rem & (~st_rem + 8'd1);    // lowest remaining word
-logic [2:0] st_lane;
-always_comb begin
-    st_lane = 3'd0;
-    for (int l = 7; l >= 0; l--) if (st_rem[l]) st_lane = 3'(l);
-end
+// The beat presented (the head): full (a packet's), partial (a masked
+// write), or empty (nothing)
+wire        w_full = wb.full;
+wire        w_none = wb.none;
 wire part       = w_in && b_ok && !w_full;
-// A partial beat first closes an open packet (so it cannot pass it), then
-// queues its words, and is taken with its last one (or at once if it has none)
-wire part_close = part && pk_open;
-wire part_store = part && !pk_open && (st_rem != 8'd0);
-wire part_last  = (st_rem & ~st_one) == 8'd0;
-wire part_take  = part && !pk_open && (!part_store || !pq_full) && part_last;
+// A partial beat first closes an open packet (so it cannot pass it), then is
+// queued with its line in the data FIFO (in the cycle it is taken: b_room);
+// an empty one is taken at once
+wire part_close = part && !w_none && pk_open;
+wire part_push  = part && !w_none && !pk_open && !pq_full && df_ready && b_room;
+wire part_take  = part && (w_none || part_push);
 
 wire full_ok    = df_ready && !pq_full;
 
@@ -397,15 +392,9 @@ always_ff @(posedge aclk) begin
     end
 end
 
-always_ff @(posedge aclk) begin
-    if (!aresetn)                       st_done <= '0;
-    else if (w_hs)                      st_done <= '0;
-    else if (part_store && !pq_full)    st_done <= st_done | st_one;
-end
-
 assign cnt_burst      = aw_take && s3_ok;
 assign cnt_drop       = aw_take && !s3_ok;
-assign cnt_store_drop = w_hs && b_ok && !w_full && (wd_bad != 8'd0);
+assign cnt_store_drop = 1'b0;
 
 always_ff @(posedge aclk) begin
     if (!aresetn) bq_valid <= 1'b0;
@@ -430,6 +419,7 @@ logic [BEAT_W-1:0]     pk_beats;
 logic [$clog2(FLUSH_CYCLES+1)-1:0] idle;
 
 wire good_beat = w_hs && b_ok && w_full;
+wire df_push   = w_hs && b_ok && !w_none;    // a packet's beat or a masked write's line
 wire cont      = pk_open && (pk_idx == b_idx) && (pk_next == b_off);
 wire [BEAT_W-1:0] cap_cur = BEAT_W'(PKT_BEATS);
 // The idle timer closes a partial packet only when it can leave at once:
@@ -443,10 +433,11 @@ wire [BEAT_W-1:0] cap_cur = BEAT_W'(PKT_BEATS);
 logic send_idle;
 wire flush     = pk_open && !w_in && send_idle && (idle >= FLUSH_CYCLES - 1);
 
-// Queue entries: a packet (its beats are in the data FIFO) or a store
+// Queue entries: a packet (its beats are in the data FIFO), a masked write
+// (store; data = the byte mask, its line in the data FIFO) or a get request
 typedef struct packed {
     logic                  store;
-    logic                  get;               // a get request (store set too)
+    logic                  get;               // a get request (store set too; data = the request word)
     logic                  route;
     logic [PID_BITS-1:0]   pid;
     logic [PID_BITS-1:0]   dst_pid;
@@ -457,7 +448,7 @@ typedef struct packed {
 
 // At most one entry is queued per cycle: the open packet when a full beat
 // does not continue it, when a beat fills it, when a partial beat arrives, or
-// on the idle timer (only in cycles with no beat); or one store. In a cycle
+// on the idle timer (only in cycles with no beat); or one masked write. In a cycle
 // the write path queues nothing, a waiting get request closes the open
 // packet (if no beat is presented) or, with none open, queues itself.
 logic pq_push, g_close, g_push;
@@ -476,11 +467,10 @@ always_comb begin
         end
     end else if (part_close) begin
         pq_push = !pq_full;
-    end else if (part_store) begin
-        pq_push = !pq_full;
+    end else if (part_push) begin
+        pq_push = 1'b1;
         pq_in   = '{store: 1'b1, get: 1'b0, route: b_route, pid: b_pid, dst_pid: b_dst_pid,
-                    va: b_base + VADDR_BITS'(b_off) + VADDR_BITS'({st_lane, 3'b0}),
-                    beats: '0, data: wb.data[64*st_lane +: 64]};
+                    va: b_base + VADDR_BITS'(b_off), beats: BEAT_W'(1), data: wb.strb};
     end else if (flush) begin
         pq_push = 1'b1;
     end
@@ -529,7 +519,7 @@ assign cnt_rdma_flush = flush && pk_route;
 assign cnt_rdma_cut   = pq_push && !pq_in.store && pq_in.route && (pq_in.beats != BEAT_W'(PKT_BEATS)) && !flush;
 
 // ---------------------------------------------------------------------------
-// Queue: closed packets and stores waiting to be sent
+// Queue: closed packets, masked writes and get requests waiting to be sent
 // ---------------------------------------------------------------------------
 localparam integer PQ_DEPTH = 8;
 
@@ -555,7 +545,8 @@ always_ff @(posedge aclk) begin
 end
 
 // ---------------------------------------------------------------------------
-// Data FIFO: payload beats of open and closed packets, in arrival order
+// Data FIFO: payload beats of open and closed packets and masked writes'
+// lines, in arrival order
 // ---------------------------------------------------------------------------
 logic [AXI_DATA_BITS-1:0] df_tdata;
 logic df_tvalid, df_tready;
@@ -569,7 +560,7 @@ xpm_fifo_axis #(
     .USE_ADV_FEATURES("0000")
 ) inst_data_fifo (
     .s_aresetn(aresetn), .s_aclk(aclk), .m_aclk(aclk),
-    .s_axis_tvalid(good_beat), .s_axis_tready(df_ready),
+    .s_axis_tvalid(df_push), .s_axis_tready(df_ready),
     .s_axis_tdata(wb.data), .s_axis_tstrb('0), .s_axis_tkeep('1),
     .s_axis_tlast(1'b0), .s_axis_tid('0), .s_axis_tdest('0), .s_axis_tuser('0),
     .m_axis_tvalid(df_tvalid), .m_axis_tready(df_tready),
@@ -582,14 +573,22 @@ xpm_fifo_axis #(
 );
 
 // ---------------------------------------------------------------------------
-// Send: request, then the rdma header (a store's whole message), then the
-// payload (a local store's one beat)
+// Send: request, then the rdma header (a get's whole message; a masked
+// write's line follows), then the payload. A local masked write: a request
+// and a beat per run (O_RUN, O_RBEAT), its line popped with the last run.
 // ---------------------------------------------------------------------------
-typedef enum logic [2:0] { O_IDLE, O_REQ, O_HDR, O_DATA, O_STORE } ostate_t;
+typedef enum logic [2:0] { O_IDLE, O_REQ, O_HDR, O_DATA, O_RUN, O_RBEAT } ostate_t;
 ostate_t ostate;
 pkt_t    o;
 logic [BEAT_W-1:0] o_left;
 logic    drain;                       // see DRAIN; set below
+logic [63:0] o_mask;                  // a local masked write: its bytes not yet written
+logic    o_first;                     // ... none written yet
+logic [5:0]  r_start, run_start;      // the run being written; the next run of o_mask
+logic [6:0]  r_len, run_len;
+logic [63:0] run_rest;
+
+loom_mask_run inst_run (.mask(o_mask), .start(run_start), .len(run_len), .rest(run_rest));
 
 assign pq_pop = (ostate == O_IDLE) && !pq_empty;
 assign send_idle = (ostate == O_IDLE) && pq_empty && (!pk_route || win_ok || drain);
@@ -602,24 +601,35 @@ always_ff @(posedge aclk) begin
     if (!aresetn) ostate <= O_IDLE;
     else case (ostate)
         O_IDLE: if (!pq_empty) begin
-            o      <= pq_head;
-            ostate <= O_REQ;
+            o       <= pq_head;
+            o_mask  <= pq_head.data;
+            o_first <= 1'b1;
+            ostate  <= (pq_head.store && !pq_head.get && !pq_head.route) ? O_RUN : O_REQ;
         end
         O_REQ: if ((wr_valid && wr_ready) || o_drop) begin
             o_left <= o.beats;
-            ostate <= o.store ? (o.route ? O_HDR : O_STORE) : O_DATA;
+            ostate <= o.store ? O_HDR : O_DATA;
         end
-        O_HDR:   if (m_net_tready || o_drop) ostate <= O_IDLE;
-        O_STORE: if (m_host_tready) ostate <= O_IDLE;
+        O_HDR: if (m_net_tready || o_drop) ostate <= o.get ? O_IDLE : O_DATA;
         O_DATA: if (o_beat) begin
             o_left <= o_left - 1'b1;
             if (o_last) ostate <= O_IDLE;
+        end
+        O_RUN: if (wr_valid && wr_ready) begin
+            r_start <= run_start;
+            r_len   <= run_len;
+            ostate  <= O_RBEAT;
+        end
+        O_RBEAT: if (df_tvalid && m_host_tready) begin
+            o_mask  <= run_rest;
+            o_first <= 1'b0;
+            ostate  <= (run_rest == 64'd0) ? O_IDLE : O_RUN;
         end
         default: ostate <= O_IDLE;
     endcase
 end
 
-wire [LEN_BITS-1:0] o_bytes = o.store ? LEN_BITS'(8) : (LEN_BITS'(o.beats) << 6);
+wire [LEN_BITS-1:0] o_bytes = LEN_BITS'(o.beats) << 6;
 
 always_comb begin
     wr_req      = '0;
@@ -634,17 +644,17 @@ always_comb begin
         wr_req.actv   = 1'b1;
         wr_req.dest   = NET_DEST;
         // the RETH: where this packet lands (a remote reference), or the
-        // inline marker for a store's 64 B message
+        // marker of a message for the far switch (a get, a masked write)
         wr_req.vaddr  = o.store ? {INLINE_EXP, 40'd0} : o.va;
-        wr_req.len    = o.store ? LEN_BITS'(64) : o_bytes;
+        wr_req.len    = o.store ? (o.get ? LEN_BITS'(64) : LEN_BITS'(128)) : o_bytes;
     end else begin
         wr_req.opcode = LOCAL_WRITE;
         wr_req.strm   = LOCAL_STRM;
         wr_req.dest   = HOST_DEST;
-        wr_req.vaddr  = o.va;
-        wr_req.len    = o_bytes;
+        wr_req.vaddr  = (ostate == O_RUN) ? o.va + VADDR_BITS'(run_start) : o.va;
+        wr_req.len    = (ostate == O_RUN) ? LEN_BITS'(run_len) : o_bytes;
     end
-    wr_valid = (ostate == O_REQ) && (!o.route || (win_ok && !drain));
+    wr_valid = ((ostate == O_REQ) && (!o.route || (win_ok && !drain))) || (ostate == O_RUN);
 end
 assign rdma_post    = wr_valid && wr_ready && o.route;
 assign cnt_win_wait = (ostate == O_REQ) && o.route && !win_ok && !drain;
@@ -665,33 +675,34 @@ always_ff @(posedge aclk) begin
     end
 end
 assign win_drain = drain;
-assign cnt_drain = o_drop && (((ostate == O_DATA) && o_beat && o_last) || (ostate == O_HDR));
+assign cnt_drain = o_drop && (((ostate == O_DATA) && o_beat && o_last) || ((ostate == O_HDR) && o.get));
 
-// Inline message (a store on the rdma route): lane 0 {zero, len 8, op};
-// lane 1 the word's remote reference; lane 2 its data. A get: op GET_REQ,
-// lane 1 the reference to read, lane 2 the request word
-wire [63:0] hdr_q0 = {28'd0, 28'd8, o.get ? MSG_OP_GET_REQ : MSG_OP_WRITE_INLINE};
+// The header of a message for the far switch: lane 0 {zero, len, op}; a
+// masked write: len 64, lane 1 the line's remote reference, lane 2 the byte
+// mask; a get: len 8, lane 1 the reference to read, lane 2 the request word
+wire [63:0] hdr_q0 = {28'd0, o.get ? 28'd8 : 28'd64, o.get ? MSG_OP_GET_REQ : MSG_OP_WRITE_MASKED};
 wire [63:0] hdr_q1 = {{(64-VADDR_BITS){1'b0}}, o.va};
 wire [63:0] hdr_q2 = o.data;
 
-assign df_tready = (ostate == O_DATA) && (o_rdy || o_drop);
+assign df_tready = ((ostate == O_DATA) && (o_rdy || o_drop)) ||
+                   ((ostate == O_RBEAT) && m_host_tready && (run_rest == 64'd0));
 
 always_comb begin
-    m_host_tdata  = (ostate == O_STORE) ? {{(AXI_DATA_BITS-64){1'b0}}, o.data} : df_tdata;
-    m_host_tkeep  = (ostate == O_STORE) ? {{(AXI_DATA_BITS/8-8){1'b0}}, 8'hFF} : '1;
-    m_host_tlast  = (ostate == O_STORE) || o_last;
-    m_host_tvalid = (ostate == O_STORE) || ((ostate == O_DATA) && !o.route && df_tvalid);
+    m_host_tdata  = (ostate == O_RBEAT) ? (df_tdata >> {r_start, 3'b000}) : df_tdata;
+    m_host_tkeep  = (ostate == O_RBEAT) ? ((r_len >= 7'd64) ? '1 : ~({(AXI_DATA_BITS/8){1'b1}} << r_len)) : '1;
+    m_host_tlast  = (ostate == O_RBEAT) || o_last;
+    m_host_tvalid = ((ostate == O_RBEAT) && df_tvalid) || ((ostate == O_DATA) && !o.route && df_tvalid);
 
     m_net_tdata   = (ostate == O_HDR) ? {{(AXI_DATA_BITS-192){1'b0}}, hdr_q2, hdr_q1, hdr_q0} : df_tdata;
     m_net_tkeep   = '1;
-    m_net_tlast   = (ostate == O_HDR) || ((ostate == O_DATA) && o_last);
+    m_net_tlast   = ((ostate == O_HDR) && o.get) || ((ostate == O_DATA) && o_last);
     m_net_tvalid  = !drain && ((ostate == O_HDR) || ((ostate == O_DATA) && o.route && df_tvalid));
 end
 
 assign cnt_pkt_local = o_beat && o_last && !o.route;
-assign cnt_pkt_rdma  = o_beat && o_last &&  o.route && !drain;
+assign cnt_pkt_rdma  = o_beat && o_last &&  o.route && !o.store && !drain;
 assign cnt_store     = ((ostate == O_HDR) && o.store && !o.get && m_net_tready && !drain) ||
-                       ((ostate == O_STORE) && m_host_tready);
+                       ((ostate == O_RUN) && wr_ready && o_first);
 assign cnt_get       = (ostate == O_HDR) && o.get && m_net_tready && !drain;
 
 // ---------------------------------------------------------------------------
@@ -705,9 +716,9 @@ assign cnt_dbg[1]  = m_net_tvalid && !m_net_tready;
 assign cnt_dbg[2]  = (ostate == O_DATA) && !df_tvalid;
 assign cnt_dbg[3]  = w_wait && !b_act;
 assign cnt_dbg[4]  = w_wait && b_act && !b_room;
-assign cnt_dbg[5]  = w_taking && w_full && !df_ready;
-assign cnt_dbg[6]  = w_taking && pq_full && (df_ready || !w_full);
-assign cnt_dbg[7]  = w_taking && !w_full && !pq_full;
+assign cnt_dbg[5]  = w_taking && !df_ready && !pq_full;
+assign cnt_dbg[6]  = w_taking && pq_full;
+assign cnt_dbg[7]  = w_taking && !w_full && !pq_full && df_ready;
 assign cnt_dbg[8]  = aw_take && !s3_hit;
 assign cnt_dbg[9]  = aw_take && s3_hit && !s3_ok;
 assign cnt_dbg[10] = aw_take && (s3_len == 8'd0);

@@ -42,7 +42,8 @@ import lynxTypes::*;
  *      beat waited on the DMA engine, 83 the longest such run, 84 cycles a
  *      write request waited on the engine
  *   88-94 (RO) ingress: 88 bursts, 89 bursts dropped, 90 local packets,
- *          91 rdma packets, 92 stores, 93 beats with a partial 8 B word,
+ *          91 rdma packets, 92 masked writes (partial beats), 93 0 (no
+ *          byte is dropped; was: beats with a partial 8 B word),
  *          94 packets closed by the idle timer
  *   95-108 (RO) ingress debug (loom_ingress cnt_dbg, bit = word - 95):
  *          95/96 cycles the host / net output was valid and not ready,
@@ -50,7 +51,7 @@ import lynxTypes::*;
  *          98-102 cycles the beat at the W buffer's head waited (the bus
  *          waits only while the buffer is full): 98 no burst looked up
  *          yet, 99 B slot busy, 100 data FIFO full, 101 queue full, 102 a
- *          partial beat still sending its stores; 103/104 bursts dropped
+ *          partial beat closing the open packet first; 103/104 bursts dropped
  *          for no window / past the window's end; 105-107 bursts of 1,
  *          2-4, more than 4 beats; 108 bursts at a non-64 B-aligned address
  *   176-181 the export table (loom_exports), staged then committed like
@@ -76,7 +77,7 @@ import lynxTypes::*;
  *          no get out (must be 0), 198 answer lines into the read buffer;
  *          read-ahead (DESIGN.md 17): 199 reads answered from read-ahead,
  *          200 blocks requested, 201 streams started, streams dropped by
- *          202 a read that did not continue, 203 an inline store landing,
+ *          202 a read that did not continue, 203 a masked write landing,
  *          204 a packet landing, 205 a write into the uwin; 207 cycles the
  *          ingress has been draining (loom_ingress DRAIN; nonzero = the
  *          rdma route stopped and data was dropped: set up again)
@@ -93,9 +94,9 @@ import lynxTypes::*;
  *          out, 8 landing write completed (cq_wr, local, dest 1)
  *   112-130 (RO) cnt_x[i] at word 112+i, its longest run of consecutive
  *          cycles at 144+i (since the bitstream was loaded):
- *     loom_rx:  112 bulk packets landed (writes posted), 113 stores landed,
- *               114 packets dropped (no export, out of bounds, bad
- *               inline), 115 cycles a write waited on sq_wr, 116 cycles an
+ *     loom_rx:  112 bulk packets landed (writes posted), 113 masked writes
+ *               landed, 114 packets dropped (no export, out of bounds, bad
+ *               message), 115 cycles a write waited on sq_wr, 116 cycles an
  *               announced packet waited on RX_WR_OUTSTANDING, 117 cycles a
  *               beat waited for its packet's write to be posted, 118 rq_wr
  *               lost to a full announcement queue (must be 0)
