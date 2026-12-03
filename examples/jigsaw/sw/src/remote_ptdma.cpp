@@ -9,6 +9,8 @@
  *   rose: remote_ptdma --dev [--pci BDF] [--iova X] [--mb L] [--port P] [--ra on|off]
  *   amy:  remote_ptdma --drv <rose ip> [--mb L] [--port P] [--phases regs,lat,order,bw] [--sizes a,b,..]
  *                      [--iters N] [--bw-iters N] [--batch K] [--order-size S] [--raw-iters N]
+ *   rose alone: remote_ptdma --selftest [--pci BDF] [--iova X]       (PTDMA's DMA into DRAM and the uwin)
+ *               remote_ptdma --irq [--pci BDF] [--iova X] [--iters N] (its MSI-X entry pointed at our own address)
  *
  * --dev (control path only, then idle until the driver is done):
  *   1. VFIO: the function must already be bound to vfio-pci (the run script does it). Type1 container, memory +
@@ -38,6 +40,7 @@
 #include <linux/vfio.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -419,6 +422,236 @@ int run_selftest(const std::string &bdf, uint64_t ib) {
     munmap(b, BUF);
     printf(all ? "SELFTEST: all three copies completed\n" : "SELFTEST: a copy did not complete\n");
     return all ? 0 : 1;
+}
+
+// ============================================================================ rose alone: --irq
+// Interrupts, software version: can the device's real MSI-X entry be pointed at an address of ours while vfio-pci
+// owns the function (the entry -> an interrupt word that a thread on the driver's host watches)?
+// vfio-pci ignores config writes to the MSI-X capability and drops region writes into the table, but lets the
+// table's BAR be mmapped (VFIO_REGION_INFO_CAP_MSIX_MAPPABLE). So MSI-X is enabled through VFIO_DEVICE_SET_IRQS
+// (an eventfd: the host interrupt), then entry 0 is rewritten through the BAR's mapping (masked while written).
+// PTDMA: one vector, table in BAR5 at 0. Queue interrupts on (completion, error), every descriptor has IOC.
+//   0  the kernel's entry: one copy -> the eventfd counts 1 (PTDMA raises MSI-X with this queue setup)
+//   1  entry -> IOVA of a word in rose's memory: per copy the word appears; the copy's data checked the moment it
+//      does ("interrupt ahead of data"); the eventfd stays 0
+//   2  entry -> IOVA in rose's uwin, no window programmed: the 4 B write reaches the switch (ingress counters)
+//   3  the kernel's entry back: one copy -> the eventfd counts 1
+constexpr int      MSIX_BAR = 5;
+constexpr uint32_t IRQ_DATA = 0x1a5e0001;                // the value our entry writes
+struct MsixEntry { uint32_t lo, hi, data, ctrl; };
+
+// region info with its capabilities: offset, size, flags, and whether the MSI-X table in it may be mmapped
+bool region_caps(int dev, uint32_t index, uint64_t &off, uint64_t &size, uint32_t &flags, bool &msix_mappable) {
+    std::vector<uint64_t> b(sizeof(vfio_region_info) / 8 + 1, 0);
+    auto *ri = reinterpret_cast<vfio_region_info *>(b.data());
+    ri->argsz = sizeof(vfio_region_info); ri->index = index;
+    if (ioctl(dev, VFIO_DEVICE_GET_REGION_INFO, ri)) return false;
+    if (ri->argsz > sizeof(vfio_region_info)) {
+        const uint32_t n = ri->argsz;
+        b.assign(n / 8 + 1, 0);
+        ri = reinterpret_cast<vfio_region_info *>(b.data());
+        ri->argsz = n; ri->index = index;
+        if (ioctl(dev, VFIO_DEVICE_GET_REGION_INFO, ri)) return false;
+    }
+    off = ri->offset; size = ri->size; flags = ri->flags; msix_mappable = false;
+    if (ri->flags & VFIO_REGION_INFO_FLAG_CAPS)
+        for (uint32_t c = ri->cap_offset; c; ) {
+            const auto *h = reinterpret_cast<const vfio_info_cap_header *>(reinterpret_cast<const uint8_t *>(b.data()) + c);
+            if (h->id == VFIO_REGION_INFO_CAP_MSIX_MAPPABLE) msix_mappable = true;
+            c = h->next;
+        }
+    return true;
+}
+// MSI-X vector 0 -> eventfd efd (efd < 0: MSI-X off)
+bool set_msix(int dev, int efd) {
+    alignas(8) uint8_t buf[sizeof(vfio_irq_set) + sizeof(int32_t)] = {};
+    auto *s = reinterpret_cast<vfio_irq_set *>(buf);
+    s->argsz = sizeof(buf); s->index = VFIO_PCI_MSIX_IRQ_INDEX; s->start = 0;
+    if (efd >= 0) { s->flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER; s->count = 1; memcpy(s->data, &efd, 4); }
+    else          { s->argsz = sizeof(vfio_irq_set); s->flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER; s->count = 0; }
+    if (ioctl(dev, VFIO_DEVICE_SET_IRQS, s)) { printf("vfio: SET_IRQS MSI-X %s: %s\n", efd >= 0 ? "on" : "off", strerror(errno)); return false; }
+    return true;
+}
+// the device's own MSI-X Message Control (sysfs config space, not vfio's virtual view); 0xffff if not found
+uint16_t msix_control(const std::string &bdf) {
+    uint8_t c[256] = {};
+    const int fd = ::open(("/sys/bus/pci/devices/" + bdf + "/config").c_str(), O_RDONLY);
+    if (fd < 0) return 0xffff;
+    const ssize_t n = pread(fd, c, sizeof(c), 0);
+    ::close(fd);
+    if (n < 256) return 0xffff;
+    for (uint8_t p = c[0x34], k = 0; p && k < 48; p = c[p + 1], k++)
+        if (c[p] == 0x11) return uint16_t(c[p + 2] | (c[p + 3] << 8));
+    return 0xffff;
+}
+MsixEntry rd_entry(volatile uint32_t *t) { return {t[0], t[1], t[2], t[3]}; }
+void wr_entry(volatile uint32_t *t, uint32_t lo, uint32_t hi, uint32_t data) {
+    const uint32_t c = t[3];
+    t[3] = c | 1;                                         // mask the vector while it changes
+    t[0] = lo; t[1] = hi; t[2] = data;
+    t[3] = c & ~1u;
+    (void) t[3];                                          // read back: the writes have reached the device
+}
+void print_entry(const char *what, const MsixEntry &x) {
+    printf("irq: %-34s address %#010x_%08x data %#010x vector control %#x\n", what, x.hi, x.lo, x.data, x.ctrl);
+}
+uint64_t eventfd_count(int efd, double wait_us) {        // what the host interrupt counted (0 if nothing in wait_us)
+    pollfd p{efd, POLLIN, 0};
+    if (::poll(&p, 1, int(wait_us / 1000)) <= 0) return 0;
+    uint64_t n = 0;
+    return ::read(efd, &n, 8) == 8 ? n : 0;
+}
+
+int run_irq(const std::string &bdf, uint64_t ib, int iters) {
+    Vfio v;
+    if (!v.open(bdf)) { v.close_all(); return 1; }
+    v.init_ptdma();
+    coyote::cThread t(0, getpid(), 0, nullptr, "loom_fpga");
+    constexpr uint64_t BUF = 4ULL << 20, UW = 2ULL << 20, WORD = 0x3000;
+    const uint64_t IB = ib, IU = ib + 0x10000000ULL;
+    void *b = mmap(nullptr, BUF, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+    if (b == MAP_FAILED) { printf("FAIL: huge-page buffer\n"); v.close_all(); return 1; }
+    memset(b, 0, BUF);
+    void *uwin = t.mapUwin(UW);
+    if (!v.map_dma(b, IB, BUF) || !v.map_dma(uwin, IU, UW)) { v.close_all(); return 1; }
+    uint8_t *e = static_cast<uint8_t *>(b);
+    volatile uint32_t *word = reinterpret_cast<volatile uint32_t *>(e + WORD);
+    printf("irq: buffer at IOVA %#lx (interrupt word at +%#lx), uwin at IOVA %#lx\n", (unsigned long) IB,
+           (unsigned long) WORD, (unsigned long) IU);
+
+    // the table's BAR through vfio
+    uint64_t r_off = 0, r_size = 0; uint32_t r_flags = 0; bool mappable = false;
+    if (!region_caps(v.dev, VFIO_PCI_BAR0_REGION_INDEX + MSIX_BAR, r_off, r_size, r_flags, mappable)) {
+        printf("FAIL: BAR%d region info\n", MSIX_BAR); v.close_all(); return 1;
+    }
+    vfio_irq_info ii{}; ii.argsz = sizeof(ii); ii.index = VFIO_PCI_MSIX_IRQ_INDEX;
+    ioctl(v.dev, VFIO_DEVICE_GET_IRQ_INFO, &ii);
+    printf("irq: vfio BAR%d %lu B, mmap %s, MSIX_MAPPABLE %s; MSI-X vectors %u\n", MSIX_BAR, (unsigned long) r_size,
+           (r_flags & VFIO_REGION_INFO_FLAG_MMAP) ? "yes" : "no", mappable ? "yes" : "no", ii.count);
+    if (!(r_flags & VFIO_REGION_INFO_FLAG_MMAP) || ii.count < 1) { printf("IRQ CHECK FAIL: table BAR not mappable\n"); v.close_all(); return 1; }
+    void *tm = mmap(nullptr, r_size, PROT_READ | PROT_WRITE, MAP_SHARED, v.dev, off_t(r_off));
+    if (tm == MAP_FAILED) { printf("IRQ CHECK FAIL: mmap BAR%d: %s\n", MSIX_BAR, strerror(errno)); v.close_all(); return 1; }
+    volatile uint32_t *tab = static_cast<volatile uint32_t *>(tm);
+
+    const int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    printf("irq: MSI-X control on the device before SET_IRQS %#06x\n", msix_control(bdf));
+    if (!set_msix(v.dev, efd)) { munmap(tm, r_size); v.close_all(); return 1; }
+    printf("irq: MSI-X control on the device after SET_IRQS  %#06x (bit 15 = enable, bit 14 = function mask)\n", msix_control(bdf));
+    const MsixEntry kern = rd_entry(tab);
+    print_entry("entry 0 as the kernel wrote it:", kern);
+
+    // one copy of n bytes (src at 1 MiB, dst at 2 MiB) with a fresh queue; the doorbell is a vfio write
+    const uint32_t ring_lo = uint32_t(IB), qc = (uint32_t(__builtin_ffs(QLEN) - 2) & 0x1f) << 3 | (uint32_t(IB >> 32) << 16);
+    uint64_t *src = reinterpret_cast<uint64_t *>(e + (1 << 20)), *dst = reinterpret_cast<uint64_t *>(e + (2 << 20));
+    auto start_copy = [&](uint32_t n) {
+        v.wr32(Q_CONTROL, qc); v.wr32(Q_TAIL, ring_lo); v.wr32(Q_HEAD, ring_lo); v.wr32(Q_INT_STATUS, SUPPORTED_INTERRUPTS);
+        Desc *d = reinterpret_cast<Desc *>(e);
+        const uint64_t s = IB + (1 << 20), o = IB + (2 << 20);
+        d->dw0 = DESC_DW0; d->length = n;
+        d->src_lo = uint32_t(s); d->dw3 = uint32_t(s >> 32) & 0xffff;
+        d->dst_lo = uint32_t(o); d->dw5 = uint32_t(o >> 32) & 0xffff;
+        d->rsvd1 = d->rsvd2 = 0;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        v.wr32(Q_TAIL, ring_lo + uint32_t(sizeof(Desc)));
+        v.wr32(Q_CONTROL, qc | CMD_Q_RUN);
+    };
+    auto head_done = [&](double timeout_us) {
+        const auto a = clk::now();
+        while (us(a, clk::now()) < timeout_us) if (v.rd32(Q_HEAD) == ring_lo + sizeof(Desc)) return true;
+        return false;
+    };
+    for (uint64_t k = 0; k < (1 << 20) / 8; k++) { src[k] = pat(8 * k); dst[k] = POISON; }
+    v.wr32(Q_INT_EN, SUPPORTED_INTERRUPTS);
+    bool ok = true;
+
+    // 0: the kernel's entry
+    (void) eventfd_count(efd, 0);
+    start_copy(4096);
+    const bool d0 = head_done(100000);
+    const uint64_t n0 = eventfd_count(efd, 100000);
+    printf("irq 0 kernel's entry: copy 4096 B %s, Q_INT_STATUS %#x, host interrupts (eventfd) %lu, word %#x\n",
+           d0 ? "done" : "NOT DONE", v.rd32(Q_INT_STATUS), (unsigned long) n0, *word);
+    if (!d0 || n0 != 1) ok = false;
+
+    // 1: entry -> the word in rose's memory
+    *word = 0;
+    wr_entry(tab, uint32_t(IB + WORD), uint32_t((IB + WORD) >> 32), IRQ_DATA);
+    print_entry("1 entry 0 rewritten, read back:", rd_entry(tab));
+    for (uint32_t S : {64u, 4096u, 1u << 20}) {
+        const uint64_t n = S / 8;
+        for (uint64_t k = 0; k < n; k++) { src[k] = pat(8 * k); dst[k] = POISON; }   // fresh: the last size left tags
+        std::vector<double> tw;
+        uint64_t seen = 0, ahead = 0, late = 0, lost = 0, notdone = 0;
+        for (int i = 0; i < iters; i++) {
+            const uint64_t tag = (uint64_t(i + 1) << 32) | 0x1e9;
+            src[0] = tag; src[n - 1] = ~tag; dst[0] = POISON; dst[n - 1] = POISON;
+            *word = 0;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            const auto a = clk::now();
+            start_copy(S);
+            bool got = false;
+            while (us(a, clk::now()) < 100000) if (*word == IRQ_DATA) { got = true; break; }
+            if (got) {
+                tw.push_back(us(a, clk::now()));
+                std::atomic_thread_fence(std::memory_order_acquire);
+                seen++;
+                volatile uint64_t *vd = dst;
+                if (vd[n - 1] != ~tag || vd[0] != tag) {
+                    ahead++;
+                    const auto c = clk::now();
+                    while ((vd[n - 1] != ~tag || vd[0] != tag) && us(c, clk::now()) < 10000) {}
+                    if (vd[n - 1] == ~tag && vd[0] == tag) late++; else lost++;
+                }
+            }
+            if (!head_done(100000)) notdone++;
+            if (!got || notdone) break;
+        }
+        uint64_t bad = 0;
+        for (uint64_t k = 1; k + 1 < n; k++) bad += dst[k] != pat(8 * k);
+        const uint64_t ev = eventfd_count(efd, 0);
+        printf("irq 1 size %8u: %d copies, word seen %lu, doorbell -> word p50 %.2f p99 %.2f us | interrupt ahead of "
+               "data %lu (late %lu, never %lu) | wrong words %lu | host interrupts %lu%s\n", S, iters, (unsigned long) seen,
+               pct(tw, 0.5), pct(tw, 0.99), (unsigned long) ahead, (unsigned long) late, (unsigned long) lost,
+               (unsigned long) bad, (unsigned long) ev, notdone ? " | COPY NOT DONE" : "");
+        if (seen != uint64_t(iters) || ahead || bad || ev || notdone) { ok = false; break; }
+    }
+
+    // 2: entry -> the uwin (no window programmed: the switch drops the write and counts it)
+    *word = 0;
+    wr_entry(tab, uint32_t(IU + 0x40), uint32_t((IU + 0x40) >> 32), IRQ_DATA);
+    print_entry("2 entry 0 -> uwin, read back:", rd_entry(tab));
+    const Counters c0 = Counters::read(t);
+    uint64_t done2 = 0;
+    for (int i = 0; i < 16; i++) { start_copy(4096); done2 += head_done(100000); usleep(100); }
+    usleep(1000);
+    const Counters c1 = Counters::read(t);
+    const uint64_t ev2 = eventfd_count(efd, 0);
+    printf("irq 2 16 copies done %lu, word in rose's memory %#x, host interrupts %lu\n", (unsigned long) done2, *word,
+           (unsigned long) ev2);
+    print_counters("  rose", c0, c1);
+    if (done2 != 16 || *word || ev2) ok = false;
+
+    // 3: the kernel's entry back
+    wr_entry(tab, kern.lo, kern.hi, kern.data);
+    print_entry("3 entry 0 restored, read back:", rd_entry(tab));
+    start_copy(4096);
+    const bool d3 = head_done(100000);
+    const uint64_t n3 = eventfd_count(efd, 100000);
+    printf("irq 3 kernel's entry: copy 4096 B %s, host interrupts %lu\n", d3 ? "done" : "NOT DONE", (unsigned long) n3);
+    if (!d3 || n3 != 1) ok = false;
+    printf("irq: pending bits (PBA) %#x\n", tab[0x1000 / 4]);
+
+    v.wr32(Q_INT_EN, 0);
+    v.wr32(Q_CONTROL, qc);
+    v.wr32(Q_INT_STATUS, SUPPORTED_INTERRUPTS);
+    set_msix(v.dev, -1);
+    printf("irq: MSI-X control on the device after MSI-X off %#06x\n", msix_control(bdf));
+    munmap(tm, r_size);
+    ::close(efd);
+    v.close_all();
+    munmap(b, BUF);
+    printf(ok ? "IRQ CHECK PASS\n" : "IRQ CHECK FAIL\n");
+    return ok ? 0 : 1;
 }
 
 // ============================================================================ amy: the driver
@@ -811,7 +1044,7 @@ int run_drv(const std::string &ip, uint64_t len, uint16_t port, const std::strin
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string ip, bdf = "0000:e8:00.2", phases = "regs,lat,order,bw";
-    bool dev = false, ra_off = false, ring_local = false, selftest = false;
+    bool dev = false, ra_off = false, ring_local = false, selftest = false, irq = false;
     uint16_t port = 22300;
     uint64_t iova = 0x100000000ULL, mb = 32, order_size = 65536;
     std::vector<uint64_t> sizes = {64, 256, 4096, 65536, 1048576};
@@ -821,6 +1054,7 @@ int main(int argc, char **argv) {
         auto next = [&] { return i + 1 < argc ? argv[++i] : (char *) "0"; };
         if (a == "--dev")                 dev = true;
         else if (a == "--selftest")       selftest = true;
+        else if (a == "--irq")            irq = true;
         else if (a == "--drv")            ip = next();
         else if (a == "--pci")            bdf = next();
         else if (a == "--iova")           iova = strtoull(next(), nullptr, 0);
@@ -839,6 +1073,7 @@ int main(int argc, char **argv) {
     }
     const uint64_t len = mb << 20;
     if (selftest) return run_selftest(bdf, iova);
+    if (irq) return run_irq(bdf, iova, iters);
     if (dev == !ip.empty() || mb < 4 || mb > 128 || mb % 2 || iova % (2ULL << 20) || K < 1 || K > int(QLEN) - 2 ||
         order_size % 8 || order_size < 16) {
         printf("usage: %s --dev [--pci BDF] [--iova X (2 MiB aligned)] [--mb L (even, 4..128)] [--port P] [--ra on|off] [--ring local]\n"

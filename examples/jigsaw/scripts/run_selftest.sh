@@ -6,11 +6,13 @@
 #   run_selftest.sh [host=rose] [bdf=0000:e9:00.2]
 # vfio-pci FLRs the function on open/close; after an FLR PTDMA's DMA fails (AXI slave error, Q_STATUS 0x413) until
 # (presumably) a reboot. So the function's resets are disabled (reset_method = '') before binding, restored after.
+# MODE=irq: remote_ptdma --irq instead (PTDMA's MSI-X entry pointed at our own address; one IOVA, ITERS copies per size).
 set -u
+MODE=${MODE:-selftest}
 H=${1:-rose}; BDF=${2:-0000:e9:00.2}   # e8:00.2 on rose: DMA broken since vfio-pci FLRed it (11-17)
 C=/scratch/harshanavkis/loom-proj/Coyote; SW=$C/examples/jigsaw/sw/build
 IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-f6m/hw/bitstreams/cyt_top.bit}
-OUT=/home/harshanavkis/loom-experiments/jigsaw/$(date -u +%Y%m%d_%H%M)_selftest_$H; mkdir -p $OUT
+OUT=/home/harshanavkis/loom-experiments/jigsaw/$(date -u +%Y%m%d_%H%M)_${MODE}_$H; mkdir -p $OUT
 exec > >(tee $OUT/run.log) 2>&1
 for s in $(ls -t /run/user/$(id -u)/vscode-ssh-auth-sock-* $HOME/.ssh/agent/s.* 2>/dev/null); do
     SSH_AUTH_SOCK=$s timeout 5 ssh-add -l >/dev/null 2>&1 && { export SSH_AUTH_SOCK=$s; break; }; done
@@ -37,8 +39,12 @@ on $H "sudo modprobe vfio-pci; D=/sys/bus/pci/devices/$BDF; echo | sudo tee \$D/
        basename \$(readlink \$D/driver)" | tee $OUT/vfio.txt
 grep -qx vfio-pci $OUT/vfio.txt || { echo "SELFTEST FAILED: vfio-pci bind"; exit 1; }
 MARK=$(on $H "sudo dmesg | tail -1 | cut -d']' -f1 | tr -d '[ '")
-echo "== $(date -u +%T) selftest"
-for IOVA in ${IOVAS:-0x40000000 0x200000000}; do T=200 on $H "cd $SW && sudo timeout 180 ./remote_ptdma --selftest --pci $BDF --iova $IOVA"; done
-echo "-- dmesg $H since the selftest (IOMMU / vfio / PCIe errors):"
+echo "== $(date -u +%T) $MODE"
+if [ $MODE = irq ]; then
+    for IOVA in ${IOVAS:-0x40000000}; do T=400 on $H "cd $SW && sudo timeout 360 ./remote_ptdma --irq --pci $BDF --iova $IOVA --iters ${ITERS:-1000}"; done
+else
+    for IOVA in ${IOVAS:-0x40000000 0x200000000}; do T=200 on $H "cd $SW && sudo timeout 180 ./remote_ptdma --selftest --pci $BDF --iova $IOVA"; done
+fi
+echo "-- dmesg $H since the $MODE (IOMMU / vfio / PCIe errors):"
 on $H "sudo dmesg | awk -v m=$MARK '{t=\$0; sub(/^\\[ */,\"\",t); sub(/\\].*/,\"\",t); if (t+0 > m+0) print}' | grep -iE 'AMD-Vi|IO_PAGE|iommu|vfio|AER|e8:00.2|e1:00.0|error' | grep -v 'Modules linked' | tail -20"
-echo "SELFTEST DONE $OUT"
+echo "${MODE^^} DONE $OUT"

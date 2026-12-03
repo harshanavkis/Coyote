@@ -28,9 +28,11 @@ after.
 
 - `ptdma/` - copy of `loom_switch/ptdma`'s `ptdma_q` with `pair8`, and `ptq_bench` (local test, no Loom).
 - `sw/src/remote_ptdma.cpp` - both sides: `--dev` (rose) and `--drv <rose ip>` (amy), phases
-  `regs,lat,order,bw,wr,rd`; `--selftest` (rose alone, no window).
+  `regs,lat,order,bw,wr,rd`; `--selftest` (rose alone, no window); `--irq` (rose alone: PTDMA's MSI-X entry
+  pointed at our own address, see Interrupts).
 - `scripts/run_pair8_local.sh [host] [bdf]` - step 1: PTDMA with 8 B pair writes, locally (pair8 0 vs 1).
-- `scripts/run_selftest.sh [host] [bdf]` - rose alone: PTDMA under VFIO, DRAM -> DRAM, DRAM -> uwin, uwin -> DRAM.
+- `scripts/run_selftest.sh [host] [bdf]` - rose alone: PTDMA under VFIO, DRAM -> DRAM, DRAM -> uwin, uwin -> DRAM;
+  `MODE=irq` runs `--irq` instead. Results in `~/loom-experiments/jigsaw/<time>_<selftest|irq>_<host>/`.
 - `scripts/run_remote_ptdma.sh` - the experiment: cards (loom-switch-f6m), vfio bind, parts r0 (regs) / r1 (rose
   read-ahead on: lat, order, bw) / r2 (read-ahead off: lat, bw) / r3 (read-ahead on: wr, rd) / r4 (read-ahead off:
   rd), nstats, dmesg. Results in `~/loom-experiments/jigsaw/<time>_remote_ptdma_ring<remote|local>/`.
@@ -40,12 +42,23 @@ after.
 ```
 examples/jigsaw/scripts/run_pair8_local.sh rose 0000:e9:00.2
 examples/jigsaw/scripts/run_selftest.sh rose 0000:e9:00.2
+MODE=irq examples/jigsaw/scripts/run_selftest.sh rose 0000:e9:00.2
 PARTS="r0 r1 r2 r3 r4" examples/jigsaw/scripts/run_remote_ptdma.sh
 ```
 
 The cards need Loom's driver for the hosts' kernel (`driver/k$(uname -r)/`, see `scripts/fpga/setup_loom_hosts.sh`).
 If a card held an image with another BAR layout when the host booted, the driver's first probe can fail (QDMA
 context command busy, 2026-12-03): warm-reboot the host with the f6m image on the card, then set up again.
+
+## Interrupts
+
+vfio-pci ignores config writes to the MSI-X capability and drops region writes into the MSI-X table, but lets the
+table's BAR be mmapped (`VFIO_REGION_INFO_CAP_MSIX_MAPPABLE`). `--irq` enables MSI-X through `VFIO_DEVICE_SET_IRQS`
+(an eventfd), then rewrites entry 0 through the mapping of BAR5 (PTDMA: one vector, table at 0): 0 the kernel's
+entry (the eventfd counts), 1 entry -> a word in rose's memory (the word appears after the copy's data, no host
+interrupt), 2 entry -> rose's uwin (the write reaches the switch), 3 the kernel's entry back. Measured 2026-12-03
+(`20261203_1651_irq_rose`): all pass. The image on the cards drops writes under 8 B, so an MSI-X write (4 B) lands on
+amy only with an image that has masked writes (`loom_switch` DESIGN.md 25).
 
 ## Build (on clara)
 
