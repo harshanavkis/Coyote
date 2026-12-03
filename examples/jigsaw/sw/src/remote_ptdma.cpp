@@ -1,0 +1,851 @@
+/**
+ * remote_ptdma - Jigsaw on Loom, bare metal: drive a PCIe device on another host through Loom windows only.
+ *
+ * The device is an AMD PTDMA engine on rose (0000:e8:00.2). amy runs its driver as a user-space program: the
+ * driver's register accesses are loads and stores into amy's Loom window, which rose's switch turns into reads and
+ * writes of PTDMA's BAR; PTDMA's DMA goes peer-to-peer into rose's Loom window, which lands in (or reads from) a
+ * buffer on amy. No software on either host between setup and teardown.
+ *
+ *   rose: remote_ptdma --dev [--pci BDF] [--iova X] [--mb L] [--port P] [--ra on|off]
+ *   amy:  remote_ptdma --drv <rose ip> [--mb L] [--port P] [--phases regs,lat,order,bw] [--sizes a,b,..]
+ *                      [--iters N] [--bw-iters N] [--batch K] [--order-size S] [--raw-iters N]
+ *
+ * --dev (control path only, then idle until the driver is done):
+ *   1. VFIO: the function must already be bound to vfio-pci (the run script does it). Type1 container, memory +
+ *      bus master on, PTDMA's global init and the queue's interrupt-status clear as 4 B writes through vfio (the
+ *      stock pt_core_init sequence; these registers share 8 B words with registers we do not know).
+ *   2. IOMMU: IOVA [X, X + L) -> rose's uwin [0, L) (VFIO_IOMMU_MAP_DMA of the uwin mapping), so a PTDMA DMA to
+ *      X + o is a peer-to-peer access of uwin offset o.
+ *   3. Loom: BAR2 as a dma-buf (exported by Loom's driver, cThread::exportPciBar; the hosts' kernel 6.18 has no
+ *      VFIO_DEVICE_FEATURE_DMA_BUF) imported into the switch's MMU = export 1 (R);
+ *      window 1 = uwin [0, L) -> amy's export 1 (E); this switch answers amy's gets (register reads).
+ * --drv:
+ *   amy's buffer E (L bytes, 2 MiB pages) = export 1: ring at 0 (128 x 32 B), flag line at 0x1000, flag source at
+ *   0x1040, src at 1 MiB, dst at L/2. Window 1 = uwin [0, BAR2 size) -> R: the register window. Read-ahead off here.
+ *   Every register write is one aligned 8 B store (pairs, as ptdma_q pair8=1); reads are 4 B loads.
+ *   Descriptors carry IOVAs X + offset into E. Completion = the head register (polled), as ptdma_q.
+ * Phases (amy): regs  register values vs rose's local view, queue init by pairs, write+read-back race, load latency
+ *               lat   one copy per doorbell: doorbell -> head done; the copy's last word checked at once
+ *                     ("head ahead of data" = the head said done before the data landed)
+ *               order copy + 8 B flag per doorbell; a poller checks each flag's data when the flag appears
+ *               bw    K copies per doorbell, GB/s
+ *               wr    device -> host: rose's own memory -> amy's (only writes cross Loom), one copy and K per doorbell
+ *               rd    host -> device: amy's memory -> rose's own (only reads cross Loom; rose checks its memory)
+ */
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <immintrin.h>
+#include <linux/vfio.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <coyote/cThread.hpp>
+#include "loom_switch.hpp"
+
+namespace {
+
+using clk = std::chrono::steady_clock;
+constexpr uint32_t MAGIC = 0x4a49474c;                 // "JIGL"
+constexpr uint64_t STAGING_SIZE = 1ULL << 20;
+constexpr uint64_t PATTERN = 0x5054444d00000000ULL;
+constexpr uint64_t POISON  = 0xa5a5a5a5a5a5a5a5ULL;
+
+// PTDMA (drivers/dma/amd/ptdma, as ptdma_q.c): BAR2, queue registers at 0x1000
+constexpr int      PT_BAR = 2;
+constexpr uint32_t G_PRIO = 0x0, G_REQID = 0x4, G_TIMEOUT = 0x8, G_CONFIG = 0x1120, G_CLKGATE = 0x6004;
+constexpr uint32_t Q = 0x1000;
+constexpr uint32_t Q_CONTROL = Q + 0x0, Q_TAIL = Q + 0x4, Q_HEAD = Q + 0x8, Q_INT_EN = Q + 0xC,
+                   Q_INT_STATUS = Q + 0x10, Q_STATUS = Q + 0x100, Q_INT_STATUS_RD = Q + 0x104;
+constexpr uint32_t CMD_Q_RUN = 1, CMD_Q_HALT = 2, SUPPORTED_INTERRUPTS = 0x3;
+constexpr uint32_t DESC_DW0 = 0x500012;                // passthru engine 5, eom, ioc (as the stock driver)
+constexpr uint32_t QLEN = 128;
+constexpr uint32_t REG_OFFS[7] = {Q_CONTROL, Q_TAIL, Q_HEAD, Q_INT_EN, Q_INT_STATUS, Q_STATUS, Q_INT_STATUS_RD};
+constexpr const char *REG_NAMES[7] = {"Q_CONTROL", "Q_TAIL_LO", "Q_HEAD_LO", "Q_INT_ENABLE", "Q_INT_STATUS",
+                                      "Q_STATUS", "Q_INT_STATUS_RD"};
+struct Desc { uint32_t dw0, length, src_lo, dw3, dst_lo, dw5, rsvd1, rsvd2; };
+
+// amy's buffer E
+constexpr uint64_t E_RING = 0, E_FLAG = 0x1000, E_FLAGSRC = 0x1040, E_SRC = 1ULL << 20;
+
+struct DevHello {
+    uint32_t magic, ctid; uint64_t r_ref, bar_size, iova, len, staging_va; uint32_t regs[7], ra_off;
+    uint64_t ring_ref, ring_iova;     // --ring local: the ring in rose's memory (export 2, this IOVA); 0 = ring in E
+    uint64_t loc_iova, loc_len;       // rose's own buffer (the device side's memory): [0, len/2) pattern = wr's source,
+                                      // [len/2, len) rd's destination (checked by rose on request)
+};
+constexpr uint64_t LOC_LEN = 64ULL << 20, LOC_HALF = LOC_LEN / 2;
+struct Req { uint64_t off, len; };    // amy -> rose: 'P' poison / 'C' check (vs pat from off) [off, off + len) of LOC
+struct DrvHello { uint32_t magic, ctid; uint64_t e_ref, len, staging_va; };
+
+bool write_full(int fd, const void *p, size_t n) {
+    const char *c = static_cast<const char *>(p);
+    while (n) { ssize_t k = ::write(fd, c, n); if (k <= 0) return false; c += k; n -= size_t(k); }
+    return true;
+}
+bool read_full(int fd, void *p, size_t n) {
+    char *c = static_cast<char *>(p);
+    while (n) { ssize_t k = ::read(fd, c, n); if (k <= 0) return false; c += k; n -= size_t(k); }
+    return true;
+}
+int connect_or_accept(const std::string &ip, uint16_t port) {
+    int fd = -1;
+    if (ip.empty()) {
+        int lfd = ::socket(AF_INET, SOCK_STREAM, 0), one = 1;
+        ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in a{};
+        a.sin_family = AF_INET; a.sin_addr.s_addr = INADDR_ANY; a.sin_port = htons(port);
+        if (::bind(lfd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) < 0 || ::listen(lfd, 1) < 0) return -1;
+        fd = ::accept(lfd, nullptr, nullptr);
+        ::close(lfd);
+    } else {
+        for (int i = 0; i < 600 && fd < 0; i++) {
+            fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in a{};
+            a.sin_family = AF_INET; a.sin_port = htons(port);
+            ::inet_pton(AF_INET, ip.c_str(), &a.sin_addr);
+            if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) < 0) { ::close(fd); fd = -1; usleep(100000); }
+        }
+    }
+    return fd;
+}
+uint64_t pat(uint64_t off) { return PATTERN ^ off; }
+double us(clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::micro>(b - a).count(); }
+double pct(std::vector<double> v, double p) {
+    if (v.empty()) return 0;
+    std::sort(v.begin(), v.end());
+    return v[std::min(v.size() - 1, size_t(p * double(v.size())))];
+}
+std::vector<uint64_t> parse_list(const char *s) {
+    std::vector<uint64_t> v;
+    for (char *p = const_cast<char *>(s); *p;) { v.push_back(strtoull(p, &p, 0)); if (*p == ',') p++; }
+    return v;
+}
+
+// Loom counters worth printing after a run (loom_switch.hpp words)
+struct Counters {
+    loom_switch::IngressCounters ing;
+    uint64_t rd[14], get[8], rx_drop;
+    static Counters read(coyote::cThread &t) {
+        Counters c;
+        c.ing = loom_switch::IngressCounters::read(t);
+        for (int i = 0; i < 14; i++) c.rd[i] = loom_switch::csr_read(t, loom_switch::RD_READS + i);
+        for (int i = 0; i < 8; i++) c.get[i] = loom_switch::csr_read(t, loom_switch::GET_SENT + i);
+        c.rx_drop = loom_switch::csr_read(t, loom_switch::RX_DROP);
+        return c;
+    }
+};
+void print_counters(const char *who, const Counters &a, const Counters &b) {
+    static const char *RD[14] = {"reads taken", "reads answered", "reads failed (all ones)", "  of them far-side rejects",
+                                 "read slot wait cycles", "stray completions", "answer lines", "ra reads", "ra blocks",
+                                 "ra starts", "ra drop: read", "ra drop: store landed", "ra drop: packet landed",
+                                 "ra drop: uwin write"};
+    static const char *GET[8] = {"gets sent", "(137)", "responder jobs", "responder errors", "responder packets",
+                                 "responder completions", "responder wait cycles", "responder starve cycles"};
+    printf("%s Loom counters (deltas):\n", who);
+    loom_switch::print_ingress_delta(a.ing, b.ing);
+    for (int i = 0; i < 14; i++) if (b.rd[i] != a.rd[i]) printf("    %-24s %lu\n", RD[i], (unsigned long) (b.rd[i] - a.rd[i]));
+    for (int i = 0; i < 8; i++) if (b.get[i] != a.get[i] && i != 1) printf("    %-24s %lu\n", GET[i], (unsigned long) (b.get[i] - a.get[i]));
+    if (b.rx_drop != a.rx_drop) printf("    %-24s %lu\n", "rx drops", (unsigned long) (b.rx_drop - a.rx_drop));
+}
+
+// ============================================================================ rose: the device's host
+struct Vfio {
+    int container = -1, group = -1, dev = -1;
+    uint64_t bar_off = 0, bar_size = 0, cfg_off = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> maps;   // {iova, len}
+
+    uint32_t rd32(uint32_t off) const {
+        uint32_t v = 0xffffffff;
+        if (pread(dev, &v, 4, off_t(bar_off + off)) != 4) printf("vfio: BAR read at %#x failed\n", off);
+        return v;
+    }
+    void wr32(uint32_t off, uint32_t v) const {
+        if (pwrite(dev, &v, 4, off_t(bar_off + off)) != 4) printf("vfio: BAR write at %#x failed\n", off);
+    }
+    bool open(const std::string &bdf) {
+        char buf[512];
+        const ssize_t n = readlink(("/sys/bus/pci/devices/" + bdf + "/iommu_group").c_str(), buf, sizeof(buf) - 1);
+        if (n <= 0) { printf("FAIL: no IOMMU group for %s\n", bdf.c_str()); return false; }
+        buf[n] = 0;
+        const std::string grp = std::string(buf).substr(std::string(buf).rfind('/') + 1);
+        container = ::open("/dev/vfio/vfio", O_RDWR);
+        group = ::open(("/dev/vfio/" + grp).c_str(), O_RDWR);
+        if (container < 0 || group < 0) { printf("FAIL: open /dev/vfio/vfio or /dev/vfio/%s (bound to vfio-pci?)\n", grp.c_str()); return false; }
+        if (ioctl(container, VFIO_GET_API_VERSION) != VFIO_API_VERSION ||
+            !ioctl(container, VFIO_CHECK_EXTENSION, VFIO_TYPE1v2_IOMMU)) { printf("FAIL: no VFIO type1v2\n"); return false; }
+        vfio_group_status st{}; st.argsz = sizeof(st);
+        if (ioctl(group, VFIO_GROUP_GET_STATUS, &st) || !(st.flags & VFIO_GROUP_FLAGS_VIABLE)) {
+            printf("FAIL: VFIO group %s not viable (another device in it is not bound to vfio-pci)\n", grp.c_str()); return false;
+        }
+        if (ioctl(group, VFIO_GROUP_SET_CONTAINER, &container) || ioctl(container, VFIO_SET_IOMMU, VFIO_TYPE1v2_IOMMU)) {
+            printf("FAIL: VFIO container / type1 IOMMU: %s\n", strerror(errno)); return false;
+        }
+        dev = ioctl(group, VFIO_GROUP_GET_DEVICE_FD, bdf.c_str());
+        if (dev < 0) { printf("FAIL: VFIO device fd: %s\n", strerror(errno)); return false; }
+        vfio_region_info ri{}; ri.argsz = sizeof(ri); ri.index = VFIO_PCI_BAR0_REGION_INDEX + PT_BAR;
+        if (ioctl(dev, VFIO_DEVICE_GET_REGION_INFO, &ri)) { printf("FAIL: BAR%d region info\n", PT_BAR); return false; }
+        bar_off = ri.offset; bar_size = ri.size;
+        vfio_region_info ci{}; ci.argsz = sizeof(ci); ci.index = VFIO_PCI_CONFIG_REGION_INDEX;
+        if (ioctl(dev, VFIO_DEVICE_GET_REGION_INFO, &ci)) { printf("FAIL: config region info\n"); return false; }
+        cfg_off = ci.offset;
+        uint16_t cmd = 0;
+        if (pread(dev, &cmd, 2, off_t(cfg_off + 4)) != 2) { printf("FAIL: config read\n"); return false; }
+        cmd |= 0x6;                                   // memory space + bus master
+        if (pwrite(dev, &cmd, 2, off_t(cfg_off + 4)) != 2) { printf("FAIL: config write\n"); return false; }
+        pread(dev, &cmd, 2, off_t(cfg_off + 4));
+        printf("vfio: %s group %s, BAR%d %lu B, command %#x\n", bdf.c_str(), grp.c_str(), PT_BAR,
+               (unsigned long) bar_size, cmd);
+        return bar_size >= 0x7000;
+    }
+    // PTDMA's global init (pt_core_init) and the queue's interrupt-status clear, 4 B each; queue stopped
+    void init_ptdma() const {
+        wr32(G_CONFIG, 1);                // CMD_CONFIG_VHB_EN
+        wr32(G_PRIO, 0x6);                // CMD_QUEUE_PRIO
+        wr32(G_TIMEOUT, 0);
+        wr32(G_CLKGATE, 0x1001);          // CMD_CLK_GATE_CONFIG
+        wr32(G_REQID, 0);
+        wr32(Q_INT_EN, 0);
+        wr32(Q_CONTROL, 0);
+        (void) rd32(Q_INT_STATUS_RD);
+        (void) rd32(Q_STATUS);
+        wr32(Q_INT_STATUS, SUPPORTED_INTERRUPTS);
+    }
+    bool map_dma(void *vaddr, uint64_t iova_, uint64_t len_) {
+        vfio_iommu_type1_dma_map m{};
+        m.argsz = sizeof(m); m.flags = VFIO_DMA_MAP_FLAG_READ | VFIO_DMA_MAP_FLAG_WRITE;
+        m.vaddr = reinterpret_cast<uint64_t>(vaddr); m.iova = iova_; m.size = len_;
+        if (ioctl(container, VFIO_IOMMU_MAP_DMA, &m)) { printf("FAIL: VFIO_IOMMU_MAP_DMA iova %#lx: %s\n", (unsigned long) iova_, strerror(errno)); return false; }
+        maps.push_back({iova_, len_});
+        return true;
+    }
+    void unmap_all() {
+        for (auto &m : maps) {
+            vfio_iommu_type1_dma_unmap u{}; u.argsz = sizeof(u); u.iova = m.first; u.size = m.second;
+            if (ioctl(container, VFIO_IOMMU_UNMAP_DMA, &u)) printf("vfio: unmap failed: %s\n", strerror(errno));
+        }
+        maps.clear();
+    }
+    void close_all() {
+        unmap_all();
+        if (dev >= 0) {
+            wr32(Q_CONTROL, 0);
+            uint16_t cmd = 0;
+            pread(dev, &cmd, 2, off_t(cfg_off + 4)); cmd &= uint16_t(~0x4); pwrite(dev, &cmd, 2, off_t(cfg_off + 4));
+            ::close(dev); dev = -1;
+        }
+        if (group >= 0) { ::close(group); group = -1; }
+        if (container >= 0) { ::close(container); container = -1; }
+    }
+};
+
+constexpr uint64_t RING_BUF = 2ULL << 20;     // --ring local: rose's ring buffer (one 2 MiB page)
+constexpr uint64_t RING_U = 1ULL << 20;       // ... and amy's window 2 onto it: uwin [1 MiB, 1 MiB + 64 KiB)
+constexpr uint64_t RING_WLEN = 64ULL << 10;
+
+int run_dev(const std::string &bdf, uint64_t iova, uint64_t len, uint16_t port, bool ra_off, bool ring_local) {
+    Vfio v;
+    if (!v.open(bdf)) { v.close_all(); return 1; }
+    v.init_ptdma();
+    DevHello mine{};
+    for (int i = 0; i < 7; i++) mine.regs[i] = v.rd32(REG_OFFS[i]);
+    printf("dev: PTDMA after init (local, vfio):");
+    for (int i = 0; i < 7; i++) printf(" %s %#x", REG_NAMES[i], mine.regs[i]);
+    printf("\n");
+
+    coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");     // QP owner, window, uwin mapping
+    // owns the imported BAR; destroyed (its import released) before VFIO is closed
+    std::unique_ptr<coyote::cThread> t_data(new coyote::cThread(0, getpid(), 0, nullptr, "loom_fpga"));
+    printf("dev: QP exchange on port %u ...\n", port);
+    void *staging = t_qp.initRDMA(STAGING_SIZE, port);
+    if (!staging) { printf("FAIL: initRDMA\n"); v.close_all(); return 1; }
+    void *uwin = t_qp.mapUwin(len);
+    if (!v.map_dma(uwin, iova, len)) { v.close_all(); return 1; }
+    int dbuf = -1;
+    try { dbuf = t_data->exportPciBar(bdf, PT_BAR, 0, v.bar_size); }
+    catch (const std::exception &e) { printf("FAIL: BAR%d dma-buf (Loom driver export): %s\n", PT_BAR, e.what()); v.close_all(); return 1; }
+    void *bar_va = loom_switch::reserve_va(v.bar_size);
+    t_data->importDmabuf(dbuf, bar_va);
+    loom_switch::program_export(t_qp, 1, t_data->getCtid(), bar_va, v.bar_size);
+    void *ring = nullptr;
+    if (ring_local) {   // diagnostic: the descriptor ring in rose's memory, written by amy through Loom (export 2)
+        ring = t_data->getMem({coyote::CoyoteAllocType::HPF, RING_BUF});
+        memset(ring, 0, RING_BUF);
+        if (!v.map_dma(ring, iova + (128ULL << 20), RING_BUF)) { v.close_all(); return 1; }
+        loom_switch::program_export(t_qp, 2, t_data->getCtid(), ring, RING_BUF);
+        mine.ring_ref = loom_switch::export_ref(2); mine.ring_iova = iova + (128ULL << 20);
+        printf("dev: ring LOCAL: rose buffer %p at IOVA %#lx = export 2\n", ring, (unsigned long) mine.ring_iova);
+    }
+    // rose's own memory for the one-way phases (wr: device -> host = only writes cross Loom; rd: host -> device = reads)
+    uint64_t *loc = static_cast<uint64_t *>(mmap(nullptr, LOC_LEN, PROT_READ | PROT_WRITE,
+                                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE, -1, 0));
+    if (loc == MAP_FAILED) { printf("FAIL: rose's local buffer (huge pages)\n"); v.close_all(); return 1; }
+    for (uint64_t k = 0; k < LOC_HALF / 8; k++) loc[k] = pat(8 * k);
+    for (uint64_t k = LOC_HALF / 8; k < LOC_LEN / 8; k++) loc[k] = POISON;
+    if (!v.map_dma(loc, iova + (256ULL << 20), LOC_LEN)) { v.close_all(); return 1; }
+    mine.loc_iova = iova + (256ULL << 20); mine.loc_len = LOC_LEN;
+    loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, ra_off, 0, 0));
+    printf("dev: local buffer %lu MiB at IOVA %#lx\n", (unsigned long) (LOC_LEN >> 20), (unsigned long) mine.loc_iova);
+    printf("dev: IOVA [%#lx, %#lx) -> uwin [0, %#lx); BAR%d imported at VA %p = export 1; read-ahead %s\n",
+           (unsigned long) iova, (unsigned long) (iova + len), (unsigned long) len, PT_BAR, bar_va, ra_off ? "off" : "on");
+
+    const int fd = connect_or_accept("", uint16_t(port + 1));
+    mine.magic = MAGIC; mine.ctid = uint32_t(t_data->getCtid()); mine.r_ref = loom_switch::export_ref(1);
+    mine.bar_size = v.bar_size; mine.iova = iova; mine.len = len; mine.staging_va = reinterpret_cast<uint64_t>(staging);
+    mine.ra_off = ra_off;
+    DrvHello h{};
+    if (fd < 0 || !write_full(fd, &mine, sizeof(mine)) || !read_full(fd, &h, sizeof(h)) || h.magic != MAGIC || h.len != len) {
+        printf("FAIL: hello (--mb must match on both sides)\n"); v.close_all(); return 1;
+    }
+    loom_switch::csr_write(t_qp, loom_switch::RDMA_STAGING_VA, h.staging_va);
+    loom_switch::program_window(t_qp, 1, true, t_qp.getCtid(), reinterpret_cast<void *>(h.e_ref), len, 0, h.ctid);
+    const Counters c0 = Counters::read(t_qp);
+    char go = 'R';
+    write_full(fd, &go, 1);
+    printf("dev: ready; idle until the driver is done (answers poison/check requests on its own buffer)\n");
+    bool ended = false;
+    uint64_t nreq = 0;
+    for (;;) {
+        if (!read_full(fd, &go, 1)) break;
+        if (go == 'D') { ended = true; break; }
+        Req r{};
+        if (!read_full(fd, &r, sizeof(r)) || r.off % 8 || r.len % 8 || r.off + r.len > LOC_LEN) break;
+        uint64_t res = 0;
+        volatile uint64_t *w = loc + r.off / 8;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (go == 'P') for (uint64_t k = 0; k < r.len / 8; k++) w[k] = POISON;
+        else           for (uint64_t k = 0; k < r.len / 8; k++) res += w[k] != pat(8 * k);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        nreq++;
+        if (!write_full(fd, &res, sizeof(res))) break;
+    }
+    printf("dev: %lu poison/check requests answered\n", (unsigned long) nreq);
+    const Counters c1 = Counters::read(t_qp);
+    printf("dev: driver %s\n", ended ? "done" : "gone");
+    printf("dev: PTDMA at the end (local, vfio):");
+    for (int i = 0; i < 7; i++) printf(" %s %#x", REG_NAMES[i], v.rd32(REG_OFFS[i]));
+    printf("\n");
+    print_counters("dev (rose)", c0, c1);
+    loom_switch::release_window(t_qp, 1);
+    loom_switch::release_export(t_qp, 1);
+    if (ring_local) loom_switch::release_export(t_qp, 2);
+    v.unmap_all();
+    munmap(loc, LOC_LEN);
+    t_data.reset();
+    ::close(dbuf);
+    v.close_all();
+    write_full(fd, &go, 1);
+    ::close(fd);
+    t_qp.unmapUwin();
+    t_qp.connSync(false);
+    printf("REMOTE PTDMA DEV DONE\n");
+    return 0;
+}
+
+// ============================================================================ rose alone: --selftest
+// PTDMA under VFIO with its registers written locally (vfio, 4 B as the stock driver), three copies:
+//   1 DRAM -> DRAM, 2 DRAM -> rose's uwin (peer-to-peer write; no window: loom_ingress drops and counts it),
+//   3 uwin -> DRAM (peer-to-peer read; no window: loom_read answers all ones and counts it).
+// Ring and buffers in one 4 MiB huge-page buffer at IOVA --iova; the uwin at --iova + 256 MiB.
+int run_selftest(const std::string &bdf, uint64_t ib) {
+    Vfio v;
+    if (!v.open(bdf)) { v.close_all(); return 1; }
+    v.init_ptdma();
+    coyote::cThread t(0, getpid(), 0, nullptr, "loom_fpga");
+    constexpr uint64_t BUF = 4ULL << 20, UW = 2ULL << 20;
+    const uint64_t IB = ib, IU = ib + 0x10000000ULL;      // buffer at --iova, the uwin 256 MiB above
+    printf("selftest: buffer at IOVA %#lx, uwin at IOVA %#lx\n", (unsigned long) IB, (unsigned long) IU);
+    void *b = mmap(nullptr, BUF, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+    if (b == MAP_FAILED) { printf("FAIL: huge-page buffer\n"); v.close_all(); return 1; }
+    memset(b, 0, BUF);
+    void *uwin = t.mapUwin(UW);
+    if (!v.map_dma(b, IB, BUF) || !v.map_dma(uwin, IU, UW)) { v.close_all(); return 1; }
+    uint8_t *e = static_cast<uint8_t *>(b);
+    const uint32_t ring_lo = uint32_t(IB), qc = (uint32_t(__builtin_ffs(QLEN) - 2) & 0x1f) << 3 | (uint32_t(IB >> 32) << 16);
+    struct T { const char *name; uint64_t src, dst; uint32_t len; };
+    const T tests[3] = {{"1 DRAM -> DRAM", IB + (1 << 20), IB + (2 << 20), 4096},
+                        {"2 DRAM -> uwin (p2p write)", IB + (1 << 20), IU + 0x1000, 4096},
+                        {"3 uwin -> DRAM (p2p read)", IU + 0x1000, IB + (2 << 20), 4096}};
+    bool all = true;
+    for (const T &x : tests) {
+        uint64_t *src = reinterpret_cast<uint64_t *>(e + (1 << 20)), *dst = reinterpret_cast<uint64_t *>(e + (2 << 20));
+        for (uint64_t k = 0; k < x.len / 8; k++) { src[k] = pat(8 * k); dst[k] = POISON; }
+        // fresh queue: stopped, head = tail = ring, interrupt status cleared
+        v.wr32(Q_CONTROL, qc); v.wr32(Q_TAIL, ring_lo); v.wr32(Q_HEAD, ring_lo); v.wr32(Q_INT_STATUS, SUPPORTED_INTERRUPTS);
+        Desc *d = reinterpret_cast<Desc *>(e);
+        d->dw0 = DESC_DW0; d->length = x.len;
+        d->src_lo = uint32_t(x.src); d->dw3 = uint32_t(x.src >> 32) & 0xffff;
+        d->dst_lo = uint32_t(x.dst); d->dw5 = uint32_t(x.dst >> 32) & 0xffff;
+        d->rsvd1 = d->rsvd2 = 0;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        const Counters c0 = Counters::read(t);
+        const auto a = clk::now();
+        v.wr32(Q_TAIL, ring_lo + uint32_t(sizeof(Desc)));
+        v.wr32(Q_CONTROL, qc | CMD_Q_RUN);
+        bool done = false;
+        while (us(a, clk::now()) < 100000) if (v.rd32(Q_HEAD) == ring_lo + sizeof(Desc)) { done = true; break; }
+        const double t_us = us(a, clk::now());
+        usleep(1000);
+        const Counters c1 = Counters::read(t);
+        uint64_t bad = 0;
+        if (x.dst == IB + (2 << 20)) for (uint64_t k = 0; k < x.len / 8; k++) bad += dst[k] != pat(8 * k);
+        printf("selftest %-28s %s after %.1f us: Q_STATUS %#x Q_INT_STATUS %#x HEAD %#x", x.name, done ? "DONE" : "NOT DONE",
+               t_us, v.rd32(Q_STATUS), v.rd32(Q_INT_STATUS), v.rd32(Q_HEAD));
+        if (x.dst == IB + (2 << 20)) printf(" | dst wrong words %lu of %u%s", (unsigned long) bad, x.len / 8,
+                                            bad == x.len / 8 && dst[0] == ~0ULL ? " (all ones)" : "");
+        printf("\n");
+        print_counters("  rose", c0, c1);
+        all &= done;
+        v.wr32(Q_CONTROL, qc);
+    }
+    v.close_all();
+    munmap(b, BUF);
+    printf(all ? "SELFTEST: all three copies completed\n" : "SELFTEST: a copy did not complete\n");
+    return all ? 0 : 1;
+}
+
+// ============================================================================ amy: the driver
+struct Driver {
+    volatile uint8_t *regs = nullptr;
+    volatile uint8_t *ringw = nullptr;    // --ring local: the ring through window 2 (8 B stores), else in E
+    uint8_t *e = nullptr;                 // amy's buffer E
+    uint64_t iova = 0, len = 0, dst = 0;  // dst = E offset of the destination region
+    uint32_t ring_lo = 0, qcontrol = 0;
+    uint64_t submitted = 0;
+    int fd = -1;                          // the control connection to the device side
+    uint64_t loc_iova = 0;                // rose's own buffer
+
+    uint64_t dev_req(char op, uint64_t off, uint64_t len_) const {
+        Req r{off, len_};
+        uint64_t res = ~0ULL;
+        if (!write_full(fd, &op, 1) || !write_full(fd, &r, sizeof(r)) || !read_full(fd, &res, sizeof(res))) printf("  request %c failed\n", op);
+        return res;
+    }
+    uint32_t rd32(uint32_t off) const { return *reinterpret_cast<volatile uint32_t *>(regs + off); }
+    void wr64(uint32_t off, uint64_t val) const {        // one aligned 8 B store, out of the WC buffer at once
+        *reinterpret_cast<volatile uint64_t *>(regs + off) = val;
+        _mm_sfence();
+    }
+    uint64_t *w(uint64_t off) const { return reinterpret_cast<uint64_t *>(e + off); }
+    // ptdma_q pair8: {CONTROL, TAIL} and {HEAD, INT_ENABLE}
+    void reset_ring() {
+        wr64(Q_CONTROL, 0);
+        wr64(Q_HEAD, 0);
+        wr64(Q_HEAD, uint64_t(ring_lo));                                     // HEAD = ring, INT_ENABLE = 0
+        wr64(Q_CONTROL, (uint64_t(ring_lo) << 32) | qcontrol);              // CONTROL = qcontrol (stopped), TAIL = ring
+        submitted = 0;
+    }
+    void put(uint64_t src_off, uint64_t dst_off, uint32_t len_) { put_abs(iova + src_off, iova + dst_off, len_); }
+    void put_abs(uint64_t s, uint64_t t, uint32_t len_) {      // one copy between two IOVAs
+        if (ringw) {      // four aligned 8 B stores into rose's ring through Loom; the doorbell follows them
+            volatile uint64_t *q = reinterpret_cast<volatile uint64_t *>(ringw + (submitted % QLEN) * sizeof(Desc));
+            q[0] = (uint64_t(len_) << 32) | DESC_DW0;
+            q[1] = (uint64_t(uint32_t(s >> 32) & 0xffff) << 32) | uint32_t(s);
+            q[2] = (uint64_t(uint32_t(t >> 32) & 0xffff) << 32) | uint32_t(t);
+            q[3] = 0;
+            submitted++;
+            return;
+        }
+        Desc *d = reinterpret_cast<Desc *>(e + E_RING) + (submitted % QLEN);
+        d->dw0 = DESC_DW0; d->length = len_;
+        d->src_lo = uint32_t(s); d->dw3 = uint32_t(s >> 32) & 0xffff;
+        d->dst_lo = uint32_t(t); d->dw5 = uint32_t(t >> 32) & 0xffff;
+        d->rsvd1 = d->rsvd2 = 0;
+        submitted++;
+    }
+    void kick() const {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        _mm_sfence();                                                        // descriptors in memory first
+        const uint32_t tail = ring_lo + uint32_t((submitted % QLEN) * sizeof(Desc));
+        wr64(Q_CONTROL, (uint64_t(tail) << 32) | (qcontrol | CMD_Q_RUN));
+    }
+    uint64_t completed() const {
+        const uint32_t head = (rd32(Q_HEAD) - ring_lo) / uint32_t(sizeof(Desc));
+        const uint32_t tail = uint32_t(submitted % QLEN);
+        return submitted - ((tail - head) & (QLEN - 1));
+    }
+    // poll the head until everything submitted is done; false after timeout_us
+    bool wait_done(double timeout_us, clk::time_point *t_done = nullptr) const {
+        const auto t0 = clk::now();
+        for (;;) {
+            if (completed() == submitted) { if (t_done) *t_done = clk::now(); return true; }
+            if (us(t0, clk::now()) > timeout_us) return false;
+        }
+    }
+    void dump(const char *why) const {
+        printf("  %s: registers through Loom:", why);
+        for (int i = 0; i < 7; i++) printf(" %s %#x", REG_NAMES[i], rd32(REG_OFFS[i]));
+        printf(" (submitted %lu)\n", (unsigned long) submitted);
+    }
+};
+
+
+bool phase_regs(Driver &d, const DevHello &h, int raw_iters) {
+    printf("== regs\n");
+    bool ok = true;
+    std::vector<double> t;
+    printf("  register        rose (vfio)   amy (Loom load)   load us\n");
+    for (int i = 0; i < 7; i++) {
+        const auto a = clk::now();
+        const uint32_t x = d.rd32(REG_OFFS[i]);
+        const auto b = clk::now();
+        printf("  %-15s %#12x   %#12x   %7.2f%s\n", REG_NAMES[i], h.regs[i], x, us(a, b),
+               x == 0xffffffff ? "  <- all ones: the read failed" : (x != h.regs[i] ? "  <- differs" : ""));
+        if (x == 0xffffffff) ok = false;
+        if (i < 4 && x != h.regs[i]) ok = false;
+    }
+    d.reset_ring();
+    const uint32_t c = d.rd32(Q_CONTROL), tl = d.rd32(Q_TAIL), hd = d.rd32(Q_HEAD), ie = d.rd32(Q_INT_EN);
+    // CONTROL bit 1 is a read-only status bit (HALT: set while the queue is stopped; rose's vfio view showed 0x2
+    // before anything was written, 2026-11-17 r0), so it is masked out of the comparison
+    printf("  queue init by 8 B pairs: CONTROL %#x (want %#x, bit 1 = halted status) TAIL %#x HEAD %#x (want %#x) "
+           "INT_ENABLE %#x (want 0)\n", c, d.qcontrol, tl, hd, d.ring_lo, ie);
+    if ((c & ~CMD_Q_HALT) != d.qcontrol || tl != d.ring_lo || hd != d.ring_lo || ie != 0) {
+        printf("  FAIL: queue init by 8 B pairs\n"); return false;
+    }
+    // write + read back (queue stopped): does the read see the write it follows?
+    uint64_t mism = 0, first_i = 0; uint32_t first_got = 0, first_want = 0;
+    t.clear();
+    for (int i = 0; i < raw_iters; i++) {
+        const uint32_t want = d.ring_lo + uint32_t((i % QLEN) * sizeof(Desc));
+        d.wr64(Q_HEAD, want);
+        const auto a = clk::now();
+        const uint32_t x = d.rd32(Q_HEAD);
+        t.push_back(us(a, clk::now()));
+        if (x != want) { if (!mism++) { first_i = uint64_t(i); first_got = x; first_want = want; } }
+    }
+    printf("  write HEAD + read back x%d: %lu reads saw the old value (read passed the write)", raw_iters, (unsigned long) mism);
+    if (mism) printf(", first at %lu: %#x, want %#x", (unsigned long) first_i, first_got, first_want);
+    printf("; read p50 %.2f p99 %.2f us\n", pct(t, 0.5), pct(t, 0.99));
+    t.clear();
+    for (int i = 0; i < raw_iters; i++) { const auto a = clk::now(); (void) d.rd32(Q_STATUS); t.push_back(us(a, clk::now())); }
+    printf("  load Q_STATUS x%d: p50 %.2f p99 %.2f us\n", raw_iters, pct(t, 0.5), pct(t, 0.99));
+    d.reset_ring();
+    printf(ok ? "  regs PASS\n" : "  regs FAIL\n");
+    return ok;
+}
+
+// lat: one copy of S per doorbell, src at E_SRC, dst at d.dst
+bool phase_lat(Driver &d, const std::vector<uint64_t> &sizes, int iters) {
+    printf("== lat (one copy per doorbell; doorbell -> head done)\n");
+    bool ok = true;
+    for (uint64_t S : sizes) {
+        if (S % 8 || S < 16 || E_SRC + S > d.dst || d.dst + S > d.len) { printf("  size %lu skipped (8 B multiple, fits)\n", (unsigned long) S); continue; }
+        uint64_t *src = d.w(E_SRC), *dst = d.w(d.dst);
+        const uint64_t n = S / 8;
+        for (uint64_t k = 0; k < n; k++) { src[k] = pat(8 * k); dst[k] = POISON; }
+        std::vector<double> t;
+        uint64_t ahead = 0, late = 0, lost = 0, timeouts = 0;
+        d.reset_ring();
+        for (int i = 0; i < iters; i++) {
+            const uint64_t tag = (uint64_t(i + 1) << 32) | 0x7a6;
+            src[0] = tag; src[n - 1] = ~tag;
+            dst[0] = POISON; dst[n - 1] = POISON;
+            d.put(E_SRC, d.dst, uint32_t(S));
+            const auto a = clk::now();
+            d.kick();
+            clk::time_point b;
+            if (!d.wait_done(100000, &b)) { timeouts++; d.dump("timeout"); ok = false; break; }
+            t.push_back(us(a, b));
+            volatile uint64_t *vd = dst;
+            if (vd[n - 1] != ~tag || vd[0] != tag) {
+                ahead++;
+                const auto c = clk::now();
+                while ((vd[n - 1] != ~tag || vd[0] != tag) && us(c, clk::now()) < 10000) {}
+                if (vd[n - 1] == ~tag && vd[0] == tag) late++; else lost++;
+            }
+        }
+        uint64_t bad = 0;
+        for (uint64_t k = 1; k + 1 < n; k++) bad += dst[k] != pat(8 * k);
+        printf("  size %8lu: one copy p50 %8.2f p99 %8.2f us | head ahead of data %lu (late %lu, never %lu) | "
+               "wrong words after %d copies %lu%s\n", (unsigned long) S, pct(t, 0.5), pct(t, 0.99), (unsigned long) ahead,
+               (unsigned long) late, (unsigned long) lost, int(t.size()), (unsigned long) bad, timeouts ? " | TIMEOUT" : "");
+        if (lost || bad || timeouts) ok = false;
+        if (timeouts) break;
+    }
+    printf(ok ? "  lat PASS\n" : "  lat FAIL\n");
+    return ok;
+}
+
+// order: copy S + 8 B flag per doorbell, a poller checks each flag's data
+bool phase_order(Driver &d, uint64_t S, int iters) {
+    printf("== order (copy %lu B + 8 B flag per doorbell)\n", (unsigned long) S);
+    uint64_t *src = d.w(E_SRC), *dst = d.w(d.dst);
+    volatile uint64_t *flag = d.w(E_FLAG), *fsrc = d.w(E_FLAGSRC);
+    const uint64_t n = S / 8;
+    for (uint64_t k = 0; k < n; k++) { src[k] = pat(8 * k); dst[k] = POISON; }
+    *flag = 0; *fsrc = 0;
+    std::atomic<uint64_t> seen{0}, ahead{0};
+    std::atomic<bool> stop{false};
+    std::thread poller([&] {
+        uint64_t last = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            const uint64_t v = *flag;
+            if (v == last) continue;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t tag = (v << 32) | 0x0de;
+            if (reinterpret_cast<volatile uint64_t *>(dst)[0] != tag || reinterpret_cast<volatile uint64_t *>(dst)[n - 1] != ~tag) ahead++;
+            last = v;
+            seen.store(v, std::memory_order_release);
+        }
+    });
+    d.reset_ring();
+    bool ok = true;
+    for (int i = 0; i < iters; i++) {
+        const uint64_t v = uint64_t(i + 1), tag = (v << 32) | 0x0de;
+        src[0] = tag; src[n - 1] = ~tag; *fsrc = v;
+        d.put(E_SRC, d.dst, uint32_t(S));
+        d.put(E_FLAGSRC, E_FLAG, 8);
+        d.kick();
+        if (!d.wait_done(100000)) { d.dump("timeout"); ok = false; break; }
+        const auto c = clk::now();
+        while (seen.load(std::memory_order_acquire) != v && us(c, clk::now()) < 10000) {}
+        if (seen.load() != v) { printf("  flag %lu not seen within 10 ms of head done\n", (unsigned long) v); ok = false; break; }
+    }
+    stop = true;
+    poller.join();
+    printf("  %d data+flag pairs, last flag seen %lu, %lu flags ahead of their data\n", iters, (unsigned long) seen.load(),
+           (unsigned long) ahead.load());
+    if (ahead.load()) ok = false;
+    printf(ok ? "  order PASS\n" : "  order FAIL\n");
+    return ok;
+}
+
+// bw: K copies of S per doorbell (dst blocks k * S), GB/s
+bool phase_bw(Driver &d, const std::vector<uint64_t> &sizes, int iters, int K) {
+    printf("== bw (%d copies per doorbell)\n", K);
+    bool ok = true;
+    for (uint64_t S : sizes) {
+        if (S < 4096 || S % 8 || E_SRC + S > d.dst || d.dst + uint64_t(K) * S > d.len) continue;
+        uint64_t *src = d.w(E_SRC);
+        const uint64_t n = S / 8;
+        for (uint64_t k = 0; k < n; k++) src[k] = pat(8 * k);
+        for (uint64_t k = 0; k < uint64_t(K) * n; k++) d.w(d.dst)[k] = POISON;
+        d.reset_ring();
+        std::vector<double> g;
+        bool to = false;
+        for (int i = 0; i < iters && !to; i++) {
+            for (int k = 0; k < K; k++) d.put(E_SRC, d.dst + uint64_t(k) * S, uint32_t(S));
+            const auto a = clk::now();
+            d.kick();
+            clk::time_point b;
+            if (!d.wait_done(1e6, &b)) { d.dump("timeout"); to = true; break; }
+            g.push_back(double(K) * double(S) / us(a, b) / 1e3);
+        }
+        uint64_t bad = 0;
+        for (int k = 0; k < K; k++) for (uint64_t j = 0; j < n; j++) bad += d.w(d.dst + uint64_t(k) * S)[j] != pat(8 * j);
+        printf("  size %8lu x %d: GB/s p50 %6.2f min %6.2f max %6.2f | wrong words %lu%s\n", (unsigned long) S, K,
+               pct(g, 0.5), pct(g, 0.0), pct(g, 1.0), (unsigned long) bad, to ? " | TIMEOUT" : "");
+        if (bad || to) ok = false;
+        if (to) break;
+    }
+    printf(ok ? "  bw PASS\n" : "  bw FAIL\n");
+    return ok;
+}
+
+// wr (device -> host): src = rose's own buffer (pattern), dst = amy's E; only PTDMA's writes cross Loom
+// rd (host -> device): src = amy's E (pattern), dst = rose's own buffer; only PTDMA's reads cross Loom (rose checks)
+bool phase_dir(Driver &d, bool wr, const std::vector<uint64_t> &sizes, int iters, int bw_iters, int K) {
+    printf("== %s (%s; one copy per doorbell, then %d per doorbell)\n", wr ? "wr" : "rd",
+           wr ? "device -> host: rose's memory -> amy's, only writes cross Loom"
+              : "host -> device: amy's memory -> rose's, only reads cross Loom", K);
+    bool ok = true;
+    uint64_t *src = d.w(E_SRC), *dst = d.w(d.dst);
+    for (uint64_t S : sizes) {
+        if (S % 8 || S < 16 || E_SRC + S > d.dst || d.dst + uint64_t(K) * S > d.len || uint64_t(K) * S > LOC_HALF) continue;
+        const uint64_t n = S / 8;
+        const uint64_t s_iova = wr ? d.loc_iova : d.iova + E_SRC, t_iova = wr ? d.iova + d.dst : d.loc_iova + LOC_HALF;
+        if (wr) for (uint64_t k = 0; k < n; k++) dst[k] = POISON;
+        else { for (uint64_t k = 0; k < n; k++) src[k] = pat(8 * k); d.dev_req('P', LOC_HALF, S); }
+        // one copy per doorbell
+        std::vector<double> t;
+        uint64_t ahead = 0, late = 0, lost = 0;
+        bool to = false;
+        d.reset_ring();
+        for (int i = 0; i < iters; i++) {
+            if (wr) { dst[0] = POISON; dst[n - 1] = POISON; }
+            d.put_abs(s_iova, t_iova, uint32_t(S));
+            const auto a = clk::now();
+            d.kick();
+            clk::time_point b;
+            if (!d.wait_done(1e6, &b)) { d.dump("timeout"); to = true; break; }
+            t.push_back(us(a, b));
+            if (wr) {
+                volatile uint64_t *vd = dst;
+                if (vd[n - 1] != pat(8 * (n - 1)) || vd[0] != pat(0)) {
+                    ahead++;
+                    const auto c = clk::now();
+                    while ((vd[n - 1] != pat(8 * (n - 1)) || vd[0] != pat(0)) && us(c, clk::now()) < 10000) {}
+                    if (vd[n - 1] == pat(8 * (n - 1)) && vd[0] == pat(0)) late++; else lost++;
+                }
+            }
+        }
+        uint64_t bad = 0;
+        if (wr) for (uint64_t k = 0; k < n; k++) bad += dst[k] != pat(8 * k);
+        else bad = d.dev_req('C', LOC_HALF, S);
+        printf("  size %8lu: one copy p50 %8.2f p99 %8.2f us", (unsigned long) S, pct(t, 0.5), pct(t, 0.99));
+        if (wr) printf(" | head ahead of data %lu (late %lu, never %lu)", (unsigned long) ahead, (unsigned long) late, (unsigned long) lost);
+        printf(" | wrong words %lu%s", (unsigned long) bad, to ? " | TIMEOUT" : "");
+        if (to || bad || lost) { ok = false; printf("\n"); break; }
+        // K copies per doorbell (dst blocks k * S), GB/s
+        if (S >= 4096) {
+            if (wr) for (uint64_t k = 0; k < uint64_t(K) * n; k++) dst[k] = POISON;
+            else d.dev_req('P', LOC_HALF, uint64_t(K) * S);
+            std::vector<double> g;
+            d.reset_ring();
+            for (int i = 0; i < bw_iters && !to; i++) {
+                for (int k = 0; k < K; k++) d.put_abs(s_iova, t_iova + uint64_t(k) * S, uint32_t(S));
+                const auto a = clk::now();
+                d.kick();
+                clk::time_point b;
+                if (!d.wait_done(1e6, &b)) { d.dump("timeout"); to = true; break; }
+                g.push_back(double(K) * double(S) / us(a, b) / 1e3);
+            }
+            uint64_t bb = 0;
+            for (int k = 0; k < K; k++) {
+                if (wr) for (uint64_t j = 0; j < n; j++) bb += d.w(d.dst + uint64_t(k) * S)[j] != pat(8 * j);
+                else bb += d.dev_req('C', LOC_HALF + uint64_t(k) * S, S);
+            }
+            printf(" | x%d: GB/s p50 %6.2f min %6.2f max %6.2f, wrong words %lu%s", K, pct(g, 0.5), pct(g, 0.0), pct(g, 1.0),
+                   (unsigned long) bb, to ? " | TIMEOUT" : "");
+            if (bb || to) ok = false;
+        }
+        printf("\n");
+        if (!ok) break;
+    }
+    printf(ok ? "  %s PASS\n" : "  %s FAIL\n", wr ? "wr" : "rd");
+    return ok;
+}
+
+int run_drv(const std::string &ip, uint64_t len, uint16_t port, const std::string &phases, const std::vector<uint64_t> &sizes,
+            int iters, int bw_iters, int K, uint64_t order_size, int raw_iters) {
+    coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
+    coyote::cThread t_data(0, getpid(), 0, nullptr, "loom_fpga");
+    printf("drv: QP exchange with %s on port %u ...\n", ip.c_str(), port);
+    void *staging = t_qp.initRDMA(STAGING_SIZE, port, ip.c_str());
+    if (!staging) { printf("FAIL: initRDMA\n"); return 1; }
+    Driver d;
+    d.len = len; d.dst = len / 2;
+    d.e = static_cast<uint8_t *>(t_data.getMem({coyote::CoyoteAllocType::HPF, len}));
+    for (uint64_t k = 0; k < len / 8; k++) d.w(0)[k] = POISON;
+    memset(d.e + E_RING, 0, QLEN * sizeof(Desc));
+    loom_switch::program_export(t_qp, 1, t_data.getCtid(), d.e, len);
+    loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, true, 0, 0));
+
+    const int fd = connect_or_accept(ip, uint16_t(port + 1));
+    DrvHello mine{MAGIC, uint32_t(t_data.getCtid()), loom_switch::export_ref(1), len, reinterpret_cast<uint64_t>(staging)};
+    DevHello h{};
+    if (fd < 0 || !write_full(fd, &mine, sizeof(mine)) || !read_full(fd, &h, sizeof(h)) || h.magic != MAGIC || h.len != len) {
+        printf("FAIL: hello (--mb must match on both sides)\n"); return 1;
+    }
+    loom_switch::csr_write(t_qp, loom_switch::RDMA_STAGING_VA, h.staging_va);
+    loom_switch::program_window(t_qp, 1, true, t_qp.getCtid(), reinterpret_cast<void *>(h.r_ref), h.bar_size, 0, h.ctid);
+    if (h.ring_iova) {
+        loom_switch::program_window(t_qp, 2, true, t_qp.getCtid(), reinterpret_cast<void *>(h.ring_ref), RING_WLEN, RING_U, h.ctid);
+        d.regs = static_cast<volatile uint8_t *>(t_qp.mapUwin(std::max(h.bar_size, RING_U + RING_WLEN)));
+        d.ringw = d.regs + RING_U;
+    } else {
+        d.regs = static_cast<volatile uint8_t *>(t_qp.mapUwin(h.bar_size));
+    }
+    d.iova = h.iova;
+    d.fd = fd; d.loc_iova = h.loc_iova;
+    const uint64_t ring_iova = h.ring_iova ? h.ring_iova : d.iova + E_RING;
+    d.ring_lo = uint32_t(ring_iova);
+    d.qcontrol = (uint32_t(__builtin_ffs(QLEN) - 2) & 0x1f) << 3 | (uint32_t(ring_iova >> 32) << 16);
+    printf("drv: descriptor ring at IOVA %#lx (%s)\n", (unsigned long) ring_iova, h.ring_iova ? "rose's memory, written through Loom window 2" : "amy's buffer E");
+    char go = 0;
+    if (!read_full(fd, &go, 1) || go != 'R') { printf("FAIL: device side not ready\n"); return 1; }
+    printf("drv: device ready: BAR%d %lu B through window 1, IOVA base %#lx, buffer %lu MiB (dst at %#lx), rose read-ahead %s\n",
+           PT_BAR, (unsigned long) h.bar_size, (unsigned long) d.iova, (unsigned long) (len >> 20), (unsigned long) d.dst,
+           h.ra_off ? "off" : "on");
+    const Counters c0 = Counters::read(t_qp);
+
+    bool ok = true;
+    std::stringstream ss(phases);
+    std::string p;
+    while (ok && std::getline(ss, p, ',')) {
+        if (p == "regs")       ok = phase_regs(d, h, raw_iters);
+        else if (p == "lat")   ok = phase_lat(d, sizes, iters);
+        else if (p == "order") ok = phase_order(d, order_size, iters);
+        else if (p == "bw")    ok = phase_bw(d, sizes, bw_iters, K);
+        else if (p == "wr")    ok = phase_dir(d, true, sizes, iters, bw_iters, K);
+        else if (p == "rd")    ok = phase_dir(d, false, sizes, iters, bw_iters, K);
+        else { printf("unknown phase %s\n", p.c_str()); ok = false; }
+    }
+    if (!ok) d.dump("after the failed phase");
+    d.wr64(Q_CONTROL, uint64_t(d.rd32(Q_TAIL)) << 32);     // stop the queue: {CONTROL 0, TAIL unchanged}
+    const Counters c1 = Counters::read(t_qp);
+    print_counters("drv (amy)", c0, c1);
+    go = 'D';
+    write_full(fd, &go, 1);
+    read_full(fd, &go, 1);                                  // the device side has torn down
+    ::close(fd);
+    loom_switch::release_window(t_qp, 1);
+    loom_switch::release_window(t_qp, 2);
+    loom_switch::release_export(t_qp, 1);
+    t_qp.unmapUwin();
+    t_qp.connSync(true);
+    printf(ok ? "REMOTE PTDMA PASS\n" : "REMOTE PTDMA FAIL\n");
+    return ok ? 0 : 1;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::string ip, bdf = "0000:e8:00.2", phases = "regs,lat,order,bw";
+    bool dev = false, ra_off = false, ring_local = false, selftest = false;
+    uint16_t port = 22300;
+    uint64_t iova = 0x100000000ULL, mb = 32, order_size = 65536;
+    std::vector<uint64_t> sizes = {64, 256, 4096, 65536, 1048576};
+    int iters = 1000, bw_iters = 20, K = 16, raw_iters = 10000;
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i];
+        auto next = [&] { return i + 1 < argc ? argv[++i] : (char *) "0"; };
+        if (a == "--dev")                 dev = true;
+        else if (a == "--selftest")       selftest = true;
+        else if (a == "--drv")            ip = next();
+        else if (a == "--pci")            bdf = next();
+        else if (a == "--iova")           iova = strtoull(next(), nullptr, 0);
+        else if (a == "--mb")             mb = strtoull(next(), nullptr, 0);
+        else if (a == "--port")           port = uint16_t(atoi(next()));
+        else if (a == "--ra")             ra_off = std::string(next()) == "off";
+        else if (a == "--ring")           ring_local = std::string(next()) == "local";
+        else if (a == "--phases")         phases = next();
+        else if (a == "--sizes")          sizes = parse_list(next());
+        else if (a == "--iters")          iters = atoi(next());
+        else if (a == "--bw-iters")       bw_iters = atoi(next());
+        else if (a == "--batch")          K = atoi(next());
+        else if (a == "--order-size")     order_size = strtoull(next(), nullptr, 0);
+        else if (a == "--raw-iters")      raw_iters = atoi(next());
+        else { dev = false; ip.clear(); break; }
+    }
+    const uint64_t len = mb << 20;
+    if (selftest) return run_selftest(bdf, iova);
+    if (dev == !ip.empty() || mb < 4 || mb > 128 || mb % 2 || iova % (2ULL << 20) || K < 1 || K > int(QLEN) - 2 ||
+        order_size % 8 || order_size < 16) {
+        printf("usage: %s --dev [--pci BDF] [--iova X (2 MiB aligned)] [--mb L (even, 4..128)] [--port P] [--ra on|off] [--ring local]\n"
+               "       %s --drv <dev host ip> [--mb L] [--port P] [--phases regs,lat,order,bw] [--sizes a,b,..]\n"
+               "              [--iters N] [--bw-iters N] [--batch K] [--order-size S] [--raw-iters N]\n", argv[0], argv[0]);
+        return 2;
+    }
+    return dev ? run_dev(bdf, iova, len, port, ra_off, ring_local)
+               : run_drv(ip, len, port, phases, sizes, iters, bw_iters, K, order_size, raw_iters);
+}

@@ -1,0 +1,60 @@
+# Jigsaw on Loom
+
+Can Loom's windows replace Jigsaw's in-guest software layer? The device stays on a remote host; its driver reaches it
+only with loads and stores into a Loom window, and the device's DMA reaches the driver's memory through the remote
+host's Loom window. No software runs on either host between setup and teardown.
+
+First step, bare metal (no VM): an AMD PTDMA engine on rose (`0000:e9:00.2`), driven from amy.
+
+| | amy (driver) | rose (device) |
+|---|---|---|
+| Device | - | PTDMA, bound to vfio-pci; BAR2 (512 KiB, queue registers at 0x1000) |
+| Loom export | E = 32 MiB buffer: ring, flag, src, dst | R = PTDMA's BAR2 (exported by Loom's driver, `cThread::exportPciBar`, imported into the switch's MMU) |
+| Loom window | 1 -> R: the register window (read-ahead off) | 1 = uwin [0, 32 MiB) -> E |
+| IOMMU | - | VFIO type1: IOVA 0x1_0000_0000 + o -> rose's uwin + o |
+
+The driver writes registers only as aligned 8 B pairs (Loom drops 8 B words with partial byte enables), as
+`ptdma/ptdma_q.ko pair8=1` does, locally and remotely alike; rose's agent writes PTDMA's global registers once
+through vfio-pci.
+
+The BAR export is Loom's driver's (`IOCTL_EXPORT_DMABUF`, region `EXPORT_REGION_PCI_BAR`, only for a device bound to
+vfio-pci): the hosts' kernel (6.18.63) has no `VFIO_DEVICE_FEATURE_DMA_BUF`.
+
+vfio-pci FLRs a function on open and close, and an FLR breaks PTDMA's DMA until the host is power cycled (rose's
+e8:00.2, 2026-11-17 to 12-01): the scripts clear the function's `reset_method` before binding vfio-pci and restore it
+after.
+
+## Files
+
+- `ptdma/` - copy of `loom_switch/ptdma`'s `ptdma_q` with `pair8`, and `ptq_bench` (local test, no Loom).
+- `sw/src/remote_ptdma.cpp` - both sides: `--dev` (rose) and `--drv <rose ip>` (amy), phases
+  `regs,lat,order,bw,wr,rd`; `--selftest` (rose alone, no window).
+- `scripts/run_pair8_local.sh [host] [bdf]` - step 1: PTDMA with 8 B pair writes, locally (pair8 0 vs 1).
+- `scripts/run_selftest.sh [host] [bdf]` - rose alone: PTDMA under VFIO, DRAM -> DRAM, DRAM -> uwin, uwin -> DRAM.
+- `scripts/run_remote_ptdma.sh` - the experiment: cards (loom-switch-f6m), vfio bind, parts r0 (regs) / r1 (rose
+  read-ahead on: lat, order, bw) / r2 (read-ahead off: lat, bw) / r3 (read-ahead on: wr, rd) / r4 (read-ahead off:
+  rd), nstats, dmesg. Results in `~/loom-experiments/jigsaw/<time>_remote_ptdma_ring<remote|local>/`.
+
+## Running (from clara; experiments run on amy and rose only)
+
+```
+examples/jigsaw/scripts/run_pair8_local.sh rose 0000:e9:00.2
+examples/jigsaw/scripts/run_selftest.sh rose 0000:e9:00.2
+PARTS="r0 r1 r2 r3 r4" examples/jigsaw/scripts/run_remote_ptdma.sh
+```
+
+The cards need Loom's driver for the hosts' kernel (`driver/k$(uname -r)/`, see `scripts/fpga/setup_loom_hosts.sh`).
+If a card held an image with another BAR layout when the host booted, the driver's first probe can fail (QDMA
+context command busy, 2026-12-03): warm-reboot the host with the f6m image on the card, then set up again.
+
+## Build (on clara)
+
+Kernel modules with the hosts' kernel tree and its compiler (6.18.63: gcc 15.3), user space inside Coyote's nix shell:
+
+```
+KD=/nix/store/6srzgnkpcrih429lmllyjnyjwmvvncad-linux-6.18.63-dev/lib/modules/6.18.63/build
+GCC='export PATH=/nix/store/1pin5ppvqb4k98yms7xw7xpwb88gilwh-gcc-wrapper-15.3.0/bin:/nix/store/7npg499d1xbb604shcwfzvx7gv3s1mcp-binutils-wrapper-2.46/bin:$PATH'
+cd Coyote/driver && nix-shell ../shell.nix --run "$GCC; make BUILD_DIR=\$PWD/k6.18.63 KERNELDIR=$KD && make DMA=qdma BUILD_DIR=\$PWD/kq KERNELDIR=$KD" && cp kq/loom_coyote.ko k6.18.63/loom_coyote_qdma.ko && rm -rf kq
+cd Coyote/examples/jigsaw/ptdma && nix-shell ../../../shell.nix --run "$GCC; make KDIR=$KD && g++ -O2 -std=c++17 -pthread -o ptq_bench ptq_bench.cpp"
+cd Coyote/examples/jigsaw/sw && mkdir -p build && cd build && nix-shell ../../../../shell.nix --run "cmake .. && make remote_ptdma"
+```
