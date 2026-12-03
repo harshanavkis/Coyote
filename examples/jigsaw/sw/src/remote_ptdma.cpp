@@ -11,6 +11,7 @@
  *                      [--iters N] [--bw-iters N] [--batch K] [--order-size S] [--raw-iters N]
  *   rose alone: remote_ptdma --selftest [--pci BDF] [--iova X]       (PTDMA's DMA into DRAM and the uwin)
  *               remote_ptdma --irq [--pci BDF] [--iova X] [--iters N] (its MSI-X entry pointed at our own address)
+ *   rose for a VM on amy: remote_ptdma --dev --vm [--pci BDF] [--port P] [--ra on|off]   (amy: loom_vfu)
  *
  * --dev (control path only, then idle until the driver is done):
  *   1. VFIO: the function must already be bound to vfio-pci (the run script does it). Type1 container, memory +
@@ -67,6 +68,7 @@
 
 #include <coyote/cThread.hpp>
 #include "loom_switch.hpp"
+#include "vm_proto.hpp"
 
 namespace {
 
@@ -471,12 +473,16 @@ bool region_caps(int dev, uint32_t index, uint64_t &off, uint64_t &size, uint32_
     return true;
 }
 // MSI-X vector 0 -> eventfd efd (efd < 0: MSI-X off)
-bool set_msix(int dev, int efd) {
-    alignas(8) uint8_t buf[sizeof(vfio_irq_set) + sizeof(int32_t)] = {};
+bool set_msix(int dev, int efd, uint32_t nvec = 1) {     // vectors [0, nvec) -> efd
+    alignas(8) uint8_t buf[sizeof(vfio_irq_set) + 64 * sizeof(int32_t)] = {};
     auto *s = reinterpret_cast<vfio_irq_set *>(buf);
-    s->argsz = sizeof(buf); s->index = VFIO_PCI_MSIX_IRQ_INDEX; s->start = 0;
-    if (efd >= 0) { s->flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER; s->count = 1; memcpy(s->data, &efd, 4); }
-    else          { s->argsz = sizeof(vfio_irq_set); s->flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER; s->count = 0; }
+    s->index = VFIO_PCI_MSIX_IRQ_INDEX; s->start = 0;
+    if (efd >= 0) {
+        nvec = std::min<uint32_t>(nvec, 64);
+        s->argsz = uint32_t(sizeof(vfio_irq_set) + nvec * sizeof(int32_t));
+        s->flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER; s->count = nvec;
+        for (uint32_t k = 0; k < nvec; k++) memcpy(s->data + 4 * k, &efd, 4);
+    } else { s->argsz = sizeof(vfio_irq_set); s->flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER; s->count = 0; }
     if (ioctl(dev, VFIO_DEVICE_SET_IRQS, s)) { printf("vfio: SET_IRQS MSI-X %s: %s\n", efd >= 0 ? "on" : "off", strerror(errno)); return false; }
     return true;
 }
@@ -883,6 +889,116 @@ int run_irq(const std::string &bdf, uint64_t ib, int iters) {
     return ok ? 0 : 1;
 }
 
+// ============================================================================ rose: --dev --vm (the device of a VM on amy)
+// Control path only (vm_proto.hpp has the address plan): the guest's stock driver does the rest through Loom. PTDMA
+// is not initialised here; the guest's driver does it. The real MSI-X entries point at amy's interrupt line.
+bool config_snapshot(const std::string &bdf, uint8_t *cfg) {
+    const int fd = ::open(("/sys/bus/pci/devices/" + bdf + "/config").c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    memset(cfg, 0, 4096);
+    const ssize_t n = pread(fd, cfg, 4096, 0);
+    ::close(fd);
+    if (n < 256) return false;
+    cfg[4] &= uint8_t(~0x07);                             // command: memory, I/O, bus master off (the guest's firmware sets them)
+    for (int b = 0; b < 6; b++) {                         // BAR addresses cleared, type bits kept (QEMU places the BARs)
+        uint32_t r; memcpy(&r, cfg + 0x10 + 4 * b, 4);
+        r = (r & 1) ? (r & 0x3) : (r & 0xf);
+        memcpy(cfg + 0x10 + 4 * b, &r, 4);
+    }
+    cfg[0x3d] = 0;                                        // no INTx pin: MSI-X only
+    for (uint8_t p = cfg[0x34], k = 0; p && k < 48; p = cfg[p + 1], k++) {
+        if (cfg[p] == 0x05) cfg[p + 2] &= uint8_t(~0x01);                    // MSI enable off
+        if (cfg[p] == 0x11) cfg[p + 3] &= uint8_t(~0xc0);                    // MSI-X enable, function mask off
+    }
+    return true;
+}
+
+int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
+    Vfio v;
+    if (!v.open(bdf)) { v.close_all(); return 1; }
+    static vm::DevHello mine{};
+    if (!config_snapshot(bdf, mine.cfg)) { printf("FAIL: config space of %s\n", bdf.c_str()); v.close_all(); return 1; }
+    uint64_t r5_off = 0, r5_size = 0; uint32_t r5_flags = 0; bool mappable = false;
+    if (!region_caps(v.dev, VFIO_PCI_BAR0_REGION_INDEX + MSIX_BAR, r5_off, r5_size, r5_flags, mappable) ||
+        !(r5_flags & VFIO_REGION_INFO_FLAG_MMAP)) { printf("FAIL: BAR%d (MSI-X table) not mappable\n", MSIX_BAR); v.close_all(); return 1; }
+    vfio_irq_info ii{}; ii.argsz = sizeof(ii); ii.index = VFIO_PCI_MSIX_IRQ_INDEX;
+    ioctl(v.dev, VFIO_DEVICE_GET_IRQ_INFO, &ii);
+    const uint32_t nvec = std::min<uint32_t>(ii.count, vm::MAX_VEC);
+    printf("dev vm: %s BAR2 %lu B, BAR5 %lu B, MSI-X vectors %u (forwarded %u)\n", bdf.c_str(), (unsigned long) v.bar_size,
+           (unsigned long) r5_size, ii.count, nvec);
+
+    coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
+    std::unique_ptr<coyote::cThread> t_data(new coyote::cThread(0, getpid(), 0, nullptr, "loom_fpga"));
+    printf("dev vm: QP exchange on port %u ...\n", port);
+    void *staging = t_qp.initRDMA(STAGING_SIZE, port);
+    if (!staging) { printf("FAIL: initRDMA\n"); v.close_all(); return 1; }
+    void *uwin = t_qp.mapUwin(vm::VM_UWIN);
+    if (!v.map_dma(uwin, 0, vm::VM_UWIN)) { v.close_all(); return 1; }
+    int dbuf = -1;
+    try { dbuf = t_data->exportPciBar(bdf, PT_BAR, 0, v.bar_size); }
+    catch (const std::exception &e) { printf("FAIL: BAR%d dma-buf: %s\n", PT_BAR, e.what()); v.close_all(); return 1; }
+    void *bar_va = loom_switch::reserve_va(v.bar_size);
+    t_data->importDmabuf(dbuf, bar_va);
+    loom_switch::program_export(t_qp, 1, t_data->getCtid(), bar_va, v.bar_size);
+    loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, ra_off, 0, 0));
+
+    const int fd = connect_or_accept("", uint16_t(port + 1));
+    mine.magic = vm::MAGIC; mine.ctid = uint32_t(t_data->getCtid()); mine.r_ref = loom_switch::export_ref(1);
+    mine.bar2_size = v.bar_size; mine.bar5_size = r5_size; mine.staging_va = reinterpret_cast<uint64_t>(staging);
+    mine.nvec = nvec;
+    vm::DrvHello h{};
+    if (fd < 0 || !read_full(fd, &h, sizeof(h)) || h.magic != vm::MAGIC || h.ram_len > vm::RAM_MAX || !write_full(fd, &mine, sizeof(mine))) {
+        printf("FAIL: hello (guest RAM at most %lu MiB)\n", (unsigned long) (vm::RAM_MAX >> 20)); v.close_all(); return 1;
+    }
+    loom_switch::csr_write(t_qp, loom_switch::RDMA_STAGING_VA, h.staging_va);
+    loom_switch::program_window(t_qp, 1, true, t_qp.getCtid(), reinterpret_cast<void *>(h.ram_ref), h.ram_len, 0, h.ctid);
+    loom_switch::program_window(t_qp, 2, true, t_qp.getCtid(), reinterpret_cast<void *>(h.irq_ref), vm::IRQ_LEN, vm::IRQ_U, h.ctid);
+
+    // MSI-X: on through vfio (an eventfd nobody waits on), then entry v -> word v of amy's interrupt line
+    const int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    void *tm = mmap(nullptr, r5_size, PROT_READ | PROT_WRITE, MAP_SHARED, v.dev, off_t(r5_off));
+    if (tm == MAP_FAILED || !set_msix(v.dev, efd, nvec)) { printf("FAIL: MSI-X setup\n"); v.close_all(); return 1; }
+    volatile uint32_t *tab = static_cast<volatile uint32_t *>(tm);
+    std::vector<MsixEntry> kern;
+    for (uint32_t k = 0; k < nvec; k++) {
+        kern.push_back(rd_entry(tab + 4 * k));
+        wr_entry(tab + 4 * k, uint32_t(vm::IRQ_U + 4 * k), 0, vm::IRQ_DATA0 + k);
+        char what[64]; snprintf(what, sizeof(what), "dev vm: entry %u -> amy, read back:", k);
+        print_entry(what, rd_entry(tab + 4 * k));
+    }
+    printf("dev vm: IOVA [0, %lu MiB) -> uwin; window 1 -> amy's guest RAM (%lu MiB), window 2 -> amy's interrupt line; "
+           "BAR2 = export 1; read-ahead %s\n", (unsigned long) (vm::VM_UWIN >> 20), (unsigned long) (h.ram_len >> 20),
+           ra_off ? "off" : "on");
+    const Counters c0 = Counters::read(t_qp);
+    char go = 'R';
+    write_full(fd, &go, 1);
+    printf("dev vm: ready; idle until the VM is done\n");
+    bool ended = read_full(fd, &go, 1) && go == 'D';
+    const Counters c1 = Counters::read(t_qp);
+    printf("dev vm: VM %s; host interrupts (should be 0) %lu\n", ended ? "done" : "gone", (unsigned long) eventfd_count(efd, 0));
+    printf("dev vm: PTDMA at the end (local, vfio):");
+    for (int i = 0; i < 7; i++) printf(" %s %#x", REG_NAMES[i], v.rd32(REG_OFFS[i]));
+    printf("\n");
+    print_counters("dev vm (rose)", c0, c1);
+    for (uint32_t k = 0; k < nvec; k++) wr_entry(tab + 4 * k, kern[k].lo, kern[k].hi, kern[k].data);
+    set_msix(v.dev, -1);
+    munmap(tm, r5_size);
+    ::close(efd);
+    loom_switch::release_window(t_qp, 1);
+    loom_switch::release_window(t_qp, 2);
+    loom_switch::release_export(t_qp, 1);
+    v.unmap_all();
+    t_data.reset();
+    ::close(dbuf);
+    v.close_all();
+    write_full(fd, &go, 1);
+    ::close(fd);
+    t_qp.unmapUwin();
+    t_qp.connSync(false);
+    printf("REMOTE PTDMA DEV VM DONE\n");
+    return 0;
+}
+
 // ============================================================================ amy: the driver
 struct Driver {
     volatile uint8_t *regs = nullptr;
@@ -1273,7 +1389,7 @@ int run_drv(const std::string &ip, uint64_t len, uint16_t port, const std::strin
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string ip, bdf = "0000:e8:00.2", phases = "regs,lat,order,bw";
-    bool dev = false, ra_off = false, ring_local = false, selftest = false, irq = false;
+    bool dev = false, ra_off = false, ring_local = false, selftest = false, irq = false, vmode = false;
     uint16_t port = 22300;
     uint64_t iova = 0x100000000ULL, mb = 32, order_size = 65536;
     std::vector<uint64_t> sizes = {64, 256, 4096, 65536, 1048576};
@@ -1284,6 +1400,7 @@ int main(int argc, char **argv) {
         if (a == "--dev")                 dev = true;
         else if (a == "--selftest")       selftest = true;
         else if (a == "--irq")            irq = true;
+        else if (a == "--vm")             vmode = true;
         else if (a == "--drv")            ip = next();
         else if (a == "--pci")            bdf = next();
         else if (a == "--iova")           iova = strtoull(next(), nullptr, 0);
@@ -1303,6 +1420,7 @@ int main(int argc, char **argv) {
     const uint64_t len = mb << 20;
     if (selftest) return run_selftest(bdf, iova);
     if (irq) return run_irq(bdf, iova, iters);
+    if (dev && vmode) return run_dev_vm(bdf, port, ra_off);
     if (dev == !ip.empty() || mb < 4 || mb > 128 || mb % 2 || iova % (2ULL << 20) || K < 1 || K > int(QLEN) - 2 ||
         order_size % 8 || order_size < 16) {
         printf("usage: %s --dev [--pci BDF] [--iova X (2 MiB aligned)] [--mb L (even, 4..128)] [--port P] [--ra on|off] [--ring local]\n"

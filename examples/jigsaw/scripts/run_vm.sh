@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Jigsaw on Loom, VM: an unmodified QEMU (10.2, vfio-user-pci) on amy gets PTDMA on rose (0000:e9:00.2) through Loom;
+# the guest runs the hosts' own kernel (6.18.63) and its stock modules (examples/jigsaw/vm/mk_initrd.sh).
+#   rose: remote_ptdma --dev --vm   (vfio-pci, IOVA = guest physical -> uwin, BAR2 export, MSI-X entries -> amy)
+#   amy:  loom_vfu                   (vfio-user server: config space, BAR2 = Loom window, guest RAM export, irqfds)
+#         qemu-system-x86_64 -device vfio-user-pci,socket=...
+#   run_vm.sh [mode]     mode = lspci | regs | dmatest (the guest's test, see mk_initrd.sh); default regs
+#   env: IMG (card image), SETUP=1 (set the cards up even if Loom's driver is loaded), RAM_MB, DT_ITERS, DT_SIZE
+set -u
+MODE=${1:-regs}
+C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/jigsaw; SW=$J/sw/build; VMD=$J/vm/out
+IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-f6m/hw/bitstreams/cyt_top.bit}
+ROSE_IP=131.159.102.21; BDF=${BDF:-0000:e9:00.2}; PORT=${PORT:-22400}; RAM_MB=${RAM_MB:-120}
+KERNEL=/nix/store/9a4c50ars2xirjdncnk198za96zf0wbh-linux-6.18.63/bzImage
+JSONC=/nix/store/nj21c2s3hvxnbdz9855vfbd4q9dhz8ld-json-c-0.18/lib/libjson-c.so.5
+OUT=/home/harshanavkis/loom-experiments/jigsaw/$(date -u +%Y%m%d_%H%M%S)_vm_$MODE; mkdir -p $OUT
+exec > >(tee $OUT/run.log) 2>&1
+for s in $(ls -t /run/user/$(id -u)/vscode-ssh-auth-sock-* $HOME/.ssh/agent/s.* 2>/dev/null); do
+    SSH_AUTH_SOCK=$s timeout 5 ssh-add -l >/dev/null 2>&1 && { export SSH_AUTH_SOCK=$s; break; }; done
+on() { timeout ${T:-120} ssh -o ConnectTimeout=15 -n "$1.dos.cit.tum.de" "$2"; }
+source $C/scripts/fpga/hosthog_loom.sh
+hog_claim 60 amy rose || { echo "VM FAILED: hosthog"; exit 1; }
+release_ptdma() {
+    on rose "D=/sys/bus/pci/devices/$BDF; echo | sudo tee \$D/driver_override > /dev/null; \
+             [ -e \$D/driver ] && [ \"\$(basename \$(readlink \$D/driver))\" = vfio-pci ] && echo $BDF | sudo tee \$D/driver/unbind > /dev/null; \
+             echo $BDF | sudo tee /sys/bus/pci/drivers_probe > /dev/null; echo default | sudo tee \$D/reset_method > /dev/null; echo \"rose $BDF -> \$(basename \$(readlink \$D/driver))\""
+}
+cleanup() {
+    on amy "sudo pkill -x qemu-system-x86_64; sudo pkill -x loom_vfu" > /dev/null 2>&1
+    on rose "sudo pkill -x remote_ptdma" > /dev/null 2>&1
+    release_ptdma
+    hog_release
+}
+trap cleanup EXIT
+
+echo "== $(date -u +%T) binaries, guest image"
+mkdir -p $SW/vmlib && cp -f $JSONC $SW/vmlib/
+for h in amy rose; do
+    on $h "mkdir -p $SW/coyote $SW/vmlib $VMD" && rsync -a $SW/remote_ptdma $SW/loom_vfu $h.dos.cit.tum.de:$SW/ \
+        && rsync -a $SW/coyote/libcoyote.so $h.dos.cit.tum.de:$SW/coyote/ && rsync -a $SW/vmlib/ $h.dos.cit.tum.de:$SW/vmlib/ \
+        && rsync -a $VMD/initrd.cpio.gz $h.dos.cit.tum.de:$VMD/ || { echo "VM FAILED: rsync $h"; exit 1; }
+done
+md5sum $SW/remote_ptdma $SW/loom_vfu $SW/coyote/libcoyote.so $VMD/initrd.cpio.gz $IMG | tee $OUT/binaries.md5
+(cd $C && git log -1 --format='HEAD %h %s') | tee $OUT/provenance.txt
+on amy "ls $KERNEL > /dev/null && mount | grep -q ' /dev/hugepages type hugetlbfs' && echo amy: kernel + hugetlbfs ok" || { echo "VM FAILED: amy kernel/hugetlbfs"; exit 1; }
+
+if [ "${SETUP:-0}" = 1 ] || ! on amy "lsmod | grep -q '^loom_coyote'" || ! on rose "lsmod | grep -q '^loom_coyote'"; then
+    echo "== $(date -u +%T) cards: $IMG on amy + rose"
+    $C/scripts/fpga/setup_loom_hosts.sh $IMG none amy rose > $OUT/setup.log 2>&1
+    grep -E '^SETUP|FAILED' $OUT/setup.log
+    [ "$(grep -c '^SETUP OK' $OUT/setup.log)" = 2 ] || { echo "VM FAILED: setup"; exit 1; }
+fi
+echo "== $(date -u +%T) rose: PTDMA $BDF -> vfio-pci"
+on rose "sudo modprobe vfio-pci; D=/sys/bus/pci/devices/$BDF; echo | sudo tee \$D/reset_method > /dev/null; echo vfio-pci | sudo tee \$D/driver_override > /dev/null; \
+         [ -e \$D/driver ] && echo $BDF | sudo tee \$D/driver/unbind > /dev/null; echo $BDF | sudo tee /sys/bus/pci/drivers_probe > /dev/null; \
+         basename \$(readlink \$D/driver)" | tee $OUT/rose_vfio.txt
+grep -qx vfio-pci $OUT/rose_vfio.txt || { echo "VM FAILED: vfio-pci bind"; exit 1; }
+for h in amy rose; do on $h "sudo dmesg | tail -1" > $OUT/dmesg_mark_$h.txt; done
+
+echo "== $(date -u +%T) rose agent, amy server, QEMU (guest mode $MODE)"
+T=1300 on rose "cd $SW && sudo timeout 1200 ./remote_ptdma --dev --vm --pci $BDF --port $PORT --ra on" > $OUT/rose.log 2>&1 & RP=$!
+sleep 3
+T=1300 on amy "cd $SW && sudo LD_LIBRARY_PATH=$SW/vmlib timeout 1200 ./loom_vfu --rose $ROSE_IP --port $PORT --sock /tmp/loom_vfu.sock --ram-mb $RAM_MB" > $OUT/amy_vfu.log 2>&1 & AP=$!
+for i in $(seq 1 120); do grep -q 'vfu: listening' $OUT/amy_vfu.log && break; grep -q FAIL $OUT/amy_vfu.log && break; sleep 1; done
+grep -q 'vfu: listening' $OUT/amy_vfu.log || { echo "VM FAILED: loom_vfu"; cat $OUT/amy_vfu.log $OUT/rose.log; exit 1; }
+cat > $OUT/qemu.sh <<EOF
+exec timeout 900 qemu-system-x86_64 -name loomvm -nodefaults -display none -no-reboot \\
+  -machine q35,accel=kvm,memory-backend=mem -cpu host -smp 2 -m ${RAM_MB}M \\
+  -object memory-backend-file,id=mem,size=${RAM_MB}M,mem-path=/dev/hugepages/loom_vm_ram,share=on \\
+  -device '{"driver":"vfio-user-pci","rombar":0,"socket":{"type":"unix","path":"/tmp/loom_vfu.sock"}}' \\
+  -kernel $KERNEL -initrd $VMD/initrd.cpio.gz -serial stdio \\
+  -append "console=ttyS0 panic=-1 jig=$MODE dt_iters=${DT_ITERS:-1000} dt_size=${DT_SIZE:-16384}"
+EOF
+T=1000 on amy "sudo bash $OUT/qemu.sh" > $OUT/guest.log 2>&1; QRC=$?
+wait $AP; wait $RP
+echo "-- guest (QEMU rc $QRC):"; grep -v '^\s*$' $OUT/guest.log | grep -E 'guest:|dmatest|ptdma|pt_|error|Error|BUG|vfio|Kernel panic' | head -60
+echo "-- amy loom_vfu:"; cat $OUT/amy_vfu.log
+echo "-- rose agent:"; cat $OUT/rose.log
+for h in amy rose; do
+    echo "-- dmesg $h since the start:"
+    on $h "sudo dmesg | sed -n '/$(sed 's/[][\/.*^$]/\\&/g' $OUT/dmesg_mark_$h.txt)/,\$p' | tail -n +2 | grep -iE 'AMD-Vi|IO_PAGE_FAULT|vfio|ptdma|coyote|loom|kvm|error|fail' | tail -20" | tee $OUT/dmesg_$h.txt
+done
+echo "VM RUN DONE ($OUT)"

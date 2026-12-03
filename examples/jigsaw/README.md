@@ -30,6 +30,12 @@ after.
 - `sw/src/remote_ptdma.cpp` - both sides: `--dev` (rose) and `--drv <rose ip>` (amy), phases
   `regs,lat,order,bw,wr,rd`; `--selftest` (rose alone, no window); `--irq` (rose alone: PTDMA's MSI-X entry
   pointed at our own address, see Interrupts).
+- `sw/src/loom_vfu.cpp` - VM, amy: the vfio-user server for an unmodified QEMU (`vfio-user-pci`); `vm_proto.hpp` -
+  what it and `remote_ptdma --dev --vm` (rose) exchange at setup, and the address plan.
+- `vm/mk_initrd.sh` - the guest: the hosts' kernel (6.18.63) with an initramfs of busybox and the stock `virt-dma`,
+  `ptdma` and `dmatest` modules; `jig=lspci|regs|dmatest` on the command line picks the test.
+- `scripts/run_vm.sh [lspci|regs|dmatest]` - rose agent, amy server, QEMU on amy, the guest's test; results in
+  `~/loom-experiments/jigsaw/<time>_vm_<mode>/`.
 - `scripts/run_pair8_local.sh [host] [bdf]` - step 1: PTDMA with 8 B pair writes, locally (pair8 0 vs 1).
 - `scripts/run_selftest.sh [host] [bdf]` - rose alone: PTDMA under VFIO, DRAM -> DRAM, DRAM -> uwin, uwin -> DRAM;
   `MODE=irq` runs `--irq` instead. Results in `~/loom-experiments/jigsaw/<time>_<selftest|irq>_<host>/`.
@@ -43,6 +49,7 @@ after.
 examples/jigsaw/scripts/run_pair8_local.sh rose 0000:e9:00.2
 examples/jigsaw/scripts/run_selftest.sh rose 0000:e9:00.2
 MODE=irq examples/jigsaw/scripts/run_selftest.sh rose 0000:e9:00.2
+examples/jigsaw/vm/mk_initrd.sh && examples/jigsaw/scripts/run_vm.sh regs
 PARTS="r0 r1 r2 r3 r4" examples/jigsaw/scripts/run_remote_ptdma.sh
 ```
 
@@ -62,6 +69,24 @@ the guest's handler takes the interrupt, 4 the kernel's entry back. Measured 202
 all pass. The image on the cards drops writes under 8 B, so an MSI-X write (4 B) lands on
 amy only with an image that has masked writes (`loom_switch` DESIGN.md 25).
 
+## VM
+
+An unmodified QEMU 10.2 on amy (`-device vfio-user-pci`) talks vfio-user to `loom_vfu`, which uses libvfio-user
+(built outside the repo, see `sw/CMakeLists.txt`). Neither `loom_vfu` nor rose's agent is on the data path:
+
+- config space: rose's snapshot of the device's (BAR addresses, INTx pin and interrupt enables cleared); QEMU places
+  the BARs and emulates the MSI-X table, as for vfio-pci
+- BAR2: QEMU maps amy's Loom window 1 (an fd of Loom's driver at `MMAP_UWIN`), which is rose's export of the BAR;
+  the guest's register accesses go through Loom without an exit
+- DMA: the guest's RAM is a hugetlbfs file `loom_vfu` creates and exports (offset = guest physical address); QEMU maps
+  the same file (`memory-backend-file,share=on`); rose maps IOVA = guest physical address onto its window 1
+- interrupts: the MSI-X entries point at amy's interrupt line (export 2); `loom_vfu` waits on it with MONITORX/MWAITX
+  and writes the vector's eventfd, which QEMU gives it as the KVM irqfd
+
+2026-12-03, image f6m (`20261203_173856_vm_regs`): the guest sees PTDMA (1022:1498) and reads its queue registers
+through Loom with the values rose reads locally. The guest's stock driver (`dmatest`) needs an image with masked
+writes: it writes its registers 4 B at a time, and MSI-X messages are 4 B.
+
 ## Build (on clara)
 
 Kernel modules with the hosts' kernel tree and its compiler (6.18.63: gcc 15.3), user space inside Coyote's nix shell:
@@ -71,5 +96,6 @@ KD=/nix/store/6srzgnkpcrih429lmllyjnyjwmvvncad-linux-6.18.63-dev/lib/modules/6.1
 GCC='export PATH=/nix/store/1pin5ppvqb4k98yms7xw7xpwb88gilwh-gcc-wrapper-15.3.0/bin:/nix/store/7npg499d1xbb604shcwfzvx7gv3s1mcp-binutils-wrapper-2.46/bin:$PATH'
 cd Coyote/driver && nix-shell ../shell.nix --run "$GCC; make BUILD_DIR=\$PWD/k6.18.63 KERNELDIR=$KD && make DMA=qdma BUILD_DIR=\$PWD/kq KERNELDIR=$KD" && cp kq/loom_coyote.ko k6.18.63/loom_coyote_qdma.ko && rm -rf kq
 cd Coyote/examples/jigsaw/ptdma && nix-shell ../../../shell.nix --run "$GCC; make KDIR=$KD && g++ -O2 -std=c++17 -pthread -o ptq_bench ptq_bench.cpp"
-cd Coyote/examples/jigsaw/sw && mkdir -p build && cd build && nix-shell ../../../../shell.nix --run "cmake .. && make remote_ptdma"
+cd Coyote/examples/jigsaw/sw && mkdir -p build && cd build && nix-shell ../../../../shell.nix --run "cmake .. && make remote_ptdma loom_vfu"
+cd Coyote/examples/jigsaw/vm && nix-shell -p xz cpio gzip --run ./mk_initrd.sh
 ```
