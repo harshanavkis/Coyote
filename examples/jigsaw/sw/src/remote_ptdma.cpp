@@ -8,7 +8,8 @@
  *
  *   rose: remote_ptdma --dev [--pci BDF] [--iova X] [--mb L] [--port P] [--ra on|off]
  *   amy:  remote_ptdma --drv <rose ip> [--mb L] [--port P] [--phases regs,lat,order,bw] [--sizes a,b,..]
- *                      [--iters N] [--bw-iters N] [--batch K] [--order-size S] [--raw-iters N]
+ *                      [--iters N] [--bw-iters N] [--batch K] [--order-size S] [--raw-iters N] [--w32]
+ *                      (--w32: register writes as 4 B stores, as the stock driver; needs masked writes, step 1)
  *   rose alone: remote_ptdma --selftest [--pci BDF] [--iova X]       (PTDMA's DMA into DRAM and the uwin)
  *               remote_ptdma --irq [--pci BDF] [--iova X] [--iters N] (its MSI-X entry pointed at our own address)
  *   rose for a VM on amy: remote_ptdma --dev --vm [--pci BDF] [--port P] [--ra on|off]   (amy: loom_vfu)
@@ -1017,7 +1018,15 @@ struct Driver {
         return res;
     }
     uint32_t rd32(uint32_t off) const { return *reinterpret_cast<volatile uint32_t *>(regs + off); }
+    bool w32 = false;                                    // --w32: every register write a 4 B store, as the stock driver
     void wr64(uint32_t off, uint64_t val) const {        // one aligned 8 B store, out of the WC buffer at once
+        if (w32) {                                       // or two 4 B stores, the high register first (TAIL before CONTROL)
+            *reinterpret_cast<volatile uint32_t *>(regs + off + 4) = uint32_t(val >> 32);
+            _mm_sfence();
+            *reinterpret_cast<volatile uint32_t *>(regs + off) = uint32_t(val);
+            _mm_sfence();
+            return;
+        }
         *reinterpret_cast<volatile uint64_t *>(regs + off) = val;
         _mm_sfence();
     }
@@ -1313,14 +1322,14 @@ bool phase_dir(Driver &d, bool wr, const std::vector<uint64_t> &sizes, int iters
 }
 
 int run_drv(const std::string &ip, uint64_t len, uint16_t port, const std::string &phases, const std::vector<uint64_t> &sizes,
-            int iters, int bw_iters, int K, uint64_t order_size, int raw_iters) {
+            int iters, int bw_iters, int K, uint64_t order_size, int raw_iters, bool w32) {
     coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
     coyote::cThread t_data(0, getpid(), 0, nullptr, "loom_fpga");
     printf("drv: QP exchange with %s on port %u ...\n", ip.c_str(), port);
     void *staging = t_qp.initRDMA(STAGING_SIZE, port, ip.c_str());
     if (!staging) { printf("FAIL: initRDMA\n"); return 1; }
     Driver d;
-    d.len = len; d.dst = len / 2;
+    d.len = len; d.dst = len / 2; d.w32 = w32;
     d.e = static_cast<uint8_t *>(t_data.getMem({coyote::CoyoteAllocType::HPF, len}));
     for (uint64_t k = 0; k < len / 8; k++) d.w(0)[k] = POISON;
     memset(d.e + E_RING, 0, QLEN * sizeof(Desc));
@@ -1350,6 +1359,7 @@ int run_drv(const std::string &ip, uint64_t len, uint16_t port, const std::strin
     printf("drv: descriptor ring at IOVA %#lx (%s)\n", (unsigned long) ring_iova, h.ring_iova ? "rose's memory, written through Loom window 2" : "amy's buffer E");
     char go = 0;
     if (!read_full(fd, &go, 1) || go != 'R') { printf("FAIL: device side not ready\n"); return 1; }
+    printf("drv: register writes as %s\n", w32 ? "4 B stores (--w32)" : "8 B pairs");
     printf("drv: device ready: BAR%d %lu B through window 1, IOVA base %#lx, buffer %lu MiB (dst at %#lx), rose read-ahead %s\n",
            PT_BAR, (unsigned long) h.bar_size, (unsigned long) d.iova, (unsigned long) (len >> 20), (unsigned long) d.dst,
            h.ra_off ? "off" : "on");
@@ -1389,7 +1399,7 @@ int run_drv(const std::string &ip, uint64_t len, uint16_t port, const std::strin
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string ip, bdf = "0000:e8:00.2", phases = "regs,lat,order,bw";
-    bool dev = false, ra_off = false, ring_local = false, selftest = false, irq = false, vmode = false;
+    bool dev = false, ra_off = false, ring_local = false, selftest = false, irq = false, vmode = false, w32 = false;
     uint16_t port = 22300;
     uint64_t iova = 0x100000000ULL, mb = 32, order_size = 65536;
     std::vector<uint64_t> sizes = {64, 256, 4096, 65536, 1048576};
@@ -1415,6 +1425,7 @@ int main(int argc, char **argv) {
         else if (a == "--batch")          K = atoi(next());
         else if (a == "--order-size")     order_size = strtoull(next(), nullptr, 0);
         else if (a == "--raw-iters")      raw_iters = atoi(next());
+        else if (a == "--w32")            w32 = true;
         else { dev = false; ip.clear(); break; }
     }
     const uint64_t len = mb << 20;
@@ -1425,9 +1436,9 @@ int main(int argc, char **argv) {
         order_size % 8 || order_size < 16) {
         printf("usage: %s --dev [--pci BDF] [--iova X (2 MiB aligned)] [--mb L (even, 4..128)] [--port P] [--ra on|off] [--ring local]\n"
                "       %s --drv <dev host ip> [--mb L] [--port P] [--phases regs,lat,order,bw] [--sizes a,b,..]\n"
-               "              [--iters N] [--bw-iters N] [--batch K] [--order-size S] [--raw-iters N]\n", argv[0], argv[0]);
+               "              [--iters N] [--bw-iters N] [--batch K] [--order-size S] [--raw-iters N] [--w32]\n", argv[0], argv[0]);
         return 2;
     }
     return dev ? run_dev(bdf, iova, len, port, ra_off, ring_local)
-               : run_drv(ip, len, port, phases, sizes, iters, bw_iters, K, order_size, raw_iters);
+               : run_drv(ip, len, port, phases, sizes, iters, bw_iters, K, order_size, raw_iters, w32);
 }

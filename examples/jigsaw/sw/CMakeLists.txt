@@ -21,3 +21,8 @@ set(JSONC_LIB "/nix/store/nj21c2s3hvxnbdz9855vfbd4q9dhz8ld-json-c-0.18/lib/libjs
 add_executable(loom_vfu ${TARGET_DIR}/loom_vfu.cpp)
 target_include_directories(loom_vfu PRIVATE ${CMAKE_SOURCE_DIR}/../../loom_switch/sw/src ${LIBVFIO_USER_DIR}/include)
 target_link_libraries(loom_vfu PUBLIC Coyote pthread ${LIBVFIO_USER_DIR}/lib/libvfio-user.a ${JSONC_LIB})
+
+# Jigsaw on Loom: exact bytes on hardware (DESIGN.md U1 stores of 1-8 B at every offset, U5 load sizes)
+add_executable(loom_bytes ${TARGET_DIR}/loom_bytes.cpp)
+target_include_directories(loom_bytes PRIVATE ${CMAKE_SOURCE_DIR}/../../loom_switch/sw/src)
+target_link_libraries(loom_bytes PUBLIC Coyote pthread)

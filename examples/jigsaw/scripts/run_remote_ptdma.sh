@@ -9,6 +9,7 @@
 #                         r4 rose read-ahead OFF: rd
 # After each run: RoCE nstats on both hosts; at the end dmesg (IOMMU faults, vfio, coyote) and PTDMA back to ptdma.
 #   run_remote_ptdma.sh            (env: IMG, MB, ITERS, SIZES, BW_ITERS, PARTS="r0 r1 r2", RING=remote|local)
+#                                  AMY_EXTRA=--w32: the driver writes registers as 4 B stores (needs masked writes)
 set -u
 C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/jigsaw; SW=$J/sw/build
 IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-f6m/hw/bitstreams/cyt_top.bit}   # md5 33bafffc, RTL = 60c35ae3
@@ -81,7 +82,7 @@ run() {   # run <tag> <rose read-ahead on|off> <amy args...>
     echo "== $(date -u +%T) $tag: rose read-ahead $ra, amy $*"
     T=1000 on rose "cd $SW && sudo timeout 950 $NUMA ./remote_ptdma --dev --pci $BDF --mb $MB --port $PORT --ra $ra --ring $RING" > $OUT/$tag.rose.log 2>&1 & local rp=$!
     sleep 5
-    T=1000 on amy "cd $SW && sudo timeout 900 $NUMA ./remote_ptdma --drv $ROSE_IP --mb $MB --port $PORT $*" > $OUT/$tag.amy.log 2>&1
+    T=1000 on amy "cd $SW && sudo timeout 900 $NUMA ./remote_ptdma --drv $ROSE_IP --mb $MB --port $PORT $* ${AMY_EXTRA:-}" > $OUT/$tag.amy.log 2>&1
     local arc=$?; wait $rp; local rrc=$?
     PORT=$((PORT + 2))
     echo "-- amy (rc $arc):"; cat $OUT/$tag.amy.log; echo "-- rose (rc $rrc):"; cat $OUT/$tag.rose.log

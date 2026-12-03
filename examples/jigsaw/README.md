@@ -36,6 +36,11 @@ after.
   `ptdma` and `dmatest` modules; `jig=lspci|regs|dmatest` on the command line picks the test.
 - `scripts/run_vm.sh [lspci|regs|dmatest]` - rose agent, amy server, QEMU on amy, the guest's test; results in
   `~/loom-experiments/jigsaw/<time>_vm_<mode>/`.
+- `sw/src/loom_bytes.cpp`, `scripts/run_bytes.sh` - exact bytes on hardware (DESIGN.md U1, U5): CPU stores of 1-8 B
+  at every offset from amy into rose's memory (each must land exactly), loads of the last bytes of an export that
+  ends 4 B into a line (an exact read stays inside it; a read to the line's end is refused, all ones), loads of every
+  size at every offset. f6m (`20261203_174617_bytes`): only aligned 8 B stores land (8 of 64), every 1-4 B store is
+  dropped, the end-of-export loads return all ones; the old behaviour, as in simulation (T40-T42).
 - `scripts/run_pair8_local.sh [host] [bdf]` - step 1: PTDMA with 8 B pair writes, locally (pair8 0 vs 1).
 - `scripts/run_selftest.sh [host] [bdf]` - rose alone: PTDMA under VFIO, DRAM -> DRAM, DRAM -> uwin, uwin -> DRAM;
   `MODE=irq` runs `--irq` instead. Results in `~/loom-experiments/jigsaw/<time>_<selftest|irq>_<host>/`.
@@ -49,6 +54,8 @@ after.
 examples/jigsaw/scripts/run_pair8_local.sh rose 0000:e9:00.2
 examples/jigsaw/scripts/run_selftest.sh rose 0000:e9:00.2
 MODE=irq examples/jigsaw/scripts/run_selftest.sh rose 0000:e9:00.2
+examples/jigsaw/scripts/run_bytes.sh
+AMY_EXTRA=--w32 PARTS="r0 r1 r3" examples/jigsaw/scripts/run_remote_ptdma.sh     # registers as 4 B stores (masked writes)
 examples/jigsaw/vm/mk_initrd.sh && examples/jigsaw/scripts/run_vm.sh regs
 PARTS="r0 r1 r2 r3 r4" examples/jigsaw/scripts/run_remote_ptdma.sh
 ```
@@ -96,6 +103,6 @@ KD=/nix/store/6srzgnkpcrih429lmllyjnyjwmvvncad-linux-6.18.63-dev/lib/modules/6.1
 GCC='export PATH=/nix/store/1pin5ppvqb4k98yms7xw7xpwb88gilwh-gcc-wrapper-15.3.0/bin:/nix/store/7npg499d1xbb604shcwfzvx7gv3s1mcp-binutils-wrapper-2.46/bin:$PATH'
 cd Coyote/driver && nix-shell ../shell.nix --run "$GCC; make BUILD_DIR=\$PWD/k6.18.63 KERNELDIR=$KD && make DMA=qdma BUILD_DIR=\$PWD/kq KERNELDIR=$KD" && cp kq/loom_coyote.ko k6.18.63/loom_coyote_qdma.ko && rm -rf kq
 cd Coyote/examples/jigsaw/ptdma && nix-shell ../../../shell.nix --run "$GCC; make KDIR=$KD && g++ -O2 -std=c++17 -pthread -o ptq_bench ptq_bench.cpp"
-cd Coyote/examples/jigsaw/sw && mkdir -p build && cd build && nix-shell ../../../../shell.nix --run "cmake .. && make remote_ptdma loom_vfu"
+cd Coyote/examples/jigsaw/sw && mkdir -p build && cd build && nix-shell ../../../../shell.nix --run "cmake .. && make remote_ptdma loom_vfu loom_bytes"
 cd Coyote/examples/jigsaw/vm && nix-shell -p xz cpio gzip --run ./mk_initrd.sh
 ```
