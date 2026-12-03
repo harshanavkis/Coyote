@@ -21,6 +21,14 @@
 
 #include "vfpga_gup.h"
 
+#include <linux/sched/mm.h>
+
+// LOOM LOCAL CHANGE (2026-12-03): mmap_lock API before 5.8
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+#define mmap_read_lock(mm) down_read(&(mm)->mmap_sem)
+#define mmap_read_unlock(mm) up_read(&(mm)->mmap_sem)
+#endif
+
 /// A map of allocated user buffers, per vFPGA and Coyote thread
 struct hlist_head user_buff_map[MAX_N_REGIONS][N_CTID_MAX][1 << (USER_HASH_TABLE_ORDER)]; // main alloc
 
@@ -30,13 +38,31 @@ int mmu_handler_gup(struct vfpga_dev *device, uint64_t vaddr, uint64_t len, int3
     struct bus_driver_data *bd_data = device->bd_data;
 
     // Find context (host process ID)
+    // LOOM LOCAL CHANGE (2026-12-03): hold the process's mm (mmget) for the whole call, and look the VMA up / pin the
+    // pages under mmap_lock: find_vma and pin_user_pages_remote ran without it (kernel WARN rwsem.h:80 on every
+    // mapping, 7.2.6 and 6.18.63); a missing VMA was dereferenced
+    rcu_read_lock();
     struct task_struct *curr_task = pid_task(find_vpid(hpid), PIDTYPE_PID);
+    struct mm_struct *curr_mm = curr_task ? get_task_mm(curr_task) : NULL;
+    rcu_read_unlock();
     dbg_info("hpid found = %d", hpid);
-    struct mm_struct *curr_mm = curr_task->mm;
+    if (!curr_mm) {
+        pr_err("no process or address space for hpid %d, vFPGA %d\n", hpid, device->id);
+        return -ESRCH;
+    }
 
     // Check if the request area is huge page or not
+    mmap_read_lock(curr_mm);
     struct vm_area_struct *vma_area_init = find_vma(curr_mm, vaddr);
-    int hugepages = is_vm_hugetlb_page(vma_area_init);
+    if (vma_area_init && vaddr < vma_area_init->vm_start)
+        vma_area_init = NULL;   // find_vma: the first VMA ending above vaddr, which may start above it
+    int hugepages = vma_area_init ? is_vm_hugetlb_page(vma_area_init) : 0;
+    mmap_read_unlock(curr_mm);
+    if (!vma_area_init) {
+        pr_err("no mapping at 0x%llx for hpid %d, vFPGA %d\n", vaddr, hpid, device->id);
+        mmput(curr_mm);
+        return -EFAULT;
+    }
     struct tlb_metadata *tlb_meta = hugepages ? bd_data->ltlb_meta : bd_data->stlb_meta;
 
     // Align to a page boundary and calculate the number of pages bust on the buffer lenght (in bytes)
@@ -89,6 +115,7 @@ int mmu_handler_gup(struct vfpga_dev *device, uint64_t vaddr, uint64_t len, int3
         user_pg = tlb_get_user_pages(device, &pf_desc, hpid, curr_task, curr_mm, mem_block);
         if(!user_pg) {
             pr_err("user pages could not be obtained\n");
+            mmput(curr_mm);
             return -ENOMEM;
         }
 
@@ -108,6 +135,7 @@ int mmu_handler_gup(struct vfpga_dev *device, uint64_t vaddr, uint64_t len, int3
         }
     }
 
+    mmput(curr_mm);
     return ret_val;
 }
 
@@ -319,6 +347,8 @@ struct user_pages* tlb_get_user_pages(struct vfpga_dev *device, struct pf_aligne
     // Pin the pages
     // On newer kernels, pin_user_pages_remote is preferred over get_user_pages_remote for DMA,
     // as it guarantees that the pages remain pinned (and not just the page struct) until explicitly unpinned
+    // LOOM LOCAL CHANGE (2026-12-03): with locked == NULL the caller must hold mmap_lock (it did not)
+    mmap_read_lock(curr_mm);
     #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
         ret_val = pin_user_pages_remote(curr_mm, (unsigned long) pf_desc->vaddr << PAGE_SHIFT, pf_desc->n_pages, FOLL_WRITE | FOLL_LONGTERM, user_pg->pages, NULL);
     #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
@@ -328,6 +358,7 @@ struct user_pages* tlb_get_user_pages(struct vfpga_dev *device, struct pf_aligne
     #else
         ret_val = get_user_pages_remote(curr_task, curr_mm, (unsigned long) pf_desc->vaddr << PAGE_SHIFT, pf_desc->n_pages, 1, user_pg->pages, NULL, NULL);
     #endif
+    mmap_read_unlock(curr_mm);
     dbg_info("pin_user_pages_remote(%llx, n_pages = %d, page start = %lx, hugepages = %d)\n", pf_desc->vaddr, pf_desc->n_pages, page_to_pfn(user_pg->pages[0]), pf_desc->hugepages);
 
     if (ret_val < pf_desc->n_pages) {
