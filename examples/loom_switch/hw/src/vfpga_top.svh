@@ -11,9 +11,11 @@
  *
  * Streams: the ingress sends on axis_host_send[0] and axis_rreq_send[0];
  * loom_rx lands on axis_host_send[1] (wr_req.dest 1) - a separate queue,
- * credits and FIFO in the shell for each. They share sq_wr, arbitrated per
- * request with loom_rx first, as in examples/loom (see its vfpga_top.svh for
- * why, and for the arbiter's two known defects, which carry over unchanged).
+ * credits and FIFO in the shell for each. They share sq_wr, loom_rx first,
+ * as in examples/loom (see its vfpga_top.svh for why, and for the arbiter's
+ * known defect 2, which carries over). The rdma route is one transmit order
+ * (examples/jigsaw/DESIGN.md 3.2): the ingress's queue, in which loom_rd's
+ * answers take turns (rd_turn).
  *
  * Reads: whatever reads the uwin (a CPU load, a copy engine's DMA read)
  * reads what the window is bound to. loom_read takes axi_udata's AR and R:
@@ -23,7 +25,7 @@
  * (a rejected get: an error store); this side's loom_rx hands those to
  * loom_read's region buffer, and loom_read answers R. Reads that continue
  * each other are fetched ahead in pages (loom_read's read-ahead). loom_rd shares sq_wr (after
- * loom_rx, alternating with the ingress), the ack window and
+ * loom_rx, in its turns in the ingress's queue), the ack window and
  * axis_rreq_send[0] with the ingress; the payload stream follows the order
  * the two's requests were taken.
  */
@@ -119,7 +121,7 @@ logic cnt_ing_store, cnt_ing_store_drop, cnt_ing_flush, cnt_ing_win_wait, cnt_in
 logic [13:0] cnt_ing_dbg;
 logic cnt_rx_fwd, cnt_rx_drop, cnt_rx_orphan, rx_cnt_move, rx_cnt_starve, rx_cnt_stall;
 logic rx_cnt_bp, rx_cnt_req, rx_cnt_fifo_full;
-logic rx_cnt_pkt, rx_cnt_store, rx_cnt_post_wait, rx_cnt_at_limit, rx_cnt_pkt_wait, rx_cnt_rq_ovfl;
+logic rx_cnt_pkt, rx_cnt_store, rx_cnt_post_wait, rx_cnt_at_limit, rx_cnt_pkt_wait, rx_cnt_rq_ovfl, rx_cnt_ord_wait;
 logic cnt_ing_rdma_full, cnt_ing_rdma_flush, cnt_ing_rdma_cut, cnt_ing_get;
 logic cnt_ing_drain, ing_win_drain;   // DRAIN (loom_ingress): rdma messages dropped, draining
 logic [31:0] drain_cycles;            // its threshold (loom_ctrl DRAIN_CTL)
@@ -138,6 +140,7 @@ logic [5:0]            job_lane;
 logic [47:0]           job_ret;
 logic [63:0]           job_cval;
 logic cnt_rd_job, cnt_rd_err, cnt_rd_pkt, cnt_rd_cmp, cnt_rd_wait, cnt_rd_starve;
+logic rdt_valid, rdt_ready, rd_turn, rd_done, rd_netwait;   // loom_rd's turns in the ingress's queue
 /* verilator lint_off UNUSED */
 logic rd_busy;
 /* verilator lint_on UNUSED */
@@ -174,29 +177,11 @@ AXI4SR axis_wr_rx (.*);
 axisr_reg inst_reg_wr_rx (.aclk(aclk), .aresetn(aresetn),
                           .s_axis(axis_wr_rx), .m_axis(axis_host_send[1]));
 
-// sq_wr: loom_rx's request when it has one; else the ingress's or loom_rd's,
-// alternating when both wait. One of the two presented and not taken is
-// presented again until it is (unless loom_rx's comes first).
-logic rx_takes_wr, hold_v, hold_rd, rd_turn, hold_ok, sel_rd;
+// sq_wr: loom_rx's request when it has one; else the ingress's, or loom_rd's
+// in its turn (the ingress's queue decides whose: never both)
+logic rx_takes_wr, sel_rd;
 assign rx_takes_wr = rx_wr_valid;
-assign hold_ok     = hold_v && (hold_rd ? rd_wr_valid : ing_wr_valid);
-assign sel_rd      = hold_ok ? hold_rd : (rd_wr_valid && (!ing_wr_valid || rd_turn));
-
-always_ff @(posedge aclk) begin
-    if (!aresetn) begin
-        hold_v  <= 1'b0;
-        hold_rd <= 1'b0;
-        rd_turn <= 1'b0;
-    end else if (!rx_takes_wr && (ing_wr_valid || rd_wr_valid)) begin
-        if (sq_wr.ready) begin
-            hold_v  <= 1'b0;
-            rd_turn <= !sel_rd;
-        end else begin
-            hold_v  <= 1'b1;
-            hold_rd <= sel_rd;
-        end
-    end
-end
+assign sel_rd      = rd_turn;
 
 // ---------------------------------------------------------------------------
 // Modules
@@ -230,7 +215,7 @@ loom_ctrl #(.N_Y(16)) inst_loom_ctrl (
             rx_cnt_rq_ovfl, rx_cnt_pkt_wait, rx_cnt_at_limit, rx_cnt_post_wait,
             cnt_rx_drop, rx_cnt_store, rx_cnt_pkt}),
     // words 192+
-    .cnt_y({ing_win_drain, 1'b0, cnt_ra_drop_write, cnt_ra_drop_pkt, cnt_ra_drop_store, cnt_ra_drop_read,
+    .cnt_y({ing_win_drain, rx_cnt_ord_wait, cnt_ra_drop_write, cnt_ra_drop_pkt, cnt_ra_drop_store, cnt_ra_drop_read,
             cnt_ra_start, cnt_ra_block, cnt_ra_read,
             land_valid, cnt_rdw_stray, cnt_rdw_slot_wait, cnt_rdw_far_err, cnt_rdw_fail,
             cnt_rdw_done, cnt_rdw_read}),
@@ -268,6 +253,8 @@ loom_ingress #(.HOST_DEST(0), .NET_DEST(0)) inst_loom_ingress (
     .ua_end(ua_end), .ua_idx(ua_idx),
     .s_get_valid(get_valid), .s_get_ready(get_ready), .s_get_pid(get_pid),
     .s_get_ref(get_ref), .s_get_word(get_word),
+    .s_rdt_valid(rdt_valid), .s_rdt_ready(rdt_ready), .rd_turn(rd_turn), .rd_done(rd_done),
+    .rd_netwait(rd_netwait),
     .wr_req(ing_wr_req), .wr_valid(ing_wr_valid),
     .wr_ready(sq_wr.ready && !rx_takes_wr && !sel_rd),
     .win_ok(win_ok), .rdma_post(ing_post), .win_drain(ing_win_drain), .drain_cycles(drain_cycles),
@@ -323,6 +310,7 @@ loom_rx #(.N_SLOTS(N_RD_REG)) inst_loom_rx (
     .wr_ready(sq_wr.ready),
     .m_job_valid(job_valid), .m_job_ready(job_ready), .m_job_pid(job_pid), .m_job_va(job_va),
     .m_job_len(job_len), .m_job_lane(job_lane), .m_job_ret(job_ret), .m_job_cval(job_cval), .m_job_err(job_err),
+    .s_hcmp(cq_wr.valid && !cq_wr.data.remote && (cq_wr.data.dest == 1)),
     .m_land_valid(land_valid), .m_land_line(land_line), .m_land_data(land_data),
     .m_cmp_valid(rcmp_valid), .m_cmp_slot(rcmp_slot), .m_cmp_err(rcmp_err),
     .s_tdata(rxf_tdata), .s_tkeep(rxf_tkeep),
@@ -337,7 +325,7 @@ loom_rx #(.N_SLOTS(N_RD_REG)) inst_loom_rx (
     .cnt_rx_orphan(cnt_rx_orphan),
     .cnt_rx_pkt(rx_cnt_pkt), .cnt_rx_store(rx_cnt_store), .cnt_rx_post_wait(rx_cnt_post_wait),
     .cnt_rx_at_limit(rx_cnt_at_limit), .cnt_rx_pkt_wait(rx_cnt_pkt_wait),
-    .cnt_rx_rq_ovfl(rx_cnt_rq_ovfl)
+    .cnt_rx_rq_ovfl(rx_cnt_rq_ovfl), .cnt_rx_ord_wait(rx_cnt_ord_wait)
 );
 
 // 32 host reads ahead: a peer copy engine's get arrives as 256 B reads, up
@@ -347,6 +335,7 @@ loom_rd #(.NET_DEST(0), .RD_DEST(1), .RD_AHEAD(32), .BUF_BEATS(512)) inst_loom_r
     .s_job_valid(job_valid), .s_job_ready(job_ready), .s_job_pid(job_pid), .s_job_va(job_va),
     .s_job_len(job_len), .s_job_lane(job_lane), .s_job_ret(job_ret), .s_job_cval(job_cval), .s_job_err(job_err),
     .qp_pid(rd_qp_pid),
+    .m_rdt_valid(rdt_valid), .m_rdt_ready(rdt_ready), .s_turn(rd_turn), .m_done(rd_done), .netwait(rd_netwait),
     .rd_req(sq_rd.data), .rd_valid(sq_rd.valid), .rd_ready(sq_rd.ready),
     .s_tdata(axis_host_recv[1].tdata), .s_tkeep(axis_host_recv[1].tkeep), .s_tvalid(axis_host_recv[1].tvalid),
     .s_tready(axis_host_recv[1].tready),

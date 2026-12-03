@@ -302,8 +302,12 @@ queue).
     sq_wr {LOCAL_WRITE, STRM_HOST, dest 1, pid 1, vaddr 0x7f3a_0000_3000, len 4096, last 0}
     ```
     B and C are posted the same way as soon as they are announced, up to 8
-    ahead, while A's beats are still streaming. `last = 0`: no completion
-    writeback per packet. The shell ends each write by its byte count.
+    ahead, while A's beats are still streaming. A write whose next packet is
+    already announced and is another bulk write goes with `last = 0`: no
+    completion writeback, the shell ends it by its byte count. Any other
+    (here C, before the fence) goes with `last = 1` and asks for its
+    completion, so that a read's answer or a get arriving behind it can wait
+    until it is complete (DESIGN 26).
 12. **The fence.** Its announcement says `INLINE_EXP`, so `loom_rx` waits for
     its header, looks up export 2 from lane 1, and writes exactly the masked
     bytes, one write per run of consecutive bytes (here one):

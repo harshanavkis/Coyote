@@ -28,11 +28,17 @@ import lynxTypes::*;
  *      completion, with all ones instead of the word (a valid request word
  *      is never all ones: its return export would be 0xFF).
  *
- * A packet is posted only when all its beats are buffered here (BUF_BEATS),
- * so a response never holds the shared payload stream waiting on a host
- * read. Packets and the completion are posted under the ack window (win_ok)
- * on the QP owned by qp_pid, through the same sq_wr and payload stream as
- * the ingress; the top level keeps the payload in request order.
+ * ORDER (examples/jigsaw/DESIGN.md 3.2). An answer is sent in the switch's
+ * one transmit order: once the job's first packet is buffered (its read data
+ * in), loom_rd asks loom_ingress for a turn (m_rdt), which is queued behind
+ * every write the switch took before; it sends only while the turn is its
+ * (s_turn), and gives it back (m_done) after the job's last packet or
+ * completion. So an answer never passes the device's writes taken before
+ * its data. A packet is posted only when all its beats are buffered here
+ * (BUF_BEATS), so a response never holds the payload stream waiting on a
+ * host read. Packets and the completion are posted under the ack window
+ * (win_ok) on the QP owned by qp_pid, through the same sq_wr and payload
+ * stream as the ingress.
  *
  * A get into memory (any return but RRET_EXP) is whole lines (loom_rx
  * checks), so its answer is exactly its bytes.
@@ -69,6 +75,13 @@ module loom_rd #(
     input  logic [AXI_DATA_BITS/8-1:0]  s_tkeep,
     input  logic                        s_tvalid,
     output logic                        s_tready,
+
+    // Turns in the switch's transmit order (loom_ingress)
+    output logic                        m_rdt_valid,
+    input  logic                        m_rdt_ready,
+    input  logic                        s_turn,
+    output logic                        m_done,
+    output logic                        netwait,     // something for the stack, not taken
 
     // sq_wr (through the top-level arbiter) and the ack window
     output req_t                        wr_req,
@@ -299,7 +312,7 @@ end
 // Stage B: the head job's packets (its lines), then its completion (a masked
 // write: header, then the line holding the word)
 // ---------------------------------------------------------------------------
-typedef enum logic [2:0] { S_IDLE, S_WAIT, S_REQ, S_DATA, S_CREQ, S_CHDR, S_CDATA } sstate_t;
+typedef enum logic [3:0] { S_IDLE, S_TURN, S_GO, S_WAIT, S_REQ, S_DATA, S_CREQ, S_CHDR, S_CDATA } sstate_t;
 sstate_t st;
 job_t    cur;
 logic [22:0] off;              // bytes sent of cur
@@ -319,8 +332,12 @@ always_ff @(posedge aclk) begin
         S_IDLE: if (!aq_empty) begin
             cur <= aq_head;
             off <= '0;
-            st  <= aq_head.err ? S_CREQ : S_WAIT;
+            st  <= S_TURN;
         end
+        // a turn, once the first packet (or, for an err job, nothing) is
+        // buffered; then wait for it
+        S_TURN: if (m_rdt_valid && m_rdt_ready) st <= S_GO;
+        S_GO:   if (s_turn) st <= cur.err ? S_CREQ : S_REQ;
         S_WAIT: if (bf_cnt >= CW'(pbeats)) st <= S_REQ;
         S_REQ: if (wr_valid && wr_ready) begin
             d_left <= pbeats;
@@ -359,7 +376,14 @@ always_comb begin
         wr_req.len   = LEN_BITS'(plen);
     end
 end
-assign wr_valid  = ((st == S_REQ) || (st == S_CREQ)) && win_ok;
+assign wr_valid  = ((st == S_REQ) || (st == S_CREQ)) && win_ok && s_turn;
+assign m_rdt_valid = (st == S_TURN) && (cur.err || (bf_cnt >= CW'(pbeats)));
+assign m_done      = ((st == S_DATA) && bf_pop && (d_left == 7'd1) && (left == 23'(plen)) &&
+                      (cur.ret[47:40] == RRET_EXP)) ||
+                     ((st == S_CDATA) && m_tready);
+assign netwait     = (((st == S_REQ) || (st == S_CREQ)) && !(wr_valid && wr_ready)) ||
+                     ((st == S_DATA) && bf_tvalid && !m_tready) ||
+                     (((st == S_CHDR) || (st == S_CDATA)) && !m_tready);
 assign rdma_post = wr_valid && wr_ready;
 
 // Completion: a masked write of 8 B {header: lane0 op WRITE_MASKED, len 64;

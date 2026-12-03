@@ -78,7 +78,9 @@ import lynxTypes::*;
  *          read-ahead (DESIGN.md 17): 199 reads answered from read-ahead,
  *          200 blocks requested, 201 streams started, streams dropped by
  *          202 a read that did not continue, 203 a masked write landing,
- *          204 a packet landing, 205 a write into the uwin; 207 cycles the
+ *          204 a packet landing, 205 a write into the uwin; 206 cycles a
+ *          read's answer or a get waited in loom_rx for earlier writes'
+ *          completions (examples/jigsaw/DESIGN.md 3.3); 207 cycles the
  *          ingress has been draining (loom_ingress DRAIN; nonzero = the
  *          rdma route stopped and data was dropped: set up again)
  *   224-240 per-packet stamps (stamp_rec; the same words in perf_rdma's

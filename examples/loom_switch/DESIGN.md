@@ -847,3 +847,33 @@ limit, the round trip in front of every 32 reads is.
 - Open: timing of the realigner (a 1,024-bit byte shifter in loom_rd) and loom_mask_run's run search, to be checked in a
   build; on hardware, QDMA reads and writes shorter than 8 B and at unaligned addresses (jigsaw DESIGN.md U1) and the shape
   in which the bridge presents a CPU load (does arsize carry the load's size?).
+
+## 26. One transmit order, completion-ordered release (2026-12-03)
+
+- Why: PCIe forbids a read's answer and a read request to pass earlier posted writes (examples/jigsaw/DESIGN.md C3, C4;
+  measured: the driver saw a completion register before the data in 7, 14 and 2 of 1,000 copies). Reproduced in
+  simulation: T43 (loom_rd's answer went out after 1 of 3 packets the device wrote before; sq_wr alternated), T44 (R
+  reached the CPU while the data's landing write was still in the shell: last = 0, no completion), T45 (a get passed
+  a store whose W came before its AW), T46 (the far host read 8 cycles after the store was posted, completed at +300).
+- Change:
+  - loom_ingress is the switch's one transmit order (jigsaw 3.2). A get request and a turn of loom_rd are queued only
+    once every W beat the bus handed over before them has been taken by the burst stage (32-bit counts of beats handed
+    over and taken; a W ahead of its AW included). loom_rd asks for a turn when a job's first packet is buffered; at the
+    queue's head the ingress holds rd_turn until loom_rd has sent the job (m_done); sq_wr's alternation is gone
+    (sel_rd = rd_turn). A drain ends a turn; rdma_stuck counts loom_rd stuck in its turn.
+  - loom_rx releases a read's completion and a get's job through a release queue (8 entries), each once the shell's
+    completions (cq_wr, local, dest 1, counted) have reached the writes asking for one before it (jigsaw 3.3). A bulk
+    write asks for its completion (last = 1, tlast) unless the next announcement, when the write is first presented
+    to sq_wr, is another bulk write; while the posted-ahead queue is full a write waits, so under load the next is
+    usually known and the write goes without. No extra write. CSR 206: cycles an answer or a get waited.
+- Cost in simulation at zero load (T24): a get +1 cycle to the far host read, +2 from its data to the answer, +1 from
+  the answer to R; writes unchanged.
+- TB: T43-T46 pass; T53 (the device's switch: 32 bursts, every other with W up to 40 cycles before AW, 8 gets at random
+  times, window 4, random acks and backpressure: no answer after a packet whose beats were all handed over before the
+  answer's data, by the bench's own times), T54 (the far switch: 60 random messages - bulk, stores, masked writes, gets
+  - with late, jittered completions, without and with backpressure: every get's read after the last earlier write's
+  completion), T55 (T44 with 0-3 packets and a masked write before the answer). The tests catch the mutations: no
+  completion barrier fails T44, T46, T54, T55; no W-beat barrier fails T45, T53. tb_loom_ingress unchanged (94 runs).
+- Open: on hardware, the cost of last = 1 (a completion writeback, ~28 cycles a packet) when packets do not queue up
+  (to measure: wr 1 MiB x 16, r3); U2 (a completion means the write's TLPs are out) and in-order completions on the
+  landing stream; U4.

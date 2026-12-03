@@ -81,8 +81,10 @@ interrupts change.
 3. **One executor per switch, with PCIe's ordering rules.** The receiving switch performs transactions in sequence
    order. Posted writes are issued at once and pipelined. A read request, the answer to a read and an interrupt are
    released only after every earlier posted write has been performed, that is, after the shell has reported the host
-   write complete. While bulk writes without a completion are outstanding, the executor issues one fence write with a
-   completion and waits for it. This one rule covers C3 and C4 at both switches.
+   write complete. A bulk write asks for no completion only when the next packet is already announced and is another
+   bulk write; otherwise it asks for one. So the write before every read request, answer or interrupt reports when it
+   is complete, and the executor waits for that report; no extra write is needed. This one rule covers C3 and C4 at
+   both switches.
 4. **Read-ahead is the one per-window switch.** Fetching pages before anyone reads them is the only thing a register
    BAR forbids that rule 1 still allows. It is enabled per window (today one bit for the whole switch, `RD_CTL[8]`)
    and set from the BAR's prefetchable bit in the device's configuration space when the binding is set up: on for
@@ -112,9 +114,11 @@ interrupts change.
 
 ## 5. Verification
 
-- **Simulation:** the two-node RoCE testbench with both switches. Cases: every message shape and byte mask; exact
-  reads; a device write burst followed by a read (the answer must not overtake the burst); a write followed by a read
-  of the same register.
+- **Simulation:** `loom_switch/hw/tb` (`tb_loom_switch_top`: one switch, the far side by loopback; `tb_loom_ingress`)
+  for the rules: the problems reproduced first (T40-T47 failed on the build before), then every message shape and byte
+  mask, exact reads, a device write burst followed by a read (the answer must not overtake the burst), a write followed
+  by a read of the same register, both under load (T48-T55). The two-node RoCE testbench (`09_perf_rdma/hw/tb/roce2`)
+  for the new message shapes through the stack.
 - **Hardware (amy and rose):** r0 to r4 unchanged; `ptdma_q` with plain 4 B register writes (`pair8=0`) driven
   remotely; status ahead of data 0 in ten runs of 1,000 copies of 1 MiB; unaligned PTDMA copies; the full
   `regress.sh` regression for the new bitstream.

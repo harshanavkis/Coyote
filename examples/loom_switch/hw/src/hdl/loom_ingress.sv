@@ -57,17 +57,21 @@ import lynxTypes::*;
  * strobes is nothing. A CPU write-combining buffer that fills a whole line
  * hands over a full beat, which joins packets like bulk.
  *
- * ORDER. One queue for packets, stores and get requests: they leave in the
- * order their beats arrived, across bindings, so a flag stored after data
- * stays behind it. A get request joins the queue in a cycle when the write
- * path queues nothing, and after the packet being gathered (closed first
- * if no beat is presented, else when it fills or is cut), so a read is
- * sent after every write whose beats were taken before it. Taken (and
- * presented) means by the burst stage, from the W buffer's head (LOOKUP),
- * and B is answered from there, so a read is also sent after every write
- * answered before it. Beats still in the W buffer, their burst not looked
- * up yet, are not taken: a get may pass them, as it may pass beats still
- * on the bus.
+ * ORDER (examples/jigsaw/DESIGN.md 3.2). One queue - the switch's transmit
+ * sequencer - for packets, masked writes, get requests and the get
+ * responder's turns: they leave in the order the switch took them from
+ * PCIe, across bindings, so a flag written after data stays behind it. A
+ * get request (from loom_read) and a turn of loom_rd (the answer to a get,
+ * its read data in) join the queue only once every W beat the bus handed
+ * over before they were presented has been taken by the burst stage (W
+ * before its AW included), in a cycle when the write path queues nothing,
+ * and after the packet being gathered (closed first if no beat is
+ * presented, else when it fills or is cut). So a read never passes a write
+ * taken before it, and the answer to a read never passes the device's
+ * writes taken before its data (PCIe: a read request and a completion do
+ * not pass posted writes; writes may pass them, so later writes may still
+ * go first). When the queue reaches a turn, rd_turn hands sq_wr and the
+ * payload stream to loom_rd until it has sent that answer (rd_done).
  *
  * CONTRACT. Bursts are INCR bursts of full-width beats (awsize is not
  * looked at). The address is rounded down to 64 B and the strobes say which
@@ -156,6 +160,14 @@ module loom_ingress #(
     input  logic [PID_BITS-1:0]         s_get_pid,
     input  logic [VADDR_BITS-1:0]       s_get_ref,
     input  logic [63:0]                 s_get_word,
+
+    // The get responder's turns (loom_rd): asked for with its read data in,
+    // queued like a get; rd_turn is held from the queue's head until rd_done
+    input  logic                        s_rdt_valid,
+    output logic                        s_rdt_ready,
+    output logic                        rd_turn,
+    input  logic                        rd_done,
+    input  logic                        rd_netwait,     // loom_rd has something for the stack that is not taken
 
     // sq_wr (shared with loom_rx in vfpga_top)
     output req_t                        wr_req,
@@ -434,8 +446,10 @@ logic send_idle;
 wire flush     = pk_open && !w_in && send_idle && (idle >= FLUSH_CYCLES - 1);
 
 // Queue entries: a packet (its beats are in the data FIFO), a masked write
-// (store; data = the byte mask, its line in the data FIFO) or a get request
+// (store; data = the byte mask, its line in the data FIFO), a get request or
+// a turn of loom_rd
 typedef struct packed {
+    logic                  rd;                // loom_rd's turn
     logic                  store;
     logic                  get;               // a get request (store set too; data = the request word)
     logic                  route;
@@ -449,14 +463,40 @@ typedef struct packed {
 // At most one entry is queued per cycle: the open packet when a full beat
 // does not continue it, when a beat fills it, when a partial beat arrives, or
 // on the idle timer (only in cycles with no beat); or one masked write. In a cycle
-// the write path queues nothing, a waiting get request closes the open
-// packet (if no beat is presented) or, with none open, queues itself.
-logic pq_push, g_close, g_push;
+// the write path queues nothing, a waiting get request (then a waiting turn)
+// whose W beats are all taken closes the open packet (if no beat is
+// presented) or, with none open, queues itself.
+logic pq_push, g_close, g_push, r_close, r_push;
 pkt_t pq_in;
+
+// W beats handed over by the bus, and taken by the burst stage; a get's and
+// a turn's: those handed over before it was presented
+logic [31:0] w_acc, w_tk, g_snap, r_snap;
+logic        g_arm, r_arm;
+wire  [31:0] g_bar = g_arm ? g_snap : w_acc;
+wire  [31:0] r_bar = r_arm ? r_snap : w_acc;
+wire         g_bok = ($signed(w_tk - g_bar) >= 0);
+wire         r_bok = ($signed(w_tk - r_bar) >= 0);
+
+always_ff @(posedge aclk) begin
+    if (!aresetn) begin
+        w_acc <= '0;
+        w_tk  <= '0;
+        g_arm <= 1'b0;
+        r_arm <= 1'b0;
+    end else begin
+        w_acc <= w_acc + 32'(axi_udata.wvalid && axi_udata.wready);
+        w_tk  <= w_tk + 32'(w_hs);
+        if (s_get_valid && !g_arm) begin g_arm <= 1'b1; g_snap <= w_acc; end
+        if (g_push) g_arm <= 1'b0;
+        if (s_rdt_valid && !r_arm) begin r_arm <= 1'b1; r_snap <= w_acc; end
+        if (r_push) r_arm <= 1'b0;
+    end
+end
 
 always_comb begin
     pq_push = 1'b0;
-    pq_in   = '{store: 1'b0, get: 1'b0, route: pk_route, pid: pk_pid, dst_pid: pk_dst_pid,
+    pq_in   = '{rd: 1'b0, store: 1'b0, get: 1'b0, route: pk_route, pid: pk_pid, dst_pid: pk_dst_pid,
                 va: pk_va, beats: pk_beats, data: 64'd0};
     if (good_beat) begin
         if (pk_open && !cont) begin
@@ -469,21 +509,30 @@ always_comb begin
         pq_push = !pq_full;
     end else if (part_push) begin
         pq_push = 1'b1;
-        pq_in   = '{store: 1'b1, get: 1'b0, route: b_route, pid: b_pid, dst_pid: b_dst_pid,
+        pq_in   = '{rd: 1'b0, store: 1'b1, get: 1'b0, route: b_route, pid: b_pid, dst_pid: b_dst_pid,
                     va: b_base + VADDR_BITS'(b_off), beats: BEAT_W'(1), data: wb.strb};
     end else if (flush) begin
         pq_push = 1'b1;
     end
-    g_close = s_get_valid && !pq_push && !pq_full && pk_open && !w_in;
-    g_push  = s_get_valid && !pq_push && !pq_full && !pk_open;
+    g_close = s_get_valid && g_bok && !pq_push && !pq_full && pk_open && !w_in;
+    g_push  = s_get_valid && g_bok && !pq_push && !pq_full && !pk_open;
     if (g_close) pq_push = 1'b1;
     if (g_push) begin
         pq_push = 1'b1;
-        pq_in   = '{store: 1'b1, get: 1'b1, route: 1'b1, pid: s_get_pid, dst_pid: '0,
+        pq_in   = '{rd: 1'b0, store: 1'b1, get: 1'b1, route: 1'b1, pid: s_get_pid, dst_pid: '0,
                     va: s_get_ref, beats: '0, data: s_get_word};
+    end
+    r_close = s_rdt_valid && r_bok && !pq_push && !pq_full && pk_open && !w_in;
+    r_push  = s_rdt_valid && r_bok && !pq_push && !pq_full && !pk_open;
+    if (r_close) pq_push = 1'b1;
+    if (r_push) begin
+        pq_push = 1'b1;
+        pq_in   = '{rd: 1'b1, store: 1'b0, get: 1'b0, route: 1'b1, pid: '0, dst_pid: '0,
+                    va: '0, beats: '0, data: 64'd0};
     end
 end
 assign s_get_ready = g_push;
+assign s_rdt_ready = r_push;
 
 always_ff @(posedge aclk) begin
     if (!aresetn) begin
@@ -507,7 +556,7 @@ always_ff @(posedge aclk) begin
                 pk_next    <= b_off + LEN_BITS'(64);
                 pk_beats   <= BEAT_W'(1);
             end
-        end else if ((part_close && !pq_full) || flush || g_close) begin
+        end else if ((part_close && !pq_full) || flush || g_close || r_close) begin
             pk_open <= 1'b0;
         end
     end
@@ -576,8 +625,9 @@ xpm_fifo_axis #(
 // Send: request, then the rdma header (a get's whole message; a masked
 // write's line follows), then the payload. A local masked write: a request
 // and a beat per run (O_RUN, O_RBEAT), its line popped with the last run.
+// loom_rd's turn: O_RD until it is done (or the route drains).
 // ---------------------------------------------------------------------------
-typedef enum logic [2:0] { O_IDLE, O_REQ, O_HDR, O_DATA, O_RUN, O_RBEAT } ostate_t;
+typedef enum logic [2:0] { O_IDLE, O_REQ, O_HDR, O_DATA, O_RUN, O_RBEAT, O_RD } ostate_t;
 ostate_t ostate;
 pkt_t    o;
 logic [BEAT_W-1:0] o_left;
@@ -604,8 +654,10 @@ always_ff @(posedge aclk) begin
             o       <= pq_head;
             o_mask  <= pq_head.data;
             o_first <= 1'b1;
-            ostate  <= (pq_head.store && !pq_head.get && !pq_head.route) ? O_RUN : O_REQ;
+            ostate  <= pq_head.rd ? O_RD :
+                       (pq_head.store && !pq_head.get && !pq_head.route) ? O_RUN : O_REQ;
         end
+        O_RD: if (rd_done || drain) ostate <= O_IDLE;
         O_REQ: if ((wr_valid && wr_ready) || o_drop) begin
             o_left <= o.beats;
             ostate <= o.store ? O_HDR : O_DATA;
@@ -664,7 +716,8 @@ assign cnt_req_wait = wr_valid && !wr_ready && o.route;
 logic [31:0] stuck_cyc;
 wire rdma_stuck = o.route && (((ostate == O_REQ) && !(wr_valid && wr_ready)) ||
                               ((ostate == O_HDR) && !m_net_tready) ||
-                              ((ostate == O_DATA) && df_tvalid && !m_net_tready));
+                              ((ostate == O_DATA) && df_tvalid && !m_net_tready) ||
+                              ((ostate == O_RD) && rd_netwait));
 always_ff @(posedge aclk) begin
     if (!aresetn) begin
         stuck_cyc <= '0;
@@ -675,6 +728,7 @@ always_ff @(posedge aclk) begin
     end
 end
 assign win_drain = drain;
+assign rd_turn   = (ostate == O_RD) && !drain;
 assign cnt_drain = o_drop && (((ostate == O_DATA) && o_beat && o_last) || ((ostate == O_HDR) && o.get));
 
 // The header of a message for the far switch: lane 0 {zero, len, op}; a

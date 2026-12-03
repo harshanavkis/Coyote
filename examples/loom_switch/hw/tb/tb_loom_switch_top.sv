@@ -43,7 +43,10 @@ import lynxTypes::*;
  * behind the same requester's earlier write, at both switches. Exact bytes
  * in depth (T48-T52): every mask shape on both routes, export bounds, every
  * load size at every lane and the burst kinds, the realigner with reads the
- * shell splits anywhere, narrow loads in flight.
+ * shell splits anywhere, narrow loads in flight. Order under load
+ * (T53-T55): answers behind the device's writes with W ahead of AW and
+ * random acks; gets behind every earlier landing with late, jittered
+ * completions; R behind 0-3 packets and a masked write.
  */
 module tb_loom_switch_top;
 
@@ -172,15 +175,16 @@ always @(posedge aclk) begin
     axis_rreq_send[0].tready <= bp ? ($urandom_range(0, 2) != 0) : 1'b1;
 end
 
-// Acks: one per rdma request, some cycles later, while acks_on. While
-// lcmp_on (T25) also one local completion per landing write (dest 1)
-bit lcmp_on = 0;
-int lcmp_owed = 0;
-// T44, T46: the shell's completion of a landing write (dest 1) with last = 1,
-// lcmp_dly cycles after it was posted (0: none). Every landing write is
-// logged (wr1_post: the cycle it was posted; wr1_cmp: completed, -1 not),
-// and so are the host reads (rd_t) and the R beats (r_t), on the same clock.
-int     lcmp_dly = 0;
+// Acks: one per rdma request, some cycles later, while acks_on. The shell's
+// completion of a landing write (dest 1) that asks for one (last = 1),
+// lcmp_dly cycles after it was posted, in order (LCMP_DEF; T44 and T46 make
+// them late). Every landing write is logged (wr1_post: the cycle it was
+// posted; wr1_cmp: completed, -1 not), and so are the host reads (rd_t) and
+// the R beats (r_t), on the same clock.
+localparam int LCMP_DEF = 16;
+int     lcmp_dly = LCMP_DEF;
+int     lcmp_jit = 0;          // T54: up to this many cycles more, still in order
+longint lc_last = 0;
 longint lc_cyc = 0;
 longint wr1_post [$], wr1_cmp [$], lc_due [$], rd_t [$], r_t [$];
 int     lc_idx [$];
@@ -191,21 +195,20 @@ always @(posedge aclk) begin
     if (aresetn && sq_wr.valid && sq_wr.ready && sq_wr.data.strm == STRM_HOST && sq_wr.data.dest == 1) begin
         wr1_post.push_back(lc_cyc); wr1_cmp.push_back(-1);
         if (lcmp_dly > 0 && sq_wr.data.last) begin
-            lc_due.push_back(lc_cyc + lcmp_dly); lc_idx.push_back(wr1_post.size() - 1);
+            longint due;
+            due = lc_cyc + lcmp_dly + ((lcmp_jit > 0) ? longint'($urandom_range(lcmp_jit, 0)) : 0);
+            if (due < lc_last) due = lc_last;
+            lc_last = due;
+            lc_due.push_back(due); lc_idx.push_back(wr1_post.size() - 1);
         end
     end
     if (aresetn && sq_rd.valid && sq_rd.ready) rd_t.push_back(lc_cyc);
     if (aresetn && axi_udata.rvalid && axi_udata.rready) r_t.push_back(lc_cyc);
     if (sq_wr.valid && sq_wr.ready && sq_wr.data.strm == STRM_RDMA) acks_owed++;
-    if (lcmp_on && sq_wr.valid && sq_wr.ready && sq_wr.data.strm == STRM_HOST && sq_wr.data.dest == 1) lcmp_owed++;
     if (acks_on && acks_owed > 0 && $urandom_range(0, 3) == 0) begin
         cq_wr.valid       <= 1'b1;
         cq_wr.data.remote <= 1'b1;
         acks_owed--;
-    end else if (lcmp_owed > 0 && $urandom_range(0, 3) == 0) begin
-        cq_wr.valid     <= 1'b1;
-        cq_wr.data.dest <= 1;
-        lcmp_owed--;
     end else if (lc_due.size() != 0 && lc_due[0] <= lc_cyc) begin
         cq_wr.valid     <= 1'b1;
         cq_wr.data.dest <= 1;
@@ -327,6 +330,7 @@ initial begin
                 end
                 fa = fe;
             end
+            rdl_t.push_back(lc_cyc);
             void'(rdq.pop_front());
         end
     end
@@ -421,6 +425,8 @@ endtask
 
 semaphore uwin_lock = new(1);
 int uwin_id = 0;
+longint wt [longint];      // T53: the cycle each uwin line's W beat was handed over (uwr)
+longint rdl_t [$];         // T53: the cycle each host read's last beat was handed over
 task automatic uwr(input longint uaddr, input int beats, input logic [63:0] strb = '1);
     uwin_lock.get();
     @(negedge aclk);
@@ -433,6 +439,7 @@ task automatic uwr(input longint uaddr, input int beats, input logic [63:0] strb
         axi_udata.wdata = pat(uaddr + 64*j); axi_udata.wstrb = strb;
         axi_udata.wlast = (j == beats - 1); axi_udata.wvalid = 1;
         do @(posedge aclk); while (!axi_udata.wready);
+        wt[uaddr + 64*j] = lc_cyc;
         @(negedge aclk);
     end
     axi_udata.wvalid = 0;
@@ -569,9 +576,12 @@ task automatic rx_bulk(input int idx, input longint off, input int len);
 endtask
 
 // The landing of rx_bulk(idx, off, len) into an export at base, pid: one
-// write per packet, contiguous, last = 0; the payload in order, no tlast
+// write per packet, contiguous; the payload in order. A write asks for its
+// completion (last = 1, tlast on its last beat) unless the next packet was
+// already announced (DESIGN.md 3.3); the transfer's last one always does.
 task automatic exp_bulk(input string name, input logic [47:0] base, input longint off, input int len, input int pid);
     int at = 0;
+    bit tl [$];          // tlast expected per beat
     while (at < len) begin
         int plen = (len - at > PMTU_BYTES) ? PMTU_BYTES : len - at;
         req_t r;
@@ -579,15 +589,16 @@ task automatic exp_bulk(input string name, input logic [47:0] base, input longin
         if (wr_rx.size() == 0) return;
         r = wr_rx.pop_front();
         `CHECK(r.opcode == LOCAL_WRITE && r.strm == STRM_HOST && r.dest == 1 && r.pid == pid &&
-               r.vaddr == base + 48'(off + at) && r.len == LEN_BITS'(plen) && !r.last,
+               r.vaddr == base + 48'(off + at) && r.len == LEN_BITS'(plen) && (r.last || at + plen < len),
                $sformatf("%s: write at %0d: va %h len %0d last %0d pid %0d", name, at, r.vaddr, r.len, r.last, r.pid))
+        for (int j = 0; j < plen / 64; j++) tl.push_back(r.last && (j == plen / 64 - 1));
         at += plen;
     end
     `CHECK(wr_rx.size() == 0, $sformatf("%s: %0d extra writes", name, wr_rx.size()))
     `CHECK(h1_d.size() == len / 64, $sformatf("%s: %0d beats landed, want %0d", name, h1_d.size(), len / 64))
     foreach (h1_d[j]) begin
         `CHECK(h1_d[j] == pat(64'(j)), $sformatf("%s: beat %0d", name, j))
-        `CHECK(!h1_l[j], $sformatf("%s: tlast at beat %0d", name, j))
+        `CHECK(j < tl.size() && h1_l[j] == tl[j], $sformatf("%s: tlast %0d at beat %0d", name, h1_l[j], j))
     end
 endtask
 
@@ -682,6 +693,7 @@ task automatic uwr_s(input longint uaddr, input int beats, input logic [63:0] fs
                 axi_udata.wdata = d; axi_udata.wstrb = st;
                 axi_udata.wlast = (j == beats - 1); axi_udata.wvalid = 1;
                 do @(posedge aclk); while (!axi_udata.wready);
+                wt[uaddr + 64*j] = lc_cyc;
                 @(negedge aclk);
             end
             axi_udata.wvalid = 0;
@@ -1165,7 +1177,7 @@ initial begin
             foreach (wr_rx[i]) begin
                 int plen = (i == 4) ? 44*64 : 4096;
                 `CHECK(wr_rx[i].vaddr == X2 + 48'h20000 + 48'(off) && wr_rx[i].len == plen &&
-                       wr_rx[i].pid == 9 && !wr_rx[i].last,
+                       wr_rx[i].pid == 9 && (wr_rx[i].last || i < 4),
                        $sformatf("T10: landing %0d va %h len %0d pid %0d last %0d", i, wr_rx[i].vaddr, wr_rx[i].len, wr_rx[i].pid, wr_rx[i].last))
                 off += plen;
             end
@@ -1663,7 +1675,7 @@ initial begin
     //     clears the counts ---
     begin
         logic [63:0] v, n [9], s [9];
-        bp = 0; acks_on = 1; lcmp_on = 1;
+        bp = 0; acks_on = 1;
         clear(); quiesce();
         csr_wr(224, 64'd1);
         lat_clear(); lat_on = 1;
@@ -1714,7 +1726,6 @@ initial begin
         `CHECK(v == 0, $sformatf("T25: count after the second arm %0d", v))
         csr_rd(227, v);
         `CHECK(v > 0 && v < 100, $sformatf("T25: ST_NOW %0d after the second arm", v))
-        lcmp_on = 0;
         clear();
     end
     $display("ok   T25 stamps");
@@ -2308,7 +2319,7 @@ initial begin
         `CHECK(r_t.size() == 1 && wr1_post.size() > i_d && ok,
                $sformatf("T44: R at cycle %0d; the data's write, posted at %0d, completed at %0d", (r_t.size() != 0) ? r_t[0] : -1,
                          (wr1_post.size() > i_d) ? wr1_post[i_d] : -1, (wr1_post.size() > i_d) ? wr1_cmp[i_d] : -1))
-        lcmp_dly = 0;
+        lcmp_dly = LCMP_DEF;
         clear();
     end
     $display("%s T44 (C3) R does not pass the host writes of data that arrived before the answer", (errors == e0) ? "ok  " : "FAIL");
@@ -2354,7 +2365,7 @@ initial begin
                $sformatf("T46: the read was issued at cycle %0d; the store's write, posted at %0d, completed at %0d",
                          (rd_t.size() != 0) ? rd_t[0] : -1, (wr1_post.size() > i_s) ? wr1_post[i_s] : -1,
                          (wr1_post.size() > i_s) ? wr1_cmp[i_s] : -1))
-        lcmp_dly = 0;
+        lcmp_dly = LCMP_DEF;
         clear();
     end
     $display("%s T46 (C4) a get waits for the same requester's earlier store", (errors == e0) ? "ok  " : "FAIL");
@@ -2560,6 +2571,134 @@ initial begin
     end
     $display("%s T52 32 narrow loads in flight", (errors == e0) ? "ok  " : "FAIL");
 
+    // --- T53 (C3 under load), at the device's switch: the device writes 32
+    //     bursts of 4 lines into window 2, every other one with its W beats
+    //     0-40 cycles before its AW, while 8 gets arrive at random times, the
+    //     ack window at 4, acks and the send stream random. No answer may go
+    //     out after a packet whose beats were all handed over before the
+    //     answer's read data came in (times the bench saw) ---
+    e0 = errors;
+    begin
+        int viol = 0, n_ans = 0, ji = 0;
+        clear(); wt.delete(); rdl_t.delete();
+        csr_wr(66, 64'd4);
+        bp = 1;
+        $assertoff(0, tb_loom_switch_top.sq_wr);
+        fork
+            for (int k = 0; k < 32; k++)
+                if (k % 2) uwr_s(U2 + 64'h5_0000 + 256*k, 4, '1, '1, $urandom_range(40, 0));
+                else       uwr(U2 + 64'h5_0000 + 256*k, 4);
+            for (int k = 0; k < 8; k++) begin
+                repeat ($urandom_range(150, 20)) @(posedge aclk);
+                rx_get(7, 64'h2_0000 + 64'h1000 * k, gword(512, {8'd2, 40'(64'h6_0000 + 64'h1000 * k)}));
+            end
+        join
+        quiesce();
+        bp = 0;
+        repeat (50) @(posedge aclk);
+        $asserton(0, tb_loom_switch_top.sq_wr);
+        // each answer (its job's data in at rdl_t[ji]) against every packet after it
+        foreach (net_req[p]) if (net_req[p].rd && net_req[p].va != {8'hFF, 40'd0}) begin
+            n_ans++;
+            for (int q = p + 1; q < net_req.size(); q++) if (!net_req[q].rd) begin
+                longint last_w = 0;
+                for (int b = 0; b < net_req[q].beats; b++) begin
+                    longint ua;
+                    ua = U2 + longint'(net_req[q].va - B2) + 64*b;
+                    if (wt.exists(ua) && wt[ua] > last_w) last_w = wt[ua];
+                end
+                if (ji < rdl_t.size() && last_w + 1 < rdl_t[ji]) viol++;
+            end
+            ji++;
+        end
+        `CHECK(n_ans == 8 && rdl_t.size() == 8 && viol == 0,
+               $sformatf("T53: %0d answers (%0d reads); %0d packets taken before an answer's data went out after it", n_ans, rdl_t.size(), viol))
+        csr_wr(66, 64'd16);
+        clear();
+    end
+    $display("%s T53 (C3) under load: answers never pass writes taken before their data", (errors == e0) ? "ok  " : "FAIL");
+
+    // --- T54 (C4 under load), at the far switch: 60 messages in a random
+    //     order - bulk packets (1-3), 8 B stores, masked writes, gets - with
+    //     the shell's completions late and jittered (in order), without and
+    //     with backpressure. Each get's host read comes after the completion
+    //     of the last write landed before it ---
+    e0 = errors;
+    for (int pass = 0; pass < 2; pass++) begin
+        int nw, viol, gets;
+        int gw [$];            // per get: the landing writes before it
+        gw.delete();           // static in this block: one per pass
+        clear();
+        lcmp_dly = 40; lcmp_jit = 160;
+        bp = pass;
+        $assertoff(0, tb_loom_switch_top.sq_wr);
+        nw = wr1_post.size(); viol = 0; gets = 0;
+        for (int k = 0; k < 60; k++) begin
+            int r;
+            r = $urandom_range(3, 0);
+            case (r)
+                0: begin int n; n = $urandom_range(3, 1); rx_bulk(7, 64'h4_0000 + 64'h4000 * k, 4096 * n); nw += n; end
+                1: begin rx_inline(7, 64'h8_0000 + 8 * k, 64'(k)); nw += 1; end
+                2: begin
+                    logic [63:0] m;
+                    m = {$urandom, $urandom} | 64'h1;
+                    rx_masked(7, 64'h9_0000 + 64 * k, m, pat(64'(k))); nw += nruns(m);
+                end
+                default: begin rx_get(7, 64'hA_0000 + 64 * k, gword(64, {8'd2, 40'(64'h7_0000 + 64 * k)})); gw.push_back(nw); gets++; end
+            endcase
+        end
+        quiesce();
+        repeat (500) @(posedge aclk);
+        bp = 0;
+        $asserton(0, tb_loom_switch_top.sq_wr);
+        `CHECK(rd_t.size() == gets && wr1_post.size() == nw, $sformatf("T54 pass %0d: %0d reads for %0d gets, %0d writes for %0d",
+                                                                         pass, rd_t.size(), gets, wr1_post.size(), nw))
+        foreach (gw[k]) if (k < rd_t.size() && gw[k] > 0 && gw[k] <= wr1_post.size())
+            if (wr1_cmp[gw[k] - 1] < 0 || rd_t[k] < wr1_cmp[gw[k] - 1]) viol++;
+        `CHECK(viol == 0, $sformatf("T54 pass %0d: %0d of %0d gets read before the last earlier write completed", pass, viol, gets))
+        lcmp_dly = LCMP_DEF; lcmp_jit = 0;
+        clear();
+    end
+    $display("%s T54 (C4) under load: a get's read waits for every earlier write", (errors == e0) ? "ok  " : "FAIL");
+
+    // --- T55 (C3): T44 with 0-3 data packets and a masked write before the
+    //     answer: R comes after the last of their writes completes ---
+    e0 = errors;
+    for (int npk = 0; npk < 5; npk++) begin
+        logic [AXI_DATA_BITS-1:0] gb [$], ab [$];
+        logic [47:0] ava;
+        int alen, i_d, k, nwr;
+        gb.delete(); ab.delete();          // static in this block: one per iteration
+        clear();
+        uread(U3 + 64'h500 + 64 * npk, 0, 6, 1, 5);
+        quiesce();
+        k = 0;
+        foreach (net_req[i]) begin
+            if (net_req[i].va == {8'hFF, 40'd0} && n_d[k][7:0] == 8'd3) gb.push_back(n_d[k]);
+            k += net_req[i].beats;
+        end
+        clear_net();
+        rx_lock.get(); rx_packet(64, gb, {8'hFF, 40'd0}); rx_lock.put();
+        quiesce();
+        ava = net_req[0].va; alen = net_req[0].len;
+        foreach (n_d[i]) ab.push_back(n_d[i]);
+        clear_net();
+        lcmp_dly = 300;
+        i_d = wr1_post.size();
+        if (npk < 4) begin rx_bulk(2, 64'h1_0000, 4096 * npk); nwr = npk; end
+        else begin rx_masked(2, 64'h2_0000, 64'h0F0F, pat(64'h5)); nwr = 2; end
+        rx_lock.get(); rx_packet(alen, ab, ava); rx_lock.put();
+        quiesce();
+        repeat (400) @(posedge aclk);
+        `CHECK(r_t.size() == 1 && wr1_post.size() == i_d + nwr &&
+               (nwr == 0 || (wr1_cmp[i_d + nwr - 1] >= 0 && r_t[0] >= wr1_cmp[i_d + nwr - 1])),
+               $sformatf("T55 (%0d writes before): R at %0d, the last write completed at %0d", nwr,
+                         (r_t.size() != 0) ? r_t[0] : -1, (nwr > 0 && wr1_post.size() >= i_d + nwr) ? wr1_cmp[i_d + nwr - 1] : -1))
+        lcmp_dly = LCMP_DEF;
+        clear();
+    end
+    $display("%s T55 (C3) R waits for every write landed before the answer", (errors == e0) ? "ok  " : "FAIL");
+
     if (errors == 0) $display("TB PASS (tb_loom_switch_top)");
     else             $display("TB FAIL (tb_loom_switch_top): %0d errors", errors);
     $finish;
@@ -2568,6 +2707,18 @@ end
 initial begin
     #10ms;
     $display("TB FAIL (tb_loom_switch_top): timeout");
+    $display("  ingress: ostate %0d pq_empty %0d pk_open %0d get v %0d bok %0d (acc %0d taken %0d snap %0d arm %0d) rdt v %0d bok %0d",
+             inst_dut.inst_loom_ingress.ostate, inst_dut.inst_loom_ingress.pq_empty, inst_dut.inst_loom_ingress.pk_open,
+             inst_dut.get_valid, inst_dut.inst_loom_ingress.g_bok, inst_dut.inst_loom_ingress.w_acc,
+             inst_dut.inst_loom_ingress.w_tk, inst_dut.inst_loom_ingress.g_snap, inst_dut.inst_loom_ingress.g_arm,
+             inst_dut.rdt_valid, inst_dut.inst_loom_ingress.r_bok);
+    $display("  loom_rx: dstate %0d rel %0d..%0d h_post %0d h_done %0d; loom_rd st %0d; loom_read ast %0d busy %0d",
+             inst_dut.inst_loom_rx.dstate, inst_dut.inst_loom_rx.rel_rp, inst_dut.inst_loom_rx.rel_wp,
+             inst_dut.inst_loom_rx.h_post, inst_dut.inst_loom_rx.h_done, inst_dut.inst_loom_rd.st,
+             inst_dut.inst_loom_read.ast, inst_dut.inst_loom_read.busy);
+    $display("  rel head: job %0d tgt %0d slot %0d err %0d; rel_ok %0d job_ready %0d",
+             inst_dut.inst_loom_rx.rel_head.job, inst_dut.inst_loom_rx.rel_head.tgt, inst_dut.inst_loom_rx.rel_head.slot,
+             inst_dut.inst_loom_rx.rel_head.err, inst_dut.inst_loom_rx.rel_ok, inst_dut.job_ready);
     $finish;
 end
 
