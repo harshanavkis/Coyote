@@ -206,15 +206,25 @@ void unmap_bars(struct bus_driver_data *bd_data, struct pci_dev *pdev) {
     }
 }
 
-void wait_until_busy_cleared(struct bus_driver_data *bd_data) {
-    int busy;
+// LOOM LOCAL CHANGE (2026-12-03): bounded wait (was an endless loop that left insmod in D state, see pci_qdma.h)
+#define QDMA_CTX_TIMEOUT_MS 100
+
+int wait_until_busy_cleared(struct bus_driver_data *bd_data) {
+    const unsigned long deadline = jiffies + msecs_to_jiffies(QDMA_CTX_TIMEOUT_MS);
+    uint32_t reg;
     do {
         usleep_range(DMA_MIN_SLEEP_CMD, DMA_MIN_SLEEP_CMD);
-        busy = ioread32(bd_data->bar[BAR_DMA_CONFIG] + QDMA_CTX_CMD_REG) & 0x1;
-    } while (busy);
+        reg = ioread32(bd_data->bar[BAR_DMA_CONFIG] + QDMA_CTX_CMD_REG);
+        if (!(reg & 0x1))
+            return 0;
+    } while (time_before(jiffies, deadline));
+    pr_err("QDMA context command still busy after %d ms (CTX_CMD 0x%08x%s); "
+           "warm-reboot the host with this image on the card\n",
+           QDMA_CTX_TIMEOUT_MS, reg, reg == 0xffffffff ? ": the card does not answer" : "");
+    return -ETIMEDOUT;
 }
 
-void clear_ctx_reg(struct bus_driver_data *bd_data, int32_t qid, int32_t sel) {
+int clear_ctx_reg(struct bus_driver_data *bd_data, int32_t qid, int32_t sel) {
     // Issue clear operation
     int32_t reg_val = QDMA_CTX_BUSY_VAL_DEAULT |
                       ((sel & QDMA_CTX_SEL_MASK) << QDMA_CTX_SEL_SHIFT) |
@@ -222,10 +232,10 @@ void clear_ctx_reg(struct bus_driver_data *bd_data, int32_t qid, int32_t sel) {
                       ((qid & QDMA_CTX_QID_MASK) << QDMA_CTX_QID_SHIFT);
     iowrite32(reg_val, bd_data->bar[BAR_DMA_CONFIG] + QDMA_CTX_CMD_REG);
     wmb();
-    wait_until_busy_cleared(bd_data);
+    return wait_until_busy_cleared(bd_data);
 }
 
-void invalidate_ctx_reg(struct bus_driver_data *bd_data, int32_t qid, int32_t sel) {
+int invalidate_ctx_reg(struct bus_driver_data *bd_data, int32_t qid, int32_t sel) {
     // Issue invalidate operation
     int32_t reg_val = QDMA_CTX_BUSY_VAL_DEAULT |
                       ((sel & QDMA_CTX_SEL_MASK) << QDMA_CTX_SEL_SHIFT) |
@@ -233,7 +243,7 @@ void invalidate_ctx_reg(struct bus_driver_data *bd_data, int32_t qid, int32_t se
                       ((qid & QDMA_CTX_QID_MASK) << QDMA_CTX_QID_SHIFT);
     iowrite32(reg_val, bd_data->bar[BAR_DMA_CONFIG] + QDMA_CTX_CMD_REG);
     wmb();
-    wait_until_busy_cleared(bd_data);
+    return wait_until_busy_cleared(bd_data);
 }
 
 int enable_queue(struct bus_driver_data *bd_data, int32_t qid, bool c2h, bool is_mm, uint32_t mm_chn) {
@@ -270,12 +280,10 @@ int enable_queue(struct bus_driver_data *bd_data, int32_t qid, bool c2h, bool is
     
     // Clear any previous contexts
     dbg_info("clearing SW, HW, credit contexts for qid %d", qid);
-    clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_SW_C2H);
-    clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_SW_H2C);
-    clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_HW_C2H);
-    clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_HW_H2C);
-    clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_CR_C2H);
-    clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_CR_H2C);
+    if (clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_SW_C2H) || clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_SW_H2C) ||
+        clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_HW_C2H) || clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_HW_H2C) ||
+        clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_CR_C2H) || clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_DEC_CR_H2C))
+        goto fail;
 
     // Initialize the register mask to all 1s, as specified in the docs
     for (int i = 0; i < QDMA_CTX_N_DATA_REGS; i++) {
@@ -331,7 +339,7 @@ int enable_queue(struct bus_driver_data *bd_data, int32_t qid, bool c2h, bool is
     }
     iowrite32(reg_val, bd_data->bar[BAR_DMA_CONFIG] + QDMA_CTX_CMD_REG);
     wmb();
-    wait_until_busy_cleared(bd_data);
+    if (wait_until_busy_cleared(bd_data)) { goto fail; }
 
     // Read the hardware register (idl_stp_b, Table 7 in spec) to check the queue is enabled
     // Fist, issue read command
@@ -348,8 +356,8 @@ int enable_queue(struct bus_driver_data *bd_data, int32_t qid, bool c2h, bool is
     }
     iowrite32(reg_val, bd_data->bar[BAR_DMA_CONFIG] + QDMA_CTX_CMD_REG);
     wmb();
-    wait_until_busy_cleared(bd_data);
-    
+    if (wait_until_busy_cleared(bd_data)) { goto fail; }
+
     // Then, read bit 41, corresponding to idl_stp_b
     reg_val = ioread32(bd_data->bar[BAR_DMA_CONFIG] + QDMA_CTX_DATA_REG_START + 4);
     int32_t idl_stp_b = (reg_val >> 9) & 0x1;
@@ -362,8 +370,8 @@ int enable_queue(struct bus_driver_data *bd_data, int32_t qid, bool c2h, bool is
     
     // Clear prefetch and completion contexts, as per QDMA specification from PG347 (v3.4), p301
     dbg_info("clearing prefetch and completion contexts for qid %d", qid);
-    clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_PFTCH);
-    clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_WRB);
+    if (clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_PFTCH) || clear_ctx_reg(bd_data, qid, QDMA_CTXT_SELC_WRB))
+        goto fail;
 
     // Set up prefetch context for C2H streams in simple bypass mode, per Table 128 in QDMA specification from PG347 (v3.4) 
     if (c2h) {
@@ -383,8 +391,8 @@ int enable_queue(struct bus_driver_data *bd_data, int32_t qid, bool c2h, bool is
    
         iowrite32(reg_val, bd_data->bar[BAR_DMA_CONFIG] + QDMA_CTX_CMD_REG);
         wmb();
-        wait_until_busy_cleared(bd_data);
-        
+        if (wait_until_busy_cleared(bd_data)) { goto fail; }
+
         // Verify prefetch contex is indeed set to valid; first issue read command
         reg_val = QDMA_CTX_BUSY_VAL_DEAULT |
             ((QDMA_CTXT_SELC_PFTCH & QDMA_CTX_SEL_MASK) << QDMA_CTX_SEL_SHIFT) |
@@ -469,7 +477,7 @@ int enable_queue(struct bus_driver_data *bd_data, int32_t qid, bool c2h, bool is
    
     iowrite32(reg_val, bd_data->bar[BAR_DMA_CONFIG] + QDMA_CTX_CMD_REG);
     wmb();
-    wait_until_busy_cleared(bd_data);
+    if (wait_until_busy_cleared(bd_data)) { goto fail; }
     dbg_info("enabled completion context for qid %d", qid);
 
     // Set-up complete, add to array of queues
@@ -942,6 +950,10 @@ err_read_shell_cnfg:
     // iowrite32(0, bd_data->bar[BAR_DMA_CONFIG] + QDMA_C2H_MM_CTRL_REG);
 
 err_queues:
+    // LOOM LOCAL CHANGE (2026-12-03): this path is reachable now (bounded QDMA context waits): unmap the config
+    // regions, and do not kfree() the devm_kzalloc'ed bd_data (devres frees it when the probe fails: double free)
+    if (bd_data->shell_cnfg) { iounmap(bd_data->shell_cnfg); bd_data->shell_cnfg = NULL; }
+    if (bd_data->stat_cnfg) { iounmap(bd_data->stat_cnfg); bd_data->stat_cnfg = NULL; }
 err_mask:
     unmap_bars(bd_data, pdev);
 err_map:
@@ -951,7 +963,7 @@ err_regions:
 err_irq_en:
     if (!bd_data->regions_in_use) { pci_disable_device(pdev); }
 err_enable:
-    kfree(bd_data);
+    dev_set_drvdata(&pdev->dev, NULL);
 err_alloc:
 end:
     dbg_info("probe returning %d\n", ret_val);

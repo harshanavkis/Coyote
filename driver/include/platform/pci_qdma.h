@@ -118,11 +118,16 @@ void unmap_bars(struct bus_driver_data *data, struct pci_dev *pdev);
 ////////////////////////////////////////////  
 
 /**
- * @brief Utility function, checks that queue context busy bit isn't set, meaning new values can be written to the regs
+ * @brief Utility function, waits until the queue context busy bit is clear, meaning new values can be written to the regs
+ *
+ * LOOM LOCAL CHANGE (2026-12-03): bounded by QDMA_CTX_TIMEOUT_MS. The unbounded loop left insmod in D state twice
+ * (amy, rose: first probe after the card got an image with another BAR layout while the host stayed up), which only a
+ * reboot clears; now the probe fails instead.
  *
  * @param data Pointer to the bus driver data structure, containing Coyote device information
+ * @return 0, or -ETIMEDOUT if the busy bit did not clear
  */
-void wait_until_busy_cleared(struct bus_driver_data *bd_data);
+int wait_until_busy_cleared(struct bus_driver_data *bd_data);
 
 /**
  * @brief Utility function, clears a given context of a queue
@@ -130,8 +135,9 @@ void wait_until_busy_cleared(struct bus_driver_data *bd_data);
  * @param data Pointer to the bus driver data structure, containing Coyote device information
  * @param qid Queue ID
  * @param sel The context to be cleared, options are listed in the QDMA specification from PG347 (v3.4), p301
+ * @return 0, or -ETIMEDOUT (wait_until_busy_cleared)
  */
-void clear_ctx_reg(struct bus_driver_data *bd_data, int32_t qid, int32_t sel);
+int clear_ctx_reg(struct bus_driver_data *bd_data, int32_t qid, int32_t sel);
 
 /**
  * @brief Utility function, invalidates a given context of a queue
@@ -139,8 +145,9 @@ void clear_ctx_reg(struct bus_driver_data *bd_data, int32_t qid, int32_t sel);
  * @param data Pointer to the bus driver data structure, containing Coyote device information
  * @param qid Queue ID
  * @param sel The context to be invalidated, options are listed in the QDMA specification from PG347 (v3.4), p301
+ * @return 0, or -ETIMEDOUT (wait_until_busy_cleared)
  */
-void invalidate_ctx_reg(struct bus_driver_data *bd_data, int32_t qid, int32_t sel);
+int invalidate_ctx_reg(struct bus_driver_data *bd_data, int32_t qid, int32_t sel);
 
 /**
  * @brief Enables a single C2H or H2C queue

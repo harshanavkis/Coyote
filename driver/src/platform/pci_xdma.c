@@ -740,7 +740,8 @@ err_regions:
 err_irq_en:
     if (!bd_data->regions_in_use) { pci_disable_device(pdev); }
 err_enable:
-    kfree(bd_data);
+    // LOOM LOCAL CHANGE (2026-12-03): bd_data is devm_kzalloc'ed, devres frees it when the probe fails (kfree = double free)
+    dev_set_drvdata(&pdev->dev, NULL);
 err_alloc:
 end:
     dbg_info("probe returning %d\n", ret_val);
