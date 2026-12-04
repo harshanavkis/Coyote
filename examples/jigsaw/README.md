@@ -26,6 +26,8 @@ after.
 
 ## Files
 
+- `GPU_DRIVERS.md` - which paths of amdgpu, nouveau and NVIDIA's open kernel modules depend on the read ordering Loom
+  does not yet meet on hardware (2026-12-04).
 - `ptdma/` - copy of `loom_switch/ptdma`'s `ptdma_q` with `pair8`, and `ptq_bench` (local test, no Loom).
 - `sw/src/remote_ptdma.cpp` - both sides: `--dev` (rose) and `--drv <rose ip>` (amy), phases
   `regs,lat,order,bw,wr,rd`; `--selftest` (rose alone, no window); `--irq` (rose alone: PTDMA's MSI-X entry
