@@ -7,10 +7,12 @@
 #   env: QUICK=1    a smoke test: fewer iterations, regression steps 3 and B only
 #        ORD_AB=1   ORD_CTL A/B on the 1 MiB polled case: off / rose quiet 64 / amy delay 500 / both (DESIGN.md 27)
 #        DEV_EXTRA, AMY_EXTRA  passed to every PTDMA and VM run (e.g. DEV_EXTRA="--ord-quiet 64")
-#        SKIP="vm irq ..."     steps to leave out (regress ptdma order irq vm)
+#        SKIP="vm irq ..."     steps to leave out (regress ra ptdma order irq vm)
 #
 # The software is built first (build_sw.sh), the cards are set up once, and the run holds one hosthog claim.
 #   regress  the U280 regression (regress.sh, steps 3BGLPRCS), compared with the baseline
+#   ra       read-ahead start rule A/B: PTDMA window reads (regress step R, 100 copies a size, back to back) with
+#            the new rule and with RD_CTL[10] (--ra-drain, the old rule; images before 2026-12-04 ignore the bit)
 #   ptdma    PTDMA on rose driven from amy: register writes as 8 B pairs (r0-r4) and as 4 B stores (r0 r1 r3)
 #   order    1 MiB device -> host: completion by polling the head register (rw), by a device-written flag (ro)
 #   irq      rose alone: PTDMA's MSI-X entry pointed at our own address (jigsaw run_selftest.sh MODE=irq)
@@ -63,6 +65,19 @@ if ! skip regress; then
     grep -E '^-- ' $OUT/regress.log | sed -E 's/^-- /  /; s/ +/ /g' | cut -c1-200 | tee -a $S
     grep -E ' CHECK' $OUT/regress.log | grep -v 'to CHECK' | sed -E 's/ +/ /g; s/^/  CHECK /' | tee -a $S
     [ "$r" = "REGRESS DONE" ] || { setup && sum "  (cards set up again after the abort)"; }
+fi
+
+if ! skip ra; then
+    for rule in new old; do
+        echo "== $(date -u +%T) ra $rule"
+        (cd $C && env STEPS=R DMA_REPS=100 GB_EXTRA="$([ $rule = old ] && echo --ra-drain)" \
+             examples/loom_switch/regress.sh $OUT/ra_$rule) > $OUT/ra_$rule.log 2>&1
+        r=$(grep -m1 -oE 'REGRESS DONE|ABORT: [^(]*' $OUT/ra_$rule.log)
+        sum "ra_$rule    $([ "$r" = "REGRESS DONE" ] && echo PASS || echo "FAIL: $r") ($(grep -m1 -oE '(new|old \(RD_CTL\[10\]\)) start rule' $OUT/ra_$rule/ptdma_read.client.log))"
+        sed -nE 's/^ +(ok|FAIL) +(16384|65536) B: median +([0-9.]+) us, +([0-9.]+) GB\/s.*; us (min .*)/  \2 B: median \3 us \4 GB\/s, \5/p' \
+            $OUT/ra_$rule/ptdma_read.client.log | tee -a $S
+        [ "$r" = "REGRESS DONE" ] || { setup && sum "  (cards set up again after the abort)"; }
+    done
 fi
 
 NPT=0

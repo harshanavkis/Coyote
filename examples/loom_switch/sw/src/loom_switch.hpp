@@ -56,6 +56,8 @@ constexpr uint32_t RD_RA_DROP_PKT   = 204;  // ... by a packet landing here
 constexpr uint32_t RD_RA_DROP_WRITE = 205;  // ... by a write into the uwin
 constexpr uint64_t RD_CTL_RA_OFF    = 1ULL << 8;
 constexpr uint64_t RD_CTL_RA_EARLY  = 1ULL << 9;    // a stream starts on the second consecutive read (the first rule)
+constexpr uint64_t RD_CTL_RA_DRAIN  = 1ULL << 10;   // a new stream waits until the dropped one's blocks have all arrived
+                                                    // (the rule before 2026-12-04; images from then on)
 // RD_CTL [21:16] the most pages read-ahead fetches ahead, [29:24] the pages ahead at a stream's start (0 = defaults)
 inline uint64_t rd_ctl_ra(uint64_t rd_ctl, bool off, unsigned dmax, unsigned d0) {
     rd_ctl &= ~(RD_CTL_RA_OFF | (0x3FULL << 16) | (0x3FULL << 24));

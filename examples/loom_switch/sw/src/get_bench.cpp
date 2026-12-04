@@ -16,6 +16,7 @@
  * Client (the reader):
  *     get_bench --client <server_ip> [--port N] [--size BYTES] [--reps N] [--window P]
  *               [--bulk-max BYTES] [--ptq DEV [--ptq-user] [--dma-reps N] [--dma-gap US]] [--ra-off] [--ra-dmax N] [--ra-d0 N]
+ *               [--ra-drain]
  *   window 1 onto the server's export 1 (uwin 0 .. size), window 2 just past
  *   its end, then
  *     latency    one 8 B load, and one 32 B load, at a time, reps each:
@@ -46,6 +47,8 @@
  * host's ack window (TX_CTL: rdma packets unacked, 0 = no limit; 16 after
  * reset): the server's carries the answers, one packet per get. --ra-off
  * turns the client switch's read-ahead off for the run (RD_CTL bit 8),
+ * --ra-drain keeps the old start rule (RD_CTL[10]: a new stream waits until the
+ * last one's blocks have all arrived; images from 2026-12-04 start it at once),
  * --ra-dmax N lets it fetch at most N pages ahead (RD_CTL [21:16]), --ra-d0 N
  * the pages ahead when a stream starts (RD_CTL [29:24]; default 16, owner
  * 2026-10-27: 64 KiB reads 29% sooner than the switch's 4, 0 = the switch's).
@@ -151,17 +154,18 @@ int run_server(uint16_t port, uint64_t size, int window) {
 }
 
 int run_client(const std::string &ip, uint16_t port, uint64_t size, int reps, int window, uint64_t bulk_max,
-               const std::string &ptq_dev, bool ptq_user, int dma_reps, int dma_gap, bool ra_off, unsigned ra_dmax, unsigned ra_d0) {
+               const std::string &ptq_dev, bool ptq_user, int dma_reps, int dma_gap, bool ra_off, bool ra_drain, unsigned ra_dmax, unsigned ra_d0) {
     coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
     printf("client: QP exchange with %s on port %u ...\n", ip.c_str(), port);
     if (!t_qp.initRDMA(STAGING_SIZE, port, ip.c_str())) { printf("FAIL: initRDMA\n"); return 1; }
     if (window >= 0) csr_write(t_qp, TX_CTL, uint64_t(window));
     printf("client: ack window %lu packets\n", (unsigned long) csr_read(t_qp, TX_CTL));
     const uint64_t rd_ctl = csr_read(t_qp, RD_CTL);
-    csr_write(t_qp, RD_CTL, rd_ctl_ra(rd_ctl, ra_off, ra_dmax, ra_d0));
+    csr_write(t_qp, RD_CTL, (rd_ctl_ra(rd_ctl, ra_off, ra_dmax, ra_d0) & ~RD_CTL_RA_DRAIN) | (ra_drain ? RD_CTL_RA_DRAIN : 0));
     const uint64_t rc = csr_read(t_qp, RD_CTL);
-    printf("client: read-ahead %s, at most %lu pages ahead, %lu at a stream's start (0 = default)\n",
-           (rc & RD_CTL_RA_OFF) ? "off" : "on", (unsigned long) ((rc >> 16) & 0x3F), (unsigned long) ((rc >> 24) & 0x3F));
+    printf("client: read-ahead %s, at most %lu pages ahead, %lu at a stream's start (0 = default), %s start rule\n",
+           (rc & RD_CTL_RA_OFF) ? "off" : "on", (unsigned long) ((rc >> 16) & 0x3F), (unsigned long) ((rc >> 24) & 0x3F),
+           (rc & RD_CTL_RA_DRAIN) ? "old (RD_CTL[10])" : "new");
 
     // Window 1: the server's export 1; window 2: past its end
     program_window(t_qp, 1, true, t_qp.getCtid(), reinterpret_cast<const void *>(export_ref(SRC_EXPORT)), size, 0);
@@ -344,7 +348,7 @@ int main(int argc, char *argv[]) {
     int window = -1;
     uint64_t bulk_max = 1ULL << 20;
     std::string ptq_dev;
-    bool ptq_user = false, ra_off = false;
+    bool ptq_user = false, ra_off = false, ra_drain = false;
     int dma_reps = 0, dma_gap = 0;
     unsigned ra_dmax = 0, ra_d0 = 16;
     for (int i = 1; i < argc; i++) {
@@ -361,6 +365,7 @@ int main(int argc, char *argv[]) {
         else if (a == "--dma-reps" && i + 1 < argc) dma_reps = atoi(argv[++i]);
         else if (a == "--dma-gap" && i + 1 < argc) dma_gap = atoi(argv[++i]);
         else if (a == "--ra-off")                ra_off = true;
+        else if (a == "--ra-drain")              ra_drain = true;
         else if (a == "--ra-dmax" && i + 1 < argc) ra_dmax = unsigned(atoi(argv[++i]));
         else if (a == "--ra-d0" && i + 1 < argc) ra_d0 = unsigned(atoi(argv[++i]));
         else { fprintf(stderr, "usage: see the header of get_bench.cpp\n"); return 2; }
@@ -370,5 +375,5 @@ int main(int argc, char *argv[]) {
         return 2;
     }
     return server ? run_server(port, size, window)
-                  : run_client(ip, port, size, reps, window, bulk_max, ptq_dev, ptq_user, dma_reps, dma_gap, ra_off, ra_dmax, ra_d0);
+                  : run_client(ip, port, size, reps, window, bulk_max, ptq_dev, ptq_user, dma_reps, dma_gap, ra_off, ra_drain, ra_dmax, ra_d0);
 }
