@@ -15,7 +15,7 @@
  *
  * Client (the reader):
  *     get_bench --client <server_ip> [--port N] [--size BYTES] [--reps N] [--window P]
- *               [--bulk-max BYTES] [--ptq DEV [--ptq-user]] [--ra-off] [--ra-dmax N] [--ra-d0 N]
+ *               [--bulk-max BYTES] [--ptq DEV [--ptq-user] [--dma-reps N] [--dma-gap US]] [--ra-off] [--ra-dmax N] [--ra-d0 N]
  *   window 1 onto the server's export 1 (uwin 0 .. size), window 2 just past
  *   its end, then
  *     latency    one 8 B load, and one 32 B load, at a time, reps each:
@@ -32,7 +32,11 @@
  *                non-zero (the flag in the data, as an RDMA READ is polled), and to
  *                the engine's completion (its head register); the reads the switch
  *                saw per transfer, the cycles they waited for a slot, and the reads
- *                answered from read-ahead
+ *                answered from read-ahead; then the spread of the flag times (min,
+ *                p10, p90, max: the 64 KiB median has moved between ~15 and ~22 us
+ *                on one image). --dma-reps N: copies per size above 4 KiB (default
+ *                20 up to 1 MiB, 5 above); --dma-gap US: the engine idles US
+ *                microseconds before each copy (lets the last copy's read-ahead drain)
  *     error      a load from window 2: the server rejects the get, the load
  *                returns all ones
  *   Every load reads a different line and every byte is checked against the
@@ -114,6 +118,11 @@ uint64_t check(const char *d, uint64_t off, uint64_t len) {
 }
 
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
+// the q-quantile (0..1) of v, nearest rank
+double quantile(std::vector<double> v, double q) {
+    std::sort(v.begin(), v.end());
+    return v[std::min(v.size() - 1, size_t(q * double(v.size())))];
+}
 
 int run_server(uint16_t port, uint64_t size, int window) {
     coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");     // QP owner, CSR page
@@ -142,7 +151,7 @@ int run_server(uint16_t port, uint64_t size, int window) {
 }
 
 int run_client(const std::string &ip, uint16_t port, uint64_t size, int reps, int window, uint64_t bulk_max,
-               const std::string &ptq_dev, bool ptq_user, bool ra_off, unsigned ra_dmax, unsigned ra_d0) {
+               const std::string &ptq_dev, bool ptq_user, int dma_reps, int dma_gap, bool ra_off, unsigned ra_dmax, unsigned ra_d0) {
     coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
     printf("client: QP exchange with %s on port %u ...\n", ip.c_str(), port);
     if (!t_qp.initRDMA(STAGING_SIZE, port, ip.c_str())) { printf("FAIL: initRDMA\n"); return 1; }
@@ -238,7 +247,7 @@ int run_client(const std::string &ip, uint16_t port, uint64_t size, int reps, in
         printf("dma (%s %s reads window 1 into host memory, one transfer at a time):\n", ptq_dev.c_str(),
                ptq_user ? "(user mode)" : "(ioctl)");
         for (uint64_t len = 64; len <= dmax; len *= 4) {
-            const int n = len <= 4096 ? std::max(reps / 10, 3) : len <= (1ULL << 20) ? 20 : 5;
+            const int n = len <= 4096 ? std::max(reps / 10, 3) : dma_reps > 0 ? dma_reps : len <= (1ULL << 20) ? 20 : 5;
             std::vector<double> us, us_head;
             uint64_t bad = 0, timeouts = 0;
             const uint64_t g0 = csr_read(t_qp, RD_READS), l0 = csr_read(t_qp, RD_LINES), w0 = csr_read(t_qp, RD_SLOT_WAIT),
@@ -248,6 +257,8 @@ int run_client(const std::string &ip, uint16_t port, uint64_t size, int reps, in
                 const uint64_t off = pick(len);
                 memset(dst, 0, len);
                 _mm_mfence();
+                if (dma_gap > 0)
+                    for (const auto g0 = Clock::now(); Clock::now() - g0 < std::chrono::microseconds(dma_gap);) _mm_pause();
                 const auto t0 = Clock::now();
                 const uint64_t sq = q.copy(hu, off, hd, 0, len);
                 while (*flag == 0 && Clock::now() - t0 < std::chrono::seconds(5)) _mm_pause();
@@ -269,10 +280,11 @@ int run_client(const std::string &ip, uint16_t port, uint64_t size, int reps, in
             }
             const double m = median(us);
             printf("  %s %8lu B: median %9.2f us, %6.3f GB/s (head register %.2f us), %.1f reads per transfer (%.0f B each), "
-                   "%.0f cycles waiting for a slot, %.1f from read-ahead%s\n",
+                   "%.0f cycles waiting for a slot, %.1f from read-ahead%s; us min %.2f p10 %.2f p90 %.2f max %.2f (n %d)\n",
                    bad ? "FAIL" : "ok  ", (unsigned long) len, m, len / m / 1e3, median(us_head), double(g1 - g0) / n,
                    g1 > g0 ? 64.0 * double(l1 - l0) / double(g1 - g0) : 0.0, double(w1 - w0) / n, double(a1 - a0) / n,
-                   bad ? " (data wrong)" : "");
+                   bad ? " (data wrong)" : "", quantile(us, 0), quantile(us, 0.1), quantile(us, 0.9), quantile(us, 1),
+                   int(us.size()));
             if (bad) errors++;
         }
     }
@@ -333,6 +345,7 @@ int main(int argc, char *argv[]) {
     uint64_t bulk_max = 1ULL << 20;
     std::string ptq_dev;
     bool ptq_user = false, ra_off = false;
+    int dma_reps = 0, dma_gap = 0;
     unsigned ra_dmax = 0, ra_d0 = 16;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -345,6 +358,8 @@ int main(int argc, char *argv[]) {
         else if (a == "--bulk-max" && i + 1 < argc) bulk_max = strtoull(argv[++i], nullptr, 0);
         else if (a == "--ptq" && i + 1 < argc)   ptq_dev = argv[++i];
         else if (a == "--ptq-user")              ptq_user = true;
+        else if (a == "--dma-reps" && i + 1 < argc) dma_reps = atoi(argv[++i]);
+        else if (a == "--dma-gap" && i + 1 < argc) dma_gap = atoi(argv[++i]);
         else if (a == "--ra-off")                ra_off = true;
         else if (a == "--ra-dmax" && i + 1 < argc) ra_dmax = unsigned(atoi(argv[++i]));
         else if (a == "--ra-d0" && i + 1 < argc) ra_d0 = unsigned(atoi(argv[++i]));
@@ -355,5 +370,5 @@ int main(int argc, char *argv[]) {
         return 2;
     }
     return server ? run_server(port, size, window)
-                  : run_client(ip, port, size, reps, window, bulk_max, ptq_dev, ptq_user, ra_off, ra_dmax, ra_d0);
+                  : run_client(ip, port, size, reps, window, bulk_max, ptq_dev, ptq_user, dma_reps, dma_gap, ra_off, ra_dmax, ra_d0);
 }

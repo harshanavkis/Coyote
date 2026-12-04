@@ -55,7 +55,8 @@
 #   L. CPU-store latency host -> host (uwin_pingpong 0 / 64 / 4096 B, 4100 rounds, one-way p50)
 #   P. PTDMA puts host -> network -> peer host, acked (ce_remote --engine ptdma --ptq-user --ack; 4 KiB, 1 MiB, 16 MiB)
 #   R. PTDMA window reads: rose's engine reads amy's host memory through Loom (get_bench --ptq --ptq-user; 4 KiB
-#      latency, 64 KiB and 16 MiB rates, the flag in the data; reads answered from read-ahead)
+#      latency, 64 KiB and 16 MiB rates, the flag in the data; reads answered from read-ahead; the 64 KiB spread;
+#      DMA_REPS=N copies per size above 4 KiB, GB_EXTRA=<more get_bench client flags>)
 #   C. collectives at two ranks over PTDMA (ce_coll --engine ptdma --ptq-user --acked): --verify points + timed points
 #   S. stamps (stamp_rec, CSR 224-240, images from Coyote c9112aca on): every point once per round of a uwin_pingpong
 # Logs in OUTDIR, one per step; the summary goes to stdout. STEPS=15 (for
@@ -358,11 +359,11 @@ step "R. PTDMA window reads (get_bench --ptq, rose's engine reads amy's host mem
 nextport; p=$PORT; L=$OUT/ptdma_read
 on amy "cd $SW && sudo stdbuf -oL timeout 600 $NUMA ./get_bench --server --port $p" > $L.server.log 2>&1 & sp=$!
 sleep 4
-on rose "cd $SW && sudo stdbuf -oL timeout 580 $NUMA ./get_bench --client ${IP[amy]} --port $p --bulk-max 4096 --ptq $PTQ_DEV --ptq-user" > $L.client.log 2>&1
+on rose "cd $SW && sudo stdbuf -oL timeout 580 $NUMA ./get_bench --client ${IP[amy]} --port $p --bulk-max 4096 --ptq $PTQ_DEV --ptq-user ${DMA_REPS:+--dma-reps $DMA_REPS} ${GB_EXTRA:-}" > $L.client.log 2>&1
 wait $sp
 rd() { sed -nE "s/^ +(ok|FAIL) +$1 B: median +([0-9.]+) us, +([0-9.]+) GB\/s \(head register.*/\2 \3/p" $L.client.log; }   # the dma lines only
 echo "-- PTDMA reads: 4 KiB $(rd 4096 | cut -d' ' -f1) us, 64 KiB $(rd 65536 | cut -d' ' -f2) GB/s, 16 MiB $(rd 16777216 | cut -d' ' -f2) GB/s; $(grep -E '^client: reader' $L.client.log | grep -oE 'read-ahead reads [0-9]+, blocks [0-9]+, streams [0-9]+')"
-echo "   $(grep -oE 'GET BENCH (PASS|FAIL)' $L.client.log)"
+echo "   64 KiB flag times:$(sed -nE 's/^ +(ok|FAIL) +65536 B: median.*; us (min .*)/ \2/p' $L.client.log) | $(grep -oE 'GET BENCH (PASS|FAIL)' $L.client.log)"
 metric ptdma_read_4096_us "$(rd 4096 | cut -d' ' -f1)" 10
 metric ptdma_read_65536 "$(rd 65536 | cut -d' ' -f2)" 10
 metric ptdma_read_16777216 "$(rd 16777216 | cut -d' ' -f2)" 5
