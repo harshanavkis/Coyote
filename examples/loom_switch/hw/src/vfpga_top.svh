@@ -14,7 +14,7 @@
  * credits and FIFO in the shell for each. They share sq_wr, loom_rx first,
  * as in examples/loom (see its vfpga_top.svh for why, and for the arbiter's
  * known defect 2, which carries over). The rdma route is one transmit order
- * (examples/jigsaw/DESIGN.md 3.2): the ingress's queue, in which loom_rd's
+ * (jigsaw/DESIGN.md 3.2): the ingress's queue, in which loom_rd's
  * answers take turns (rd_turn).
  *
  * Reads: whatever reads the uwin (a CPU load, a copy engine's DMA read)

@@ -36,7 +36,7 @@ import lynxTypes::*;
  * wrapping, pages wanted after a drop, the ramp's bounds, no stream while old
  * blocks are out, read-ahead switched off mid-stream, the default start rule
  * (T37), no quiet time after a drop by a read (T38); T34 reads in flight
- * across the slot pointers' wrap. PCIe's rules (examples/jigsaw/DESIGN.md,
+ * across the slot pointers' wrap. PCIe's rules (jigsaw/DESIGN.md,
  * T40-T47, written to fail on the build before the transaction layer):
  * exact bytes for stores, unaligned DMA, loads and MSI messages; a read's
  * answer behind the device's earlier writes, at both switches; a read
@@ -2188,7 +2188,7 @@ initial begin
     $display("ok   T39 DRAIN_CTL: reset 10 ms, writable, at the ingress; nothing drained");
 
     // =====================================================================
-    // T40-T47: PCIe's rules (examples/jigsaw/DESIGN.md section 1, C1-C5).
+    // T40-T47: PCIe's rules (jigsaw/DESIGN.md section 1, C1-C5).
     // Each case drives, in a fixed order, the events a PCIe driver relies on
     // and checks the outcome. They reproduce the problems: on the build of
     // 2026-12-03 every one of them fails.
@@ -2699,7 +2699,7 @@ initial begin
     end
     $display("%s T55 (C3) R waits for every write landed before the answer", (errors == e0) ? "ok  " : "FAIL");
 
-    // --- T56 (examples/jigsaw DESIGN.md U4): a PCIe core can hold a device's posted writes behind this switch's
+    // --- T56 (jigsaw/DESIGN.md U4): a PCIe core can hold a device's posted writes behind this switch's
     //     backpressure while the device's read completion reaches loom_rd on another path; the turn barrier covers
     //     only W beats the bus has handed over. 32 bursts of 4 KiB back up on the bus (issued back to back, as a
     //     bridge with writes in flight does; the ack window held), then a get comes. ORD_CTL 0: the answer goes out
@@ -2771,7 +2771,7 @@ initial begin
     end
     $display("%s T56 (U4) ORD_CTL quiet: the answer waits for writes the bus presented but had not handed over", (errors == e0) ? "ok  " : "FAIL");
 
-    // --- T57 (examples/jigsaw DESIGN.md U2, diagnosis): ORD_CTL [31:16] = 200 holds R 200 cycles after the data's
+    // --- T57 (jigsaw/DESIGN.md U2, diagnosis): ORD_CTL [31:16] = 200 holds R 200 cycles after the data's
     //     write completed (T44's case) ---
     e0 = errors;
     begin

@@ -11,7 +11,7 @@ import lynxTypes::*;
  *
  *   1. AR: take a read slot (N_SLOTS, a ring; R answers in AR order), look
  *      the address up (loom_table ub_*), and work out the bytes the read
- *      reads (examples/jigsaw/DESIGN.md 3.1): from araddr to the end of its
+ *      reads (jigsaw/DESIGN.md 3.1): from araddr to the end of its
  *      last beat (INCR: (arlen + 1) beats of 2^arsize B from araddr
  *      rounded down to arsize; FIXED: one beat's bytes, read once and
  *      answered on every beat; a burst stays inside its 4 KiB page, so a

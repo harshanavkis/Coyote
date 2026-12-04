@@ -52,7 +52,7 @@ import lynxTypes::*;
  * drains a dropped one's, and lands a masked write (whose target is in its
  * header, so the generator waits for it - writes leave in stream order).
  *
- * ORDER (examples/jigsaw/DESIGN.md 3.3). A read's answer (its completion to
+ * ORDER (jigsaw/DESIGN.md 3.3). A read's answer (its completion to
  * loom_read) and a get request (its job for loom_rd) are released only once
  * every write landed before them is complete: the shell reports a write
  * complete (cq_wr, local, dest 1) only if it asked for it (last = 1), in
@@ -336,7 +336,7 @@ wire  rel_empty = (rel_wp == rel_rp);
 rel_t rel_head;
 assign rel_head = rel_mem[rel_rp[$clog2(REL_DEPTH)-1:0]];
 wire  rel_elig  = !rel_empty && ($signed(h_done - rel_head.tgt) >= 0);
-// ORD_CTL (examples/jigsaw DESIGN.md U2): if the shell reports a host write complete before its packets are out, an
+// ORD_CTL (jigsaw/DESIGN.md U2): if the shell reports a host write complete before its packets are out, an
 // answer could still pass it; rel_delay holds the head entry that many cycles after it became eligible (diagnosis)
 logic [15:0] rel_age;
 wire  rel_ok    = rel_elig && (rel_age >= rel_delay);

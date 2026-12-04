@@ -69,7 +69,7 @@ import lynxTypes::*;
  *          (something to send, no progress) before it drains (loom_ingress
  *          DRAIN, DESIGN.md 22); reset 2,500,000 = 10 ms at 250 MHz, 0 = never.
  *          Its own 64 B line.
- *   216 ORD_CTL (RW) (examples/jigsaw DESIGN.md U2/U4, diagnosis): [15:0] cycles of a quiet bus (no AW, no W) a
+ *   216 ORD_CTL (RW) (jigsaw/DESIGN.md U2/U4, diagnosis): [15:0] cycles of a quiet bus (no AW, no W) a
  *          turn of loom_rd also waits for (loom_ingress; 0 = off); [31:16] cycles loom_rx holds an answer or get
  *          after its earlier writes completed (0 = off). Reset 0. Its own 64 B line, with
  *   217-219 (RO) 217 turns queued while the bus still presented AW or W, 218 cycles turns waited for the quiet
@@ -85,7 +85,7 @@ import lynxTypes::*;
  *          202 a read that did not continue, 203 a masked write landing,
  *          204 a packet landing, 205 a write into the uwin; 206 cycles a
  *          read's answer or a get waited in loom_rx for earlier writes'
- *          completions (examples/jigsaw/DESIGN.md 3.3); 207 cycles the
+ *          completions (jigsaw/DESIGN.md 3.3); 207 cycles the
  *          ingress has been draining (loom_ingress DRAIN; nonzero = the
  *          rdma route stopped and data was dropped: set up again)
  *   224-240 per-packet stamps (stamp_rec; the same words in perf_rdma's

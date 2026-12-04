@@ -52,12 +52,12 @@ import lynxTypes::*;
  * MASKED WRITES. A beat that is not full is one masked write: exactly the
  * bytes its strobes name, whatever their number and alignment (a 4 B
  * register write, an MSI message, the first and last line of an unaligned
- * DMA; examples/jigsaw/DESIGN.md 3.1). It closes an open packet first, then
+ * DMA; jigsaw/DESIGN.md 3.1). It closes an open packet first, then
  * is queued with its line in the data FIFO, in one cycle. A beat with no
  * strobes is nothing. A CPU write-combining buffer that fills a whole line
  * hands over a full beat, which joins packets like bulk.
  *
- * ORDER (examples/jigsaw/DESIGN.md 3.2). One queue - the switch's transmit
+ * ORDER (jigsaw/DESIGN.md 3.2). One queue - the switch's transmit
  * sequencer - for packets, masked writes, get requests and the get
  * responder's turns: they leave in the order the switch took them from
  * PCIe, across bindings, so a flag written after data stays behind it. A
@@ -481,7 +481,7 @@ wire  [31:0] r_bar = r_arm ? r_snap : w_acc;
 wire         g_bok = ($signed(w_tk - g_bar) >= 0);
 wire         r_bok = ($signed(w_tk - r_bar) >= 0);
 
-// ORD_CTL (examples/jigsaw DESIGN.md U4): writes the bus has not handed over yet are invisible to the barrier above.
+// ORD_CTL (jigsaw/DESIGN.md U4): writes the bus has not handed over yet are invisible to the barrier above.
 // A PCIe core can hold a device's posted writes behind this switch's backpressure while the device's read completion
 // (loom_rd's data) arrives on another path, so with rd_quiet != 0 a turn also waits until the bus has presented
 // neither AW nor W for rd_quiet cycles in a row, or until QCAP beats arrived after the turn was presented.

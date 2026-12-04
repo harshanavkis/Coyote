@@ -28,7 +28,7 @@ import lynxTypes::*;
  *      completion, with all ones instead of the word (a valid request word
  *      is never all ones: its return export would be 0xFF).
  *
- * ORDER (examples/jigsaw/DESIGN.md 3.2). An answer is sent in the switch's
+ * ORDER (jigsaw/DESIGN.md 3.2). An answer is sent in the switch's
  * one transmit order: once the job's first packet is buffered (its read data
  * in), loom_rd asks loom_ingress for a turn (m_rdt), which is queued behind
  * every write the switch took before; it sends only while the turn is its
