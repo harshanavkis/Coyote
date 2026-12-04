@@ -899,3 +899,5 @@ limit, the round trip in front of every 32 reads is.
 - Timing: loom_mask_run without a shifter (run starts and ends as flags; the first run's bits from x ^ (x - 1);
   1,406,242 masks equal to the old module), and the run computed one state ahead into registers (loom_ingress
   O_RCALC, loom_rx D_MCALC: one cycle per run of a masked write), so the run search feeds only registers.
+- Which GPU driver paths depend on the read ordering that is still open (amdgpu, nouveau, NVIDIA's open kernel
+  modules): GPU_DRIVERS.md.

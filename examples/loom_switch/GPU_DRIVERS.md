@@ -8,14 +8,14 @@ Do GPU drivers depend on it?
 
 ## What was measured
 
-Image `loom-switch-exord` (exact bytes and one transmit order, `loom_switch` DESIGN.md 25-26), PTDMA on rose driven
+Image `loom-switch-exord` (exact bytes and one transmit order, DESIGN.md 25-26), PTDMA on rose driven
 from amy through Loom, 1 MiB device-to-host copies:
 
 - Completion learned by **reading a device register** (PTDMA's head register, polled through Loom): in 1-10 of every
   1,000 copies the register said "done" before all the data had landed. The data always arrived shortly after; none
   was lost or wrong. Relaxed ordering on or off at either U280 makes no difference. The cause is not settled: device
-  writes held inside rose's U280 while its switch back-pressures the bridge (DESIGN.md U4), or amy's card reporting
-  writes complete before they are visible (U2). `ORD_CTL` (`loom_switch` DESIGN.md 27) is the experiment that decides.
+  writes held inside rose's U280 while its switch back-pressures the bridge (examples/jigsaw/DESIGN.md U4), or amy's card
+  reporting writes complete before they are visible (U2). `ORD_CTL` (DESIGN.md 27) is the experiment that decides.
 - Completion learned from **memory the device writes**: a flag PTDMA writes after each copy was never early (0 of
   3,000); a guest's stock `ptdma` driver, woken by MSI-X through Loom, passed `dmatest` with 1 MiB buffers (1,000
   tests, 0 failures). Writes, MSI-X included, stay in order end to end.
@@ -52,7 +52,7 @@ write-back word, then sends the MSI. Both arrive in order over Loom today.
 | NVIDIA | work tracking (UVM) | semaphores in a host-memory pool (`UVM_APERTURE_SYS`); with Confidential Computing the CPU reads encrypted copies in host memory | no |
 | NVIDIA | page-fault buffer (UVM) | PUT read from a register, but each entry is checked by its valid bit before use ("entries can be written out of order") | no, by design |
 | NVIDIA | GSP firmware messages | queues and their pointers in host memory (`message_queue_cpu.c`, `ADDR_SYSMEM`) | no |
-| NVIDIA | sysmembar flush | the other direction: CPU writes into the GPU, then a register read; needs reads not to pass the same CPU's writes (C4), which `loom_switch` DESIGN.md 26 covers (0 stale reads of 10,000 on hardware) | no |
+| NVIDIA | sysmembar flush | the other direction: CPU writes into the GPU, then a register read; needs reads not to pass the same CPU's writes (C4), which DESIGN.md 26 covers (0 stale reads of 10,000 on hardware) | no |
 | nouveau | job fences | fence buffer in VRAM whenever the GPU has VRAM (`nv84_fence_create`: "Use VRAM if there is any"), read through BAR1 (`nv84_fence_read`, `nouveau_bo_rd32`) | **yes** |
 
 ## Conclusions
