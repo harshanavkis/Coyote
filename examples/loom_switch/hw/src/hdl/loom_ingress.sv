@@ -179,6 +179,9 @@ module loom_ingress #(
     output logic                        rdma_post,
     output logic                        win_drain,      // the rdma route drains (see DRAIN), until reset
     input  logic [31:0]                 drain_cycles,   // stuck this many cycles -> drain (0 = never)
+    input  logic [15:0]                 rd_quiet,       // ORD_CTL: a turn also waits for this many quiet bus cycles (0 = off)
+    output logic                        cnt_rd_busy,    // a turn queued while the bus still presented AW or W
+    output logic                        cnt_rd_qwait,   // a cycle a turn waited only for the quiet bus
 
     // Local payload out (axis_host_send[HOST_DEST])
     output logic [AXI_DATA_BITS-1:0]    m_host_tdata,
@@ -478,6 +481,27 @@ wire  [31:0] r_bar = r_arm ? r_snap : w_acc;
 wire         g_bok = ($signed(w_tk - g_bar) >= 0);
 wire         r_bok = ($signed(w_tk - r_bar) >= 0);
 
+// ORD_CTL (examples/jigsaw DESIGN.md U4): writes the bus has not handed over yet are invisible to the barrier above.
+// A PCIe core can hold a device's posted writes behind this switch's backpressure while the device's read completion
+// (loom_rd's data) arrives on another path, so with rd_quiet != 0 a turn also waits until the bus has presented
+// neither AW nor W for rd_quiet cycles in a row, or until QCAP beats arrived after the turn was presented.
+localparam integer QCAP = 2048;
+logic [15:0] q_run;
+logic        r_quiet;
+wire         bus_idle = !axi_udata.awvalid && !axi_udata.wvalid;
+wire         r_qok    = (rd_quiet == 16'd0) || r_quiet;
+
+always_ff @(posedge aclk) begin
+    if (!aresetn) begin
+        q_run   <= '0;
+        r_quiet <= 1'b0;
+    end else begin
+        q_run <= bus_idle ? ((q_run == 16'hFFFF) ? q_run : q_run + 16'd1) : 16'd0;
+        if (r_push) r_quiet <= 1'b0;
+        else if (r_arm && ((q_run >= rd_quiet) || ($signed(w_acc - r_snap - 32'(QCAP)) >= 0))) r_quiet <= 1'b1;
+    end
+end
+
 always_ff @(posedge aclk) begin
     if (!aresetn) begin
         w_acc <= '0;
@@ -522,8 +546,8 @@ always_comb begin
         pq_in   = '{rd: 1'b0, store: 1'b1, get: 1'b1, route: 1'b1, pid: s_get_pid, dst_pid: '0,
                     va: s_get_ref, beats: '0, data: s_get_word};
     end
-    r_close = s_rdt_valid && r_bok && !pq_push && !pq_full && pk_open && !w_in;
-    r_push  = s_rdt_valid && r_bok && !pq_push && !pq_full && !pk_open;
+    r_close = s_rdt_valid && r_bok && r_qok && !pq_push && !pq_full && pk_open && !w_in;
+    r_push  = s_rdt_valid && r_bok && r_qok && !pq_push && !pq_full && !pk_open;
     if (r_close) pq_push = 1'b1;
     if (r_push) begin
         pq_push = 1'b1;
@@ -533,6 +557,8 @@ always_comb begin
 end
 assign s_get_ready = g_push;
 assign s_rdt_ready = r_push;
+assign cnt_rd_busy  = r_push && !bus_idle;
+assign cnt_rd_qwait = s_rdt_valid && r_bok && !r_qok;
 
 always_ff @(posedge aclk) begin
     if (!aresetn) begin
@@ -624,10 +650,10 @@ xpm_fifo_axis #(
 // ---------------------------------------------------------------------------
 // Send: request, then the rdma header (a get's whole message; a masked
 // write's line follows), then the payload. A local masked write: a request
-// and a beat per run (O_RUN, O_RBEAT), its line popped with the last run.
+// and a beat per run (O_RCALC: the run into registers, O_RUN, O_RBEAT), its line popped with the last run.
 // loom_rd's turn: O_RD until it is done (or the route drains).
 // ---------------------------------------------------------------------------
-typedef enum logic [2:0] { O_IDLE, O_REQ, O_HDR, O_DATA, O_RUN, O_RBEAT, O_RD } ostate_t;
+typedef enum logic [2:0] { O_IDLE, O_REQ, O_HDR, O_DATA, O_RUN, O_RBEAT, O_RD, O_RCALC } ostate_t;
 ostate_t ostate;
 pkt_t    o;
 logic [BEAT_W-1:0] o_left;
@@ -636,7 +662,8 @@ logic [63:0] o_mask;                  // a local masked write: its bytes not yet
 logic    o_first;                     // ... none written yet
 logic [5:0]  r_start, run_start;      // the run being written; the next run of o_mask
 logic [6:0]  r_len, run_len;
-logic [63:0] run_rest;
+logic [63:0] run_rest, r_rest;        // ... the bytes after it
+logic        r_lastrun;               // ... and it is the last run (timing: the run search only feeds registers, O_RCALC)
 
 loom_mask_run inst_run (.mask(o_mask), .start(run_start), .len(run_len), .rest(run_rest));
 
@@ -655,7 +682,7 @@ always_ff @(posedge aclk) begin
             o_mask  <= pq_head.data;
             o_first <= 1'b1;
             ostate  <= pq_head.rd ? O_RD :
-                       (pq_head.store && !pq_head.get && !pq_head.route) ? O_RUN : O_REQ;
+                       (pq_head.store && !pq_head.get && !pq_head.route) ? O_RCALC : O_REQ;
         end
         O_RD: if (rd_done || drain) ostate <= O_IDLE;
         O_REQ: if ((wr_valid && wr_ready) || o_drop) begin
@@ -667,15 +694,18 @@ always_ff @(posedge aclk) begin
             o_left <= o_left - 1'b1;
             if (o_last) ostate <= O_IDLE;
         end
-        O_RUN: if (wr_valid && wr_ready) begin
-            r_start <= run_start;
-            r_len   <= run_len;
-            ostate  <= O_RBEAT;
+        O_RCALC: begin                // the next run of o_mask, into registers
+            r_start   <= run_start;
+            r_len     <= run_len;
+            r_rest    <= run_rest;
+            r_lastrun <= (run_rest == 64'd0);
+            ostate    <= O_RUN;
         end
+        O_RUN: if (wr_valid && wr_ready) ostate <= O_RBEAT;
         O_RBEAT: if (df_tvalid && m_host_tready) begin
-            o_mask  <= run_rest;
+            o_mask  <= r_rest;
             o_first <= 1'b0;
-            ostate  <= (run_rest == 64'd0) ? O_IDLE : O_RUN;
+            ostate  <= r_lastrun ? O_IDLE : O_RCALC;
         end
         default: ostate <= O_IDLE;
     endcase
@@ -703,8 +733,8 @@ always_comb begin
         wr_req.opcode = LOCAL_WRITE;
         wr_req.strm   = LOCAL_STRM;
         wr_req.dest   = HOST_DEST;
-        wr_req.vaddr  = (ostate == O_RUN) ? o.va + VADDR_BITS'(run_start) : o.va;
-        wr_req.len    = (ostate == O_RUN) ? LEN_BITS'(run_len) : o_bytes;
+        wr_req.vaddr  = (ostate == O_RUN) ? o.va + VADDR_BITS'(r_start) : o.va;
+        wr_req.len    = (ostate == O_RUN) ? LEN_BITS'(r_len) : o_bytes;
     end
     wr_valid = ((ostate == O_REQ) && (!o.route || (win_ok && !drain))) || (ostate == O_RUN);
 end
@@ -739,7 +769,7 @@ wire [63:0] hdr_q1 = {{(64-VADDR_BITS){1'b0}}, o.va};
 wire [63:0] hdr_q2 = o.data;
 
 assign df_tready = ((ostate == O_DATA) && (o_rdy || o_drop)) ||
-                   ((ostate == O_RBEAT) && m_host_tready && (run_rest == 64'd0));
+                   ((ostate == O_RBEAT) && m_host_tready && r_lastrun);
 
 always_comb begin
     m_host_tdata  = (ostate == O_RBEAT) ? (df_tdata >> {r_start, 3'b000}) : df_tdata;

@@ -125,6 +125,8 @@ logic rx_cnt_pkt, rx_cnt_store, rx_cnt_post_wait, rx_cnt_at_limit, rx_cnt_pkt_wa
 logic cnt_ing_rdma_full, cnt_ing_rdma_flush, cnt_ing_rdma_cut, cnt_ing_get;
 logic cnt_ing_drain, ing_win_drain;   // DRAIN (loom_ingress): rdma messages dropped, draining
 logic [31:0] drain_cycles;            // its threshold (loom_ctrl DRAIN_CTL)
+logic [15:0] ord_quiet, ord_delay;    // loom_ctrl ORD_CTL (jigsaw U4 / U2 diagnosis)
+logic        cnt_ord_busy, cnt_ord_qwait, cnt_ord_dwait;
 
 // loom_rd: its requests, its payload, and loom_rx's jobs for it
 req_t rd_wr_req;
@@ -193,6 +195,8 @@ loom_ctrl #(.N_Y(16)) inst_loom_ctrl (
     .tbl_base(tbl_base), .tbl_len(tbl_len), .tbl_ustart(tbl_ustart),
     .rdma_staging_va(rdma_staging_va), .tx_window(tx_window), .rx_chunk(rx_chunk),
     .rd_qp_pid(rd_qp_pid), .rd_ra_off(rd_ra_off), .rd_ra_early(rd_ra_early), .rd_ra_dmax(rd_ra_dmax), .rd_ra_d0(rd_ra_d0), .drain_cycles(drain_cycles),
+    .ord_quiet(ord_quiet), .ord_delay(ord_delay),
+    .cnt_ord_busy(cnt_ord_busy), .cnt_ord_qwait(cnt_ord_qwait), .cnt_ord_dwait(cnt_ord_dwait),
     .exp_commit(exp_commit), .exp_idx(exp_idx), .exp_valid(exp_valid), .exp_pid(exp_pid),
     .exp_base(exp_base), .exp_len(exp_len),
     .tx_inflight(tx_inflight), .cnt_tx_ack(ack_valid),
@@ -258,6 +262,7 @@ loom_ingress #(.HOST_DEST(0), .NET_DEST(0)) inst_loom_ingress (
     .wr_req(ing_wr_req), .wr_valid(ing_wr_valid),
     .wr_ready(sq_wr.ready && !rx_takes_wr && !sel_rd),
     .win_ok(win_ok), .rdma_post(ing_post), .win_drain(ing_win_drain), .drain_cycles(drain_cycles),
+    .rd_quiet(ord_quiet), .cnt_rd_busy(cnt_ord_busy), .cnt_rd_qwait(cnt_ord_qwait),
     .m_host_tdata(ing_host_tdata), .m_host_tkeep(ing_host_tkeep),
     .m_host_tvalid(ing_host_tvalid), .m_host_tready(axis_wr.tready),
     .m_host_tlast(ing_host_tlast),
@@ -311,6 +316,7 @@ loom_rx #(.N_SLOTS(N_RD_REG)) inst_loom_rx (
     .m_job_valid(job_valid), .m_job_ready(job_ready), .m_job_pid(job_pid), .m_job_va(job_va),
     .m_job_len(job_len), .m_job_lane(job_lane), .m_job_ret(job_ret), .m_job_cval(job_cval), .m_job_err(job_err),
     .s_hcmp(cq_wr.valid && !cq_wr.data.remote && (cq_wr.data.dest == 1)),
+    .rel_delay(ord_delay), .cnt_rel_dwait(cnt_ord_dwait),
     .m_land_valid(land_valid), .m_land_line(land_line), .m_land_data(land_data),
     .m_cmp_valid(rcmp_valid), .m_cmp_slot(rcmp_slot), .m_cmp_err(rcmp_err),
     .s_tdata(rxf_tdata), .s_tkeep(rxf_tkeep),

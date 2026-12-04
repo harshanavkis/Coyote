@@ -115,6 +115,7 @@ loom_ingress #(.UWIN_BITS(UWIN_BITS), .FLUSH_CYCLES(FLUSH)) dut (
     .s_rdt_valid(1'b0), .s_rdt_ready(), .rd_turn(), .rd_done(1'b0), .rd_netwait(1'b0),
     .wr_req(wr_req), .wr_valid(wr_valid), .wr_ready(wr_ready),
     .win_ok(win_ok), .rdma_post(rdma_post), .win_drain(win_drain), .drain_cycles(32'(DRAIN)),
+    .rd_quiet(16'd0), .cnt_rd_busy(), .cnt_rd_qwait(),
     .m_host_tdata(m_host_tdata), .m_host_tkeep(m_host_tkeep),
     .m_host_tvalid(m_host_tvalid), .m_host_tready(m_host_tready),
     .m_host_tlast(m_host_tlast),

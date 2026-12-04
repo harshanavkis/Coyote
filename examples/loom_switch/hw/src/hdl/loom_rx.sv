@@ -126,6 +126,8 @@ module loom_rx #(
 
     // The shell's completions of this module's writes (cq_wr, local, dest 1)
     input  logic                        s_hcmp,
+    input  logic [15:0]                 rel_delay,      // ORD_CTL: a released entry waits this many cycles more (0 = off)
+    output logic                        cnt_rel_dwait,  // a cycle an entry waited only for rel_delay
 
     // Read answers (to loom_read): lines into the slot buffer, completions
     output logic                        m_land_valid,
@@ -284,7 +286,7 @@ assign e_pop = l_load;
 // ---------------------------------------------------------------------------
 // Data side
 // ---------------------------------------------------------------------------
-typedef enum logic [2:0] { D_IDLE, D_WRITE, D_DROP, D_INL_HDR, D_MRUN, D_MBEAT, D_MDROP, D_RRET } dstate_t;
+typedef enum logic [3:0] { D_IDLE, D_WRITE, D_DROP, D_INL_HDR, D_MRUN, D_MBEAT, D_MDROP, D_RRET, D_MCALC } dstate_t;
 dstate_t dstate;
 logic [BTS_W-1:0]      d_left;
 logic [LINE_W-1:0]     d_line;
@@ -295,7 +297,8 @@ logic [63:0]           x_mask;
 logic                  x_first;
 logic [5:0]            r_start, run_start;
 logic [6:0]            r_len, run_len;
-logic [63:0]           run_rest;
+logic [63:0]           run_rest, r_rest;   // the bytes after the run
+logic                  r_last;             // the run is the last (timing: the run search only feeds registers, D_MCALC)
 
 loom_mask_run inst_run (.mask(x_mask), .start(run_start), .len(run_len), .rest(run_rest));
 
@@ -332,7 +335,12 @@ wire  rel_full  = (rel_wp - rel_rp) == ($clog2(REL_DEPTH)+1)'(REL_DEPTH);
 wire  rel_empty = (rel_wp == rel_rp);
 rel_t rel_head;
 assign rel_head = rel_mem[rel_rp[$clog2(REL_DEPTH)-1:0]];
-wire  rel_ok    = !rel_empty && ($signed(h_done - rel_head.tgt) >= 0);
+wire  rel_elig  = !rel_empty && ($signed(h_done - rel_head.tgt) >= 0);
+// ORD_CTL (examples/jigsaw DESIGN.md U2): if the shell reports a host write complete before its packets are out, an
+// answer could still pass it; rel_delay holds the head entry that many cycles after it became eligible (diagnosis)
+logic [15:0] rel_age;
+wire  rel_ok    = rel_elig && (rel_age >= rel_delay);
+assign cnt_rel_dwait = rel_elig && (rel_age < rel_delay);
 logic rel_push;
 rel_t rel_in;
 
@@ -423,8 +431,8 @@ always_comb begin
     wr_req.dest   = 1;            // this module's own host stream (axis_host_send[1])
     if (run_post) begin
         wr_req.pid   = x_pid;
-        wr_req.vaddr = x_va + VADDR_BITS'(run_start);
-        wr_req.len   = LEN_BITS'(run_len);
+        wr_req.vaddr = x_va + VADDR_BITS'(r_start);
+        wr_req.len   = LEN_BITS'(r_len);
         wr_req.last  = 1'b1;
     end else begin
         wr_req.pid   = l_pid;
@@ -443,6 +451,7 @@ always_ff @(posedge aclk) begin
         h_done  <= '0;
         rel_wp  <= '0;
         rel_rp  <= '0;
+        rel_age <= '0;
         oq_cnt  <= '0; oq_wp <= '0; oq_rp <= '0;
         dstate  <= D_IDLE;
         d_left  <= '0;
@@ -471,6 +480,7 @@ always_ff @(posedge aclk) begin
             rel_wp <= rel_wp + 1'b1;
         end
         if (rel_pop) rel_rp <= rel_rp + 1'b1;
+        rel_age <= (!rel_elig || rel_pop) ? 16'd0 : ((rel_age == 16'hFFFF) ? rel_age : rel_age + 16'd1);
         if (l_pass && (l_kind == K_INLINE)) g_block <= 1'b1;
 
         // posted-ahead queue
@@ -522,20 +532,25 @@ always_ff @(posedge aclk) begin
                     if (!rel_full) begin dstate <= D_IDLE; g_block <= 1'b0; end
                 end else if (rr_is && rel_full) begin
                     // wait for room for the completion
-                end else if (m_ok)                  dstate <= D_MRUN;
+                end else if (m_ok)                  dstate <= D_MCALC;
                 else if (d_left == BTS_W'(2))       dstate <= D_MDROP;
                 else begin dstate <= D_IDLE; g_block <= 1'b0; end
             end
-            D_MRUN: if (run_post && wr_ready) begin
+            D_MCALC: begin            // the next run of x_mask, into registers
                 r_start <= run_start;
                 r_len   <= run_len;
+                r_rest  <= run_rest;
+                r_last  <= (run_rest == 64'd0);
+                dstate  <= D_MRUN;
+            end
+            D_MRUN: if (run_post && wr_ready) begin
                 x_first <= 1'b0;
                 dstate  <= D_MBEAT;
             end
             D_MBEAT: if (m_tready) begin
-                x_mask <= run_rest;
-                if (run_rest == 64'd0) begin dstate <= D_IDLE; g_block <= 1'b0; end
-                else dstate <= D_MRUN;
+                x_mask <= r_rest;
+                if (r_last) begin dstate <= D_IDLE; g_block <= 1'b0; end
+                else dstate <= D_MCALC;
             end
             D_MDROP: if (s_tvalid) begin
                 dstate  <= D_IDLE;
@@ -554,7 +569,7 @@ always_comb begin
                (dstate == D_DROP) || (dstate == D_MDROP) ||
                ((dstate == D_RRET) && ((d_left != BTS_W'(1)) || !rel_full)) ||
                ((dstate == D_INL_HDR) && !((g_is || rr_is) && rel_full)) ||
-               ((dstate == D_MBEAT) && m_tready && (run_rest == 64'd0)) ||
+               ((dstate == D_MBEAT) && m_tready && r_last) ||
                nothing;
 
     if (dstate == D_MBEAT) begin
@@ -575,7 +590,7 @@ end
 assign busy = !nothing || !rel_empty;
 
 wire w_end = (dstate == D_WRITE) && s_tvalid && m_tready && (d_left == BTS_W'(1));
-assign cnt_rx_fwd       = w_end || ((dstate == D_MBEAT) && m_tready && (run_rest == 64'd0));
+assign cnt_rx_fwd       = w_end || ((dstate == D_MBEAT) && m_tready && r_last);
 assign cnt_rx_drop      = (l_pass && (l_kind == K_DROP)) || (i_here && !g_is && !m_ok && !rr_is) ||
                           (i_here && rr_is && !rr_ok);
 assign cnt_rx_orphan    = nothing && s_tvalid;

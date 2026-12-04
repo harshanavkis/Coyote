@@ -877,3 +877,25 @@ limit, the round trip in front of every 32 reads is.
 - Open: on hardware, the cost of last = 1 (a completion writeback, ~28 cycles a packet) when packets do not queue up
   (to measure: wr 1 MiB x 16, r3); U2 (a completion means the write's TLPs are out) and in-order completions on the
   landing stream; U4.
+
+## 27. Hardware results of 25-26, ORD_CTL, the masked-write run in registers (2026-12-04)
+
+- Image loom-switch-exord (25 + 26, md5 26b72b23, post-route WNS -2.913 ns; worst path loom_ingress o_mask -> the
+  local masked-write run search -> the data FIFO's read enable, 20 logic levels; the CMAC's txoutclk went from -0.055
+  to -1.164 ns). On amy and rose: every CPU store of 1, 2, 4 and 8 B at every offset lands exactly (f6m: only aligned
+  8 B); a guest's stock ptdma driver passes dmatest with MSI-X through Loom (examples/jigsaw README). Two open points:
+  - U5 answered no: a CPU load of 1-4 B reaches the switch as a read to the end of its line (loads of the last bytes of
+    an export that ends 4 B into a line come back all ones). The bridge's read user bits carry no byte enables (PG302).
+  - C3 is not closed on hardware: in 1 MiB device-to-host copies the head register still overtook the data in 1-10 of
+    1,000 copies, with relaxed ordering on or off at either U280. Suspected (U4): rose's ingress back-pressures the
+    bridge for long stretches (W wait: fifo ~15 M cycles per run), so the device's posted writes wait inside the PCIe
+    core while the read completion reaches loom_rd through the H2C engine; the turn barrier (26) counts only beats the
+    bus handed over. Or (U2) amy's shell reports a host write complete before its packets are out.
+- ORD_CTL (word 216, reset 0; counters 217-219) tells the two apart on hardware: [15:0] a loom_rd turn also waits until
+  the bus has presented neither AW nor W for that many cycles in a row (or 2,048 beats came after the turn was
+  presented) - the device's switch; [31:16] loom_rx holds an answer or get that many cycles after its earlier writes
+  completed - the driver's switch. TB: T56 reproduces U4 (32 bursts backed up on the bus; ORD_CTL 0: the answer goes
+  out ahead of some of them; quiet 32: behind all), T57 the delay. remote_ptdma --ord-quiet / --ord-delay set it.
+- Timing: loom_mask_run without a shifter (run starts and ends as flags; the first run's bits from x ^ (x - 1);
+  1,406,242 masks equal to the old module), and the run computed one state ahead into registers (loom_ingress
+  O_RCALC, loom_rx D_MCALC: one cycle per run of a masked write), so the run search feeds only registers.

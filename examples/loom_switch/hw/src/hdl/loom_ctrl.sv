@@ -69,6 +69,11 @@ import lynxTypes::*;
  *          (something to send, no progress) before it drains (loom_ingress
  *          DRAIN, DESIGN.md 22); reset 2,500,000 = 10 ms at 250 MHz, 0 = never.
  *          Its own 64 B line.
+ *   216 ORD_CTL (RW) (examples/jigsaw DESIGN.md U2/U4, diagnosis): [15:0] cycles of a quiet bus (no AW, no W) a
+ *          turn of loom_rd also waits for (loom_ingress; 0 = off); [31:16] cycles loom_rx holds an answer or get
+ *          after its earlier writes completed (0 = off). Reset 0. Its own 64 B line, with
+ *   217-219 (RO) 217 turns queued while the bus still presented AW or W, 218 cycles turns waited for the quiet
+ *          bus, 219 cycles loom_rx held an entry for [31:16]
  *   192-207 (RO) cnt_y[i] at word 192+i: reads on the uwin (loom_read):
  *          192 reads taken, 193 reads answered, 194 reads answered with all
  *          ones (no rdma window, past its end, a bad burst, or rejected by
@@ -168,6 +173,11 @@ module loom_ctrl #(
     output logic [5:0]                  rd_ra_dmax,
     output logic [5:0]                  rd_ra_d0,
     output logic [31:0]                 drain_cycles,   // DRAIN_CTL: loom_ingress's drain threshold
+    output logic [15:0]                 ord_quiet,      // ORD_CTL [15:0]: loom_ingress's quiet-bus wait for turns
+    output logic [15:0]                 ord_delay,      // ORD_CTL [31:16]: loom_rx's release delay
+    input  logic                        cnt_ord_busy,   // words 217-219
+    input  logic                        cnt_ord_qwait,
+    input  logic                        cnt_ord_dwait,
 
     // Ack window state and waits
     input  logic [15:0]                 tx_inflight,
@@ -274,6 +284,8 @@ localparam integer R_EXP_LEN       = 180;
 localparam integer R_EXP_COMMIT    = 181;
 localparam integer R_RD_CTL        = 184;
 localparam integer R_DRAIN_CTL     = 208;
+localparam integer R_ORD_CTL       = 216;
+localparam integer R_ORD_CNT_BASE  = 217;
 localparam integer R_XMAX_BASE     = 144;
 localparam integer R_Y_BASE        = 192;
 localparam integer R_ST_CTL        = 224;
@@ -305,7 +317,7 @@ wire csr_rd  = (axi_araddr[15:12] == 4'd0);
 // take full-strobe writes only.
 // -------------------------------------------------------------------------
 logic [63:0] r_tbl_idx, r_tbl_cfg, r_tbl_pid, r_tbl_base, r_tbl_len, r_tbl_ustart;
-logic [63:0] r_rdma_staging, r_tx_ctl, r_rx_chunk, r_rd_ctl, r_drain_ctl;
+logic [63:0] r_rdma_staging, r_tx_ctl, r_rx_chunk, r_rd_ctl, r_drain_ctl, r_ord_ctl;
 logic [63:0] r_exp_idx, r_exp_cfg, r_exp_pid, r_exp_base, r_exp_len;
 logic [63:0] r_st_sel;
 
@@ -321,6 +333,7 @@ always_ff @(posedge aclk) begin
         r_rx_chunk <= 64'd1;
         r_rd_ctl   <= 64'd0;
         r_drain_ctl <= 64'd2_500_000;   // 10 ms at 250 MHz
+        r_ord_ctl  <= 64'd0;
         r_st_sel   <= 64'd0;
     end else if (csr_wr && (&axi_ctrl.wstrb)) begin
         case (wr_idx)
@@ -335,6 +348,7 @@ always_ff @(posedge aclk) begin
             R_RX_CHUNK:     r_rx_chunk     <= axi_ctrl.wdata;
             R_RD_CTL:       r_rd_ctl       <= axi_ctrl.wdata;
             R_DRAIN_CTL:    r_drain_ctl    <= axi_ctrl.wdata;
+            R_ORD_CTL:      r_ord_ctl      <= axi_ctrl.wdata;
             R_EXP_IDX:      r_exp_idx      <= axi_ctrl.wdata;
             R_EXP_CFG:      r_exp_cfg      <= axi_ctrl.wdata;
             R_EXP_PID:      r_exp_pid      <= axi_ctrl.wdata;
@@ -356,6 +370,8 @@ assign rd_ra_early     = r_rd_ctl[9];
 assign rd_ra_dmax      = r_rd_ctl[21:16];
 assign rd_ra_d0        = r_rd_ctl[29:24];
 assign drain_cycles    = r_drain_ctl[31:0];
+assign ord_quiet       = r_ord_ctl[15:0];
+assign ord_delay       = r_ord_ctl[31:16];
 assign tbl_pid         = r_tbl_pid[PID_BITS-1:0];
 assign tbl_dst_pid     = r_tbl_pid[8 +: PID_BITS];
 assign tbl_base        = r_tbl_base[VADDR_BITS-1:0];
@@ -468,6 +484,19 @@ always_ff @(posedge aclk) begin
     end
 end
 
+// words 217-219 (ORD_CTL's counters), pulses registered first as the others
+logic [2:0]  ord_pulse;
+logic [63:0] ordc [3];
+always_ff @(posedge aclk) begin
+    if (!aresetn) begin
+        ord_pulse <= '0;
+        for (int i = 0; i < 3; i++) ordc[i] <= 0;
+    end else begin
+        ord_pulse <= {cnt_ord_dwait, cnt_ord_qwait, cnt_ord_busy};
+        for (int i = 0; i < 3; i++) if (ord_pulse[i]) ordc[i] <= ordc[i] + 1;
+    end
+end
+
 always_ff @(posedge aclk) begin
     if (!aresetn) begin
         for (int i = 0; i < N_X; i++) begin xc[i] <= 0; xrun[i] <= 0; xmax[i] <= 0; end
@@ -531,6 +560,10 @@ always_ff @(posedge aclk) begin
             R_EXP_LEN:          axi_rdata <= r_exp_len;
             R_RD_CTL:           axi_rdata <= r_rd_ctl;
             R_DRAIN_CTL:        axi_rdata <= r_drain_ctl;
+            R_ORD_CTL:          axi_rdata <= r_ord_ctl;
+            R_ORD_CNT_BASE:     axi_rdata <= ordc[0];
+            R_ORD_CNT_BASE + 1: axi_rdata <= ordc[1];
+            R_ORD_CNT_BASE + 2: axi_rdata <= ordc[2];
             R_ST_CTL:           axi_rdata <= {32'(ST_DEPTH), 32'(N_ST)};
             R_ST_SEL:           axi_rdata <= r_st_sel;
             R_ST_DATA:          axi_rdata <= {32'b0, st_data};

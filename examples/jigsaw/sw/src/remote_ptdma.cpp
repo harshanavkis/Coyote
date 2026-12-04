@@ -10,6 +10,8 @@
  *   amy:  remote_ptdma --drv <rose ip> [--mb L] [--port P] [--phases regs,lat,order,bw] [--sizes a,b,..]
  *                      [--iters N] [--bw-iters N] [--batch K] [--order-size S] [--raw-iters N] [--w32]
  *                      (--w32: register writes as 4 B stores, as the stock driver; needs masked writes, step 1)
+ *   either side: --ord-quiet G (this switch's loom_rd turns wait for G quiet bus cycles), --ord-delay D (this switch's
+ *   loom_rx holds answers D cycles after their writes completed): ORD_CTL, jigsaw DESIGN.md U4 / U2
  *   rose alone: remote_ptdma --selftest [--pci BDF] [--iova X]       (PTDMA's DMA into DRAM and the uwin)
  *               remote_ptdma --irq [--pci BDF] [--iova X] [--iters N] (its MSI-X entry pointed at our own address)
  *   rose for a VM on amy: remote_ptdma --dev --vm [--pci BDF] [--port P] [--ra on|off]   (amy: loom_vfu)
@@ -76,6 +78,7 @@ namespace {
 using clk = std::chrono::steady_clock;
 constexpr uint32_t MAGIC = 0x4a49474c;                 // "JIGL"
 constexpr uint64_t STAGING_SIZE = 1ULL << 20;
+uint64_t g_ord = 0;                                  // ORD_CTL for this switch (--ord-quiet, --ord-delay; jigsaw U4/U2)
 constexpr uint64_t PATTERN = 0x5054444d00000000ULL;
 constexpr uint64_t POISON  = 0xa5a5a5a5a5a5a5a5ULL;
 
@@ -153,13 +156,14 @@ std::vector<uint64_t> parse_list(const char *s) {
 // Loom counters worth printing after a run (loom_switch.hpp words)
 struct Counters {
     loom_switch::IngressCounters ing;
-    uint64_t rd[14], get[8], rx_drop;
+    uint64_t rd[14], get[8], rx_drop, ord[3];
     static Counters read(coyote::cThread &t) {
         Counters c;
         c.ing = loom_switch::IngressCounters::read(t);
         for (int i = 0; i < 14; i++) c.rd[i] = loom_switch::csr_read(t, loom_switch::RD_READS + i);
         for (int i = 0; i < 8; i++) c.get[i] = loom_switch::csr_read(t, loom_switch::GET_SENT + i);
         c.rx_drop = loom_switch::csr_read(t, loom_switch::RX_DROP);
+        for (int i = 0; i < 3; i++) c.ord[i] = loom_switch::csr_read(t, loom_switch::ORD_CNT + i);
         return c;
     }
 };
@@ -175,6 +179,8 @@ void print_counters(const char *who, const Counters &a, const Counters &b) {
     for (int i = 0; i < 14; i++) if (b.rd[i] != a.rd[i]) printf("    %-24s %lu\n", RD[i], (unsigned long) (b.rd[i] - a.rd[i]));
     for (int i = 0; i < 8; i++) if (b.get[i] != a.get[i] && i != 1) printf("    %-24s %lu\n", GET[i], (unsigned long) (b.get[i] - a.get[i]));
     if (b.rx_drop != a.rx_drop) printf("    %-24s %lu\n", "rx drops", (unsigned long) (b.rx_drop - a.rx_drop));
+    static const char *ORD[3] = {"turns with the bus busy", "turn quiet-wait cycles", "release delay cycles"};
+    for (int i = 0; i < 3; i++) if (b.ord[i] != a.ord[i]) printf("    %-24s %lu\n", ORD[i], (unsigned long) (b.ord[i] - a.ord[i]));
 }
 
 // ============================================================================ rose: the device's host
@@ -313,6 +319,8 @@ int run_dev(const std::string &bdf, uint64_t iova, uint64_t len, uint16_t port, 
     if (!v.map_dma(loc, iova + (256ULL << 20), LOC_LEN)) { v.close_all(); return 1; }
     mine.loc_iova = iova + (256ULL << 20); mine.loc_len = LOC_LEN;
     loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, ra_off, 0, 0));
+    loom_switch::csr_write(t_qp, loom_switch::ORD_CTL, g_ord);
+    if (g_ord) printf("ORD_CTL %#lx (quiet %lu cycles, release delay %lu cycles)\n", (unsigned long) g_ord, (unsigned long) (g_ord & 0xffff), (unsigned long) (g_ord >> 16));
     printf("dev: local buffer %lu MiB at IOVA %#lx\n", (unsigned long) (LOC_LEN >> 20), (unsigned long) mine.loc_iova);
     printf("dev: IOVA [%#lx, %#lx) -> uwin [0, %#lx); BAR%d imported at VA %p = export 1; read-ahead %s\n",
            (unsigned long) iova, (unsigned long) (iova + len), (unsigned long) len, PT_BAR, bar_va, ra_off ? "off" : "on");
@@ -942,6 +950,8 @@ int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
     t_data->importDmabuf(dbuf, bar_va);
     loom_switch::program_export(t_qp, 1, t_data->getCtid(), bar_va, v.bar_size);
     loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, ra_off, 0, 0));
+    loom_switch::csr_write(t_qp, loom_switch::ORD_CTL, g_ord);
+    if (g_ord) printf("ORD_CTL %#lx (quiet %lu cycles, release delay %lu cycles)\n", (unsigned long) g_ord, (unsigned long) (g_ord & 0xffff), (unsigned long) (g_ord >> 16));
 
     const int fd = connect_or_accept("", uint16_t(port + 1));
     mine.magic = vm::MAGIC; mine.ctid = uint32_t(t_data->getCtid()); mine.r_ref = loom_switch::export_ref(1);
@@ -1338,6 +1348,8 @@ int run_drv(const std::string &ip, uint64_t len, uint16_t port, const std::strin
     memset(d.e + E_RING, 0, QLEN * sizeof(Desc));
     loom_switch::program_export(t_qp, 1, t_data.getCtid(), d.e, len);
     loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, true, 0, 0));
+    loom_switch::csr_write(t_qp, loom_switch::ORD_CTL, g_ord);
+    if (g_ord) printf("ORD_CTL %#lx (quiet %lu cycles, release delay %lu cycles)\n", (unsigned long) g_ord, (unsigned long) (g_ord & 0xffff), (unsigned long) (g_ord >> 16));
 
     const int fd = connect_or_accept(ip, uint16_t(port + 1));
     DrvHello mine{MAGIC, uint32_t(t_data.getCtid()), loom_switch::export_ref(1), len, reinterpret_cast<uint64_t>(staging)};
@@ -1429,6 +1441,8 @@ int main(int argc, char **argv) {
         else if (a == "--order-size")     order_size = strtoull(next(), nullptr, 0);
         else if (a == "--raw-iters")      raw_iters = atoi(next());
         else if (a == "--w32")            w32 = true;
+        else if (a == "--ord-quiet")      g_ord |= strtoull(next(), nullptr, 0) & 0xffff;
+        else if (a == "--ord-delay")      g_ord |= (strtoull(next(), nullptr, 0) & 0xffff) << 16;
         else { dev = false; ip.clear(); break; }
     }
     const uint64_t len = mb << 20;

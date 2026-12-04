@@ -27,6 +27,8 @@ constexpr uint32_t EXP_PID         = 178;  // the landing address space
 constexpr uint32_t EXP_BASE        = 179;  // the landing VA
 constexpr uint32_t EXP_LEN         = 180;
 constexpr uint32_t EXP_COMMIT      = 181;
+constexpr uint32_t ORD_CTL         = 216;  // [15:0] quiet-bus cycles a loom_rd turn waits for; [31:16] loom_rx release delay (jigsaw U4/U2)
+constexpr uint32_t ORD_CNT         = 217;  // 217 turns queued with the bus busy, 218 cycles waiting for quiet, 219 cycles held by the delay
 constexpr uint32_t RD_CTL          = 184;  // [5:0] the QP owner the get responses go out on; [8] read-ahead off; [9] early start
 // Gets (loom_ctrl.sv 136-143): a read of an rdma window is a get
 constexpr uint32_t GET_SENT        = 136;  // get requests sent

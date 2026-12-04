@@ -2699,6 +2699,120 @@ initial begin
     end
     $display("%s T55 (C3) R waits for every write landed before the answer", (errors == e0) ? "ok  " : "FAIL");
 
+    // --- T56 (examples/jigsaw DESIGN.md U4): a PCIe core can hold a device's posted writes behind this switch's
+    //     backpressure while the device's read completion reaches loom_rd on another path; the turn barrier covers
+    //     only W beats the bus has handed over. 32 bursts of 4 KiB back up on the bus (issued back to back, as a
+    //     bridge with writes in flight does; the ack window held), then a get comes. ORD_CTL 0: the answer goes out
+    //     ahead of writes the bus presented before it (U4 reproduced); ORD_CTL quiet 32: behind all of them ---
+    e0 = errors;
+    begin
+        logic [63:0] v;
+        csr_rd(216, v); `CHECK(v == 64'd0, $sformatf("T56: ORD_CTL resets to %h", v))
+    end
+    for (int q = 0; q < 2; q++) begin
+        int n_ing, at, nb;
+        bit wdone;
+        logic [63:0] b0, b1, w0, w1;
+        n_ing = 0; at = -1; nb = 0; wdone = 0;
+        clear();
+        csr_wr(216, q ? 64'd32 : 64'd0);
+        csr_rd(217, b0); csr_rd(218, w0);
+        csr_wr(66, 64'd1);
+        acks_on = 0;
+        uwin_lock.get();
+        fork
+            begin   // AW: 32 bursts back to back
+                for (int b = 0; b < 32; b++) begin
+                    @(negedge aclk);
+                    axi_udata.awaddr = 64'h0800_0000 + U2 + 64'h3_0000 + 64'h1000 * b; axi_udata.awlen = 8'd63;
+                    axi_udata.awid = 6'(uwin_id++); axi_udata.awvalid = 1;
+                    do @(posedge aclk); while (!axi_udata.awready);
+                end
+                @(negedge aclk); axi_udata.awvalid = 0;
+            end
+            begin   // W: every beat, no gaps
+                @(negedge aclk);
+                for (int j = 0; j < 32 * 64; j++) begin
+                    axi_udata.wdata = pat(U2 + 64'h3_0000 + 64 * j); axi_udata.wstrb = '1;
+                    axi_udata.wlast = (j % 64 == 63); axi_udata.wvalid = 1;
+                    do @(posedge aclk); while (!axi_udata.wready);
+                    @(negedge aclk);
+                end
+                axi_udata.wvalid = 0;
+            end
+            begin   // B: one per burst
+                while (nb < 32) begin @(posedge aclk); if (axi_udata.bvalid) nb++; end
+                wdone = 1;
+            end
+        join_none
+        repeat (400) @(posedge aclk);
+        rx_get(7, 64'h3000, gword(64, {8'd2, 40'h4_0000}));
+        repeat (300) @(posedge aclk);
+        acks_on = 1;
+        wait (wdone);
+        uwin_lock.put();
+        quiesce();
+        foreach (net_req[i]) begin
+            if (net_req[i].rd && at < 0) at = n_ing;
+            if (!net_req[i].rd) n_ing++;
+        end
+        csr_rd(217, b1); csr_rd(218, w1);
+        if (q == 0) begin
+            `CHECK(n_ing == 32 && at >= 0 && at < n_ing,
+                   $sformatf("T56: ORD_CTL 0: the answer went out after %0d of %0d packets (U4 expected: ahead of some)", at, n_ing))
+            `CHECK(b1 > b0, "T56: ORD_CTL 0: no turn counted as queued while the bus was busy (word 217)")
+        end else begin
+            `CHECK(n_ing == 32 && at == n_ing,
+                   $sformatf("T56: quiet 32: the answer went out after %0d of %0d packets", at, n_ing))
+            `CHECK(w1 > w0, "T56: quiet 32: no cycle counted as waiting for the quiet bus (word 218)")
+        end
+        csr_wr(66, 64'd16); csr_wr(216, 64'd0);
+        clear();
+    end
+    $display("%s T56 (U4) ORD_CTL quiet: the answer waits for writes the bus presented but had not handed over", (errors == e0) ? "ok  " : "FAIL");
+
+    // --- T57 (examples/jigsaw DESIGN.md U2, diagnosis): ORD_CTL [31:16] = 200 holds R 200 cycles after the data's
+    //     write completed (T44's case) ---
+    e0 = errors;
+    begin
+        logic [AXI_DATA_BITS-1:0] gb [$], ab [$];
+        logic [47:0] ava;
+        logic [63:0] d0, d1;
+        int alen, i_d, k;
+        gb.delete(); ab.delete();
+        clear();
+        csr_wr(216, 64'd200 << 16);
+        csr_rd(219, d0);
+        uread(U3 + 64'h900, 0, 6, 1, 5);
+        quiesce();
+        k = 0;
+        foreach (net_req[i]) begin
+            if (net_req[i].va == {8'hFF, 40'd0} && n_d[k][7:0] == 8'd3) gb.push_back(n_d[k]);
+            k += net_req[i].beats;
+        end
+        clear_net();
+        rx_lock.get(); rx_packet(64, gb, {8'hFF, 40'd0}); rx_lock.put();
+        quiesce();
+        ava = net_req[0].va; alen = net_req[0].len;
+        foreach (n_d[i]) ab.push_back(n_d[i]);
+        clear_net();
+        lcmp_dly = 300;
+        i_d = wr1_post.size();
+        rx_bulk(2, 64'h8000, 4096);
+        rx_lock.get(); rx_packet(alen, ab, ava); rx_lock.put();
+        quiesce();
+        repeat (600) @(posedge aclk);
+        csr_rd(219, d1);
+        `CHECK(r_t.size() == 1 && wr1_post.size() > i_d && wr1_cmp[i_d] >= 0 && r_t[0] >= wr1_cmp[i_d] + 200,
+               $sformatf("T57: R at cycle %0d; the data's write completed at %0d (R must come 200 later)",
+                         (r_t.size() != 0) ? r_t[0] : -1, (wr1_post.size() > i_d) ? wr1_cmp[i_d] : -1))
+        `CHECK(d1 >= d0 + 200, $sformatf("T57: word 219 counted %0d cycles held", d1 - d0))
+        lcmp_dly = LCMP_DEF;
+        csr_wr(216, 64'd0);
+        clear();
+    end
+    $display("%s T57 (U2) ORD_CTL delay: R is held the given cycles after the earlier writes completed", (errors == e0) ? "ok  " : "FAIL");
+
     if (errors == 0) $display("TB PASS (tb_loom_switch_top)");
     else             $display("TB FAIL (tb_loom_switch_top): %0d errors", errors);
     $finish;
