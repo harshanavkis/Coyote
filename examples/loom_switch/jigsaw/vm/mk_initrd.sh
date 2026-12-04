@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The guest for Jigsaw on Loom: the hosts' own kernel (6.18.63, stock) and an initramfs with a static busybox, the
 # stock modules virt-dma, ptdma and dmatest, and an init that runs one test and powers off.
-#   mk_initrd.sh [out_dir]          -> out_dir/initrd.cpio.gz (default examples/jigsaw/vm/out)
+#   mk_initrd.sh [out_dir]          -> out_dir/initrd.cpio.gz (default examples/loom_switch/jigsaw/vm/out)
 # The test is chosen on the kernel command line, jig=<mode>:
 #   lspci    list the guest's PCI devices
 #   regs     the PTDMA function's queue registers, read through its BAR2 (devmem)

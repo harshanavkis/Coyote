@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Jigsaw on Loom, step 1: does PTDMA accept its queue registers as aligned 8 B pairs? (no Loom, one host)
-# ptq_bench (host DRAM -> host DRAM, one PTDMA engine under examples/jigsaw/ptdma/ptdma_q.ko) with pair8=0 and pair8=1,
+# ptq_bench (host DRAM -> host DRAM, one PTDMA engine under examples/loom_switch/ptdma/ptdma_q.ko) with pair8=0 and pair8=1,
 # interleaved, ROUNDS rounds. PASS: every pair8=1 run ends like the pair8=0 runs (copies verified, 0 "head ahead of
 # data", 0 flags ahead of their data) and dmesg shows no PTDMA / IOMMU errors.
 #   run_pair8_local.sh [host=rose] [bdf=0000:e8:00.2]
 set -u
 H=${1:-rose}; B=${2:-0000:e8:00.2}
-C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/jigsaw/ptdma
+C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/ptdma
 PQ=/home/harshanavkis/loom-experiments/ptdma_q          # ptq_claim.sh (binds/unbinds; unloads ptdma_q when idle)
 BENV=/home/harshanavkis/loom-experiments/bench_env.sh
 NUMA="/nix/store/4sjg21zq04394ci22lj67vgpw7ykw9bg-numactl-2.0.18/bin/numactl -C 32,33 -m 1"

@@ -2,7 +2,7 @@
 # Jigsaw on Loom: exact bytes on hardware (DESIGN.md U1, U5): loom_bytes --mem on rose, --probe on amy.
 #   run_bytes.sh        env: IMG (card image), SETUP=1 (set the cards up even if Loom's driver is loaded), PORT
 set -u
-C=/scratch/harshanavkis/loom-proj/Coyote; SW=$C/examples/jigsaw/sw/build
+C=/scratch/harshanavkis/loom-proj/Coyote; SW=$C/examples/loom_switch/sw/build
 IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-f6m/hw/bitstreams/cyt_top.bit}
 ROSE_IP=131.159.102.21; PORT=${PORT:-22500}
 OUT=/home/harshanavkis/loom-experiments/jigsaw/$(date -u +%Y%m%d_%H%M%S)_bytes; mkdir -p $OUT

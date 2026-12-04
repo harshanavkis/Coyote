@@ -77,6 +77,17 @@ static unsigned int qlen = 128;
 module_param(qlen, uint, 0444);
 MODULE_PARM_DESC(qlen, "descriptors in the ring, power of two, 32..8192 (default 128)");
 
+/*
+ * JIGSAW (examples/jigsaw, 2026-11-17): pair8 = 1 writes the queue registers only as aligned 8 B pairs, the way a
+ * driver must when its stores cross Loom (loom_ingress drops 8 B words with partial byte enables):
+ *   {Q_CONTROL 0x0, Q_TAIL_LO 0x4} and {Q_HEAD_LO 0x8, Q_INT_ENABLE 0xC}, both halves known to the driver.
+ * The global registers and the W1C Q_INT_STATUS (0x10, unknown neighbour 0x14) stay 4 B: across Loom the device
+ * host's agent writes them once through vfio-pci. pair8 = 0 is the original driver.
+ */
+static bool pair8;
+module_param(pair8, bool, 0444);
+MODULE_PARM_DESC(pair8, "write queue registers as aligned 8 B pairs only (Jigsaw-on-Loom test, default 0)");
+
 static char *uwin_bdf;
 module_param(uwin_bdf, charp, 0444);
 MODULE_PARM_DESC(uwin_bdf, "PCI name of this host's U280 (e.g. 0000:e1:00.0): its uwin is the only MMIO a copy may touch");
@@ -344,8 +355,14 @@ static int ptq_put_desc(struct ptq_dev *d, dma_addr_t s, dma_addr_t t, u32 len)
 
 static void ptq_kick(struct ptq_dev *d)
 {
+	u32 tail = ring_lo(d) + (d->submitted % qlen) * sizeof(struct ptq_desc);
+
 	wmb();		/* descriptors in memory before the engine sees the new tail */
-	iowrite32(ring_lo(d) + (d->submitted % qlen) * sizeof(struct ptq_desc), d->q + Q_TAIL_LO);
+	if (pair8) {	/* one 8 B write: {Q_CONTROL = qcontrol | RUN, Q_TAIL_LO = tail} */
+		writeq(((u64)tail << 32) | (d->qcontrol | CMD_Q_RUN), d->q + Q_CONTROL);
+		return;
+	}
+	iowrite32(tail, d->q + Q_TAIL_LO);
 	iowrite32(d->qcontrol | CMD_Q_RUN, d->q + Q_CONTROL);
 }
 
@@ -368,9 +385,14 @@ static int ptq_segs(struct ptq_dev *d, struct ptq_segs __user *arg)
 /* back to a fresh queue: head = tail = ring start, nothing submitted (after every open, both modes) */
 static void ptq_reset_ring(struct ptq_dev *d)
 {
-	iowrite32(d->qcontrol, d->q + Q_CONTROL);
-	iowrite32(ring_lo(d), d->q + Q_TAIL_LO);
-	iowrite32(ring_lo(d), d->q + Q_HEAD_LO);
+	if (pair8) {	/* {Q_CONTROL = qcontrol (stopped), Q_TAIL_LO = ring}, then {Q_HEAD_LO = ring, Q_INT_ENABLE = 0} */
+		writeq(((u64)ring_lo(d) << 32) | d->qcontrol, d->q + Q_CONTROL);
+		writeq((u64)ring_lo(d), d->q + Q_HEAD_LO);
+	} else {
+		iowrite32(d->qcontrol, d->q + Q_CONTROL);
+		iowrite32(ring_lo(d), d->q + Q_TAIL_LO);
+		iowrite32(ring_lo(d), d->q + Q_HEAD_LO);
+	}
 	d->submitted = d->done_cache = 0;
 }
 
@@ -589,15 +611,26 @@ static int ptq_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	iowrite32(0, d->regs + CMD_REQID_CONFIG_OFFSET);
 	d->q = d->regs + CMD_Q_STATUS_INCR;
 	d->q_phys = pci_resource_start(pdev, PTQ_BAR) + CMD_Q_STATUS_INCR;
-	iowrite32(0, d->q + Q_INT_ENABLE);
-	iowrite32(0, d->q + Q_CONTROL);
+	if (pair8) {	/* {CONTROL 0, TAIL 0}, {HEAD 0, INT_ENABLE 0} */
+		writeq(0, d->q + Q_CONTROL);
+		writeq(0, d->q + Q_HEAD_LO);
+	} else {
+		iowrite32(0, d->q + Q_INT_ENABLE);
+		iowrite32(0, d->q + Q_CONTROL);
+	}
 	ioread32(d->q + Q_INT_STATUS_RD);
 	ioread32(d->q + Q_STATUS);
 	iowrite32(SUPPORTED_INTERRUPTS, d->q + Q_INT_STATUS);
 	d->qcontrol = FIELD_PREP(CMD_Q_SIZE, (ffs(qlen) - 2) & 0x1f) | (upper_32_bits(d->ring_dma) << 16);
-	iowrite32(ring_lo(d), d->q + Q_TAIL_LO);
-	iowrite32(ring_lo(d), d->q + Q_HEAD_LO);
-	iowrite32(d->qcontrol, d->q + Q_CONTROL);
+	if (pair8) {	/* {HEAD ring, INT_ENABLE 0}, then {CONTROL qcontrol, TAIL ring} */
+		writeq((u64)ring_lo(d), d->q + Q_HEAD_LO);
+		writeq(((u64)ring_lo(d) << 32) | d->qcontrol, d->q + Q_CONTROL);
+	} else {
+		iowrite32(ring_lo(d), d->q + Q_TAIL_LO);
+		iowrite32(ring_lo(d), d->q + Q_HEAD_LO);
+		iowrite32(d->qcontrol, d->q + Q_CONTROL);
+	}
+	dev_info(&pdev->dev, "ptdma_q: pair8=%d\n", pair8);
 
 	{
 		struct iommu_domain *dom = iommu_get_domain_for_dev(dev);
@@ -634,7 +667,10 @@ static void ptq_remove(struct pci_dev *pdev)
 	mutex_lock(&d->lock);
 	ptq_drop_all(d);
 	mutex_unlock(&d->lock);
-	iowrite32(0, d->q + Q_CONTROL);		/* stop the queue */
+	if (pair8)				/* stop the queue: {CONTROL 0, TAIL unchanged} */
+		writeq(((u64)ioread32(d->q + Q_TAIL_LO) << 32), d->q + Q_CONTROL);
+	else
+		iowrite32(0, d->q + Q_CONTROL);	/* stop the queue */
 	if (!d->wedged)
 		dma_free_coherent(&pdev->dev, PAGE_ALIGN(qlen * sizeof(struct ptq_desc)), d->ring, d->ring_dma);
 	pci_iounmap(pdev, d->regs);

@@ -13,9 +13,10 @@
 #                                  RO_OFF="rose" (or "amy rose"): clear relaxed ordering on that U280 after setup
 #                                  part rw: rose read-ahead on, wr only (device -> host writes)
 #                                  part ro: rose read-ahead on, order only (copy ORDER_SIZE + flag; flag checked, no register read)
+#                                  NOSETUP=1: the cards are already up with $IMG (test_image.sh)
 #                                  DEV_EXTRA="--ord-quiet 64" / AMY_EXTRA="--ord-delay 200": ORD_CTL (jigsaw U4 / U2)
 set -u
-C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/jigsaw; SW=$J/sw/build
+C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/jigsaw; SW=$J/sw/build
 IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-f6m/hw/bitstreams/cyt_top.bit}   # md5 33bafffc, RTL = 60c35ae3
 ROSE_IP=131.159.102.21; BDF=${BDF:-0000:e9:00.2};   # e8:00.2 on rose: DMA broken since vfio-pci FLRed it (11-17)
  PORT=${PORT:-22300}; MB=${MB:-32}
@@ -23,7 +24,7 @@ ITERS=${ITERS:-1000}; SIZES=${SIZES:-64,256,4096,65536,1048576}; BW_ITERS=${BW_I
 RING=${RING:-remote}   # local = diagnostic: descriptor ring in rose's memory (2 MiB), written by amy through Loom
 BENV=/home/harshanavkis/loom-experiments/bench_env.sh
 NUMA="/nix/store/4sjg21zq04394ci22lj67vgpw7ykw9bg-numactl-2.0.18/bin/numactl -C 32,33 -m 1"
-OUT=/home/harshanavkis/loom-experiments/jigsaw/$(date -u +%Y%m%d_%H%M)_remote_ptdma_ring${RING:-remote}; mkdir -p $OUT
+OUT=/home/harshanavkis/loom-experiments/jigsaw/$(date -u +%Y%m%d_%H%M%S)_remote_ptdma_ring${RING:-remote}; mkdir -p $OUT
 exec > >(tee $OUT/run.log) 2>&1
 for s in $(ls -t /run/user/$(id -u)/vscode-ssh-auth-sock-* $HOME/.ssh/agent/s.* 2>/dev/null); do
     SSH_AUTH_SOCK=$s timeout 5 ssh-add -l >/dev/null 2>&1 && { export SSH_AUTH_SOCK=$s; break; }; done
@@ -56,13 +57,17 @@ for h in amy rose; do
 done
 (cd $C && git log -1 --format='HEAD %h %s' && git diff --stat 60c35ae3 HEAD -- hw examples/loom_switch/hw cmake) | tee $OUT/provenance.txt
 
-echo "== $(date -u +%T) cards: $IMG on amy + rose (V80s untouched)"
-for try in 1 2; do
-    $C/scripts/fpga/setup_loom_hosts.sh $IMG none amy rose > $OUT/setup.try$try.log 2>&1
-    [ "$(grep -c '^SETUP OK' $OUT/setup.try$try.log)" = 2 ] && break
-done
-grep -E '^SETUP|FAILED' $OUT/setup.try$try.log
-[ "$(grep -c '^SETUP OK' $OUT/setup.try$try.log)" = 2 ] || { echo "REMOTE PTDMA FAILED: setup"; exit 1; }
+if [ "${NOSETUP:-0}" = 1 ]; then   # the caller (test_image.sh) has set the cards up with $IMG
+    echo "== $(date -u +%T) cards: set up by the caller with $IMG"
+else
+    echo "== $(date -u +%T) cards: $IMG on amy + rose (V80s untouched)"
+    for try in 1 2; do
+        $C/scripts/fpga/setup_loom_hosts.sh $IMG none amy rose > $OUT/setup.try$try.log 2>&1
+        [ "$(grep -c '^SETUP OK' $OUT/setup.try$try.log)" = 2 ] && break
+    done
+    grep -E '^SETUP|FAILED' $OUT/setup.try$try.log
+    [ "$(grep -c '^SETUP OK' $OUT/setup.try$try.log)" = 2 ] || { echo "REMOTE PTDMA FAILED: setup"; exit 1; }
+fi
 
 for h in amy rose; do on $h "$BENV on > /dev/null; $BENV show" > $OUT/bench_env_$h.txt; done
 for h in ${RO_OFF:-}; do   # relaxed ordering off on this host's U280 (Loom's driver enables it at probe)

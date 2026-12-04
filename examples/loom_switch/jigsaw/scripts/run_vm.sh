@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Jigsaw on Loom, VM: an unmodified QEMU (10.2, vfio-user-pci) on amy gets PTDMA on rose (0000:e9:00.2) through Loom;
-# the guest runs the hosts' own kernel (6.18.63) and its stock modules (examples/jigsaw/vm/mk_initrd.sh).
+# the guest runs the hosts' own kernel (6.18.63) and its stock modules (examples/loom_switch/jigsaw/vm/mk_initrd.sh).
 #   rose: remote_ptdma --dev --vm   (vfio-pci, IOVA = guest physical -> uwin, BAR2 export, MSI-X entries -> amy)
 #   amy:  loom_vfu                   (vfio-user server: config space, BAR2 = Loom window, guest RAM export, irqfds)
 #         qemu-system-x86_64 -device vfio-user-pci,socket=...
@@ -8,7 +8,7 @@
 #   env: IMG (card image), SETUP=1 (set the cards up even if Loom's driver is loaded), RAM_MB, DT_ITERS, DT_SIZE, DEV_EXTRA (rose agent, e.g. --ord-quiet 64)
 set -u
 MODE=${1:-regs}
-C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/jigsaw; SW=$J/sw/build; VMD=$J/vm/out
+C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/jigsaw; SW=$J/sw/build; VMD=$J/vm/out
 IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-f6m/hw/bitstreams/cyt_top.bit}
 ROSE_IP=131.159.102.21; BDF=${BDF:-0000:e9:00.2}; PORT=${PORT:-22400}; RAM_MB=${RAM_MB:-120}
 KERNEL=/nix/store/9a4c50ars2xirjdncnk198za96zf0wbh-linux-6.18.63/bzImage

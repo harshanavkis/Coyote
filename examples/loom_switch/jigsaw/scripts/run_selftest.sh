@@ -10,9 +10,9 @@
 set -u
 MODE=${MODE:-selftest}
 H=${1:-rose}; BDF=${2:-0000:e9:00.2}   # e8:00.2 on rose: DMA broken since vfio-pci FLRed it (11-17)
-C=/scratch/harshanavkis/loom-proj/Coyote; SW=$C/examples/jigsaw/sw/build
+C=/scratch/harshanavkis/loom-proj/Coyote; SW=$C/examples/loom_switch/jigsaw/sw/build
 IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-f6m/hw/bitstreams/cyt_top.bit}
-OUT=/home/harshanavkis/loom-experiments/jigsaw/$(date -u +%Y%m%d_%H%M)_${MODE}_$H; mkdir -p $OUT
+OUT=/home/harshanavkis/loom-experiments/jigsaw/$(date -u +%Y%m%d_%H%M%S)_${MODE}_$H; mkdir -p $OUT
 exec > >(tee $OUT/run.log) 2>&1
 for s in $(ls -t /run/user/$(id -u)/vscode-ssh-auth-sock-* $HOME/.ssh/agent/s.* 2>/dev/null); do
     SSH_AUTH_SOCK=$s timeout 5 ssh-add -l >/dev/null 2>&1 && { export SSH_AUTH_SOCK=$s; break; }; done

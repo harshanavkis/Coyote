@@ -816,7 +816,7 @@ limit, the round trip in front of every 32 reads is.
 
 ## 25. Exact bytes: masked writes, byte-exact gets (2026-12-03)
 
-- Why: a driver reaching a device through Loom needs PCIe's access sizes (examples/jigsaw/DESIGN.md, C1, C2, C5). A beat
+- Why: a driver reaching a device through Loom needs PCIe's access sizes (jigsaw/DESIGN.md, C1, C2, C5). A beat
   that was not full became 8 B stores and every partly written 8 B word was dropped: a 4 B register write, an MSI
   message and the first and last bytes of an unaligned DMA were lost. A read fetched the whole lines its bytes fall in,
   which reads registers nobody asked for. Reproduced in simulation first: tb_loom_switch_top T40-T42, T47 failed.
@@ -850,7 +850,7 @@ limit, the round trip in front of every 32 reads is.
 
 ## 26. One transmit order, completion-ordered release (2026-12-03)
 
-- Why: PCIe forbids a read's answer and a read request to pass earlier posted writes (examples/jigsaw/DESIGN.md C3, C4;
+- Why: PCIe forbids a read's answer and a read request to pass earlier posted writes (jigsaw/DESIGN.md C3, C4;
   measured: the driver saw a completion register before the data in 7, 14 and 2 of 1,000 copies). Reproduced in
   simulation: T43 (loom_rd's answer went out after 1 of 3 packets the device wrote before; sq_wr alternated), T44 (R
   reached the CPU while the data's landing write was still in the shell: last = 0, no completion), T45 (a get passed
@@ -883,7 +883,7 @@ limit, the round trip in front of every 32 reads is.
 - Image loom-switch-exord (25 + 26, md5 26b72b23, post-route WNS -2.913 ns; worst path loom_ingress o_mask -> the
   local masked-write run search -> the data FIFO's read enable, 20 logic levels; the CMAC's txoutclk went from -0.055
   to -1.164 ns). On amy and rose: every CPU store of 1, 2, 4 and 8 B at every offset lands exactly (f6m: only aligned
-  8 B); a guest's stock ptdma driver passes dmatest with MSI-X through Loom (examples/jigsaw README). Two open points:
+  8 B); a guest's stock ptdma driver passes dmatest with MSI-X through Loom (jigsaw/README.md). Two open points:
   - U5 answered no: a CPU load of 1-4 B reaches the switch as a read to the end of its line (loads of the last bytes of
     an export that ends 4 B into a line come back all ones). The bridge's read user bits carry no byte enables (PG302).
   - C3 is not closed on hardware: in 1 MiB device-to-host copies the head register still overtook the data in 1-10 of

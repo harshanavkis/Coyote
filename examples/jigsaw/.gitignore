@@ -1,4 +1,0 @@
-ptdma/ptq_bench
-ptdma/*.ko.*
-sw/src/*.pre_*
-vm/out/

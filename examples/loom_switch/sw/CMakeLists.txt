@@ -46,3 +46,7 @@ target_link_libraries(csrs PUBLIC Coyote pthread)
 
 add_executable(read_probe ${TARGET_DIR}/read_probe.cpp)
 target_link_libraries(read_probe PUBLIC Coyote pthread)
+
+# Exact bytes on hardware (jigsaw/DESIGN.md U1 stores of 1-8 B at every offset, U5 load sizes); regress.sh step B
+add_executable(loom_bytes ${TARGET_DIR}/loom_bytes.cpp)
+target_link_libraries(loom_bytes PUBLIC Coyote pthread)

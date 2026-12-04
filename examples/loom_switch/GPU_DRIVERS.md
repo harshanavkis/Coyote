@@ -14,7 +14,7 @@ from amy through Loom, 1 MiB device-to-host copies:
 - Completion learned by **reading a device register** (PTDMA's head register, polled through Loom): in 1-10 of every
   1,000 copies the register said "done" before all the data had landed. The data always arrived shortly after; none
   was lost or wrong. Relaxed ordering on or off at either U280 makes no difference. The cause is not settled: device
-  writes held inside rose's U280 while its switch back-pressures the bridge (examples/jigsaw/DESIGN.md U4), or amy's card
+  writes held inside rose's U280 while its switch back-pressures the bridge (jigsaw/DESIGN.md U4), or amy's card
   reporting writes complete before they are visible (U2). `ORD_CTL` (DESIGN.md 27) is the experiment that decides.
 - Completion learned from **memory the device writes**: a flag PTDMA writes after each copy was never early (0 of
   3,000); a guest's stock `ptdma` driver, woken by MSI-X through Loom, passed `dmatest` with 1 MiB buffers (1,000

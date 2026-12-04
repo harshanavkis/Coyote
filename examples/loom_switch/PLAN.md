@@ -306,6 +306,15 @@ can be up to 128 MB (a 64 MiB push fits one binding).
 
 ## Running
 
+- **Build and test an image in two commands (2026-12-04)**, from clara, in tmux:
+  - `examples/loom_switch/build_sw.sh` - all software for the hosts' kernel: Loom's tools (`sw/build`, incl.
+    `loom_bytes`), libvfio-user (outside the repo), the Jigsaw programs (`jigsaw/sw/build`), the PTDMA modules and
+    the regression's copy, the VM guest's initramfs, Loom's driver if missing. Up-to-date parts are skipped.
+  - `examples/loom_switch/test_image.sh <image.bit> [baseline metrics.tsv]` - sets the cards up once and runs the
+    regression (steps 3BGLPRCS), PTDMA through Loom (8 B pairs, 4 B stores), the 1 MiB ordering cases (polled and
+    flag), the MSI-X check and the VM (register reads, dmatest 16 KiB and 1 MiB); writes
+    `~/loom-experiments/test_image/<time>_<image>/summary.txt`, a few lines per step. `QUICK=1` for a smoke test,
+    `ORD_AB=1` for the ORD_CTL A/B (DESIGN.md 27). After a bitstream build: `scripts/fpga/wait_build.sh`, then this.
 - Block TBs (any host with Vivado):
   `/scratch/harshanavkis/loom-proj/Coyote/examples/loom_switch/hw/tb/run_tbs.sh`
 - The shell window's block design:
