@@ -5,7 +5,7 @@
 #   amy:  loom_vfu                   (vfio-user server: config space, BAR2 = Loom window, guest RAM export, irqfds)
 #         qemu-system-x86_64 -device vfio-user-pci,socket=...
 #   run_vm.sh [mode]     mode = lspci | regs | dmatest (the guest's test, see mk_initrd.sh); default regs
-#   env: IMG (card image), SETUP=1 (set the cards up even if Loom's driver is loaded), RAM_MB, DT_ITERS, DT_SIZE
+#   env: IMG (card image), SETUP=1 (set the cards up even if Loom's driver is loaded), RAM_MB, DT_ITERS, DT_SIZE, DEV_EXTRA (rose agent, e.g. --ord-quiet 64)
 set -u
 MODE=${1:-regs}
 C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/jigsaw; SW=$J/sw/build; VMD=$J/vm/out
@@ -58,7 +58,7 @@ grep -qx vfio-pci $OUT/rose_vfio.txt || { echo "VM FAILED: vfio-pci bind"; exit 
 for h in amy rose; do on $h "sudo dmesg | tail -1" > $OUT/dmesg_mark_$h.txt; done
 
 echo "== $(date -u +%T) rose agent, amy server, QEMU (guest mode $MODE)"
-T=1300 on rose "cd $SW && sudo timeout 1200 ./remote_ptdma --dev --vm --pci $BDF --port $PORT --ra on" > $OUT/rose.log 2>&1 & RP=$!
+T=1300 on rose "cd $SW && sudo timeout 1200 ./remote_ptdma --dev --vm --pci $BDF --port $PORT --ra on ${DEV_EXTRA:-}" > $OUT/rose.log 2>&1 & RP=$!
 sleep 3
 T=1300 on amy "cd $SW && sudo LD_LIBRARY_PATH=$SW/vmlib timeout 1200 ./loom_vfu --rose $ROSE_IP --port $PORT --sock /tmp/loom_vfu.sock --ram-mb $RAM_MB" > $OUT/amy_vfu.log 2>&1 & AP=$!
 for i in $(seq 1 120); do grep -q 'vfu: listening' $OUT/amy_vfu.log && break; grep -q FAIL $OUT/amy_vfu.log && break; sleep 1; done
