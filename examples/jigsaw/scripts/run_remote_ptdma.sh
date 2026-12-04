@@ -10,6 +10,8 @@
 # After each run: RoCE nstats on both hosts; at the end dmesg (IOMMU faults, vfio, coyote) and PTDMA back to ptdma.
 #   run_remote_ptdma.sh            (env: IMG, MB, ITERS, SIZES, BW_ITERS, PARTS="r0 r1 r2", RING=remote|local)
 #                                  AMY_EXTRA=--w32: the driver writes registers as 4 B stores (needs masked writes)
+#                                  RO_OFF="rose" (or "amy rose"): clear relaxed ordering on that U280 after setup
+#                                  part rw: rose read-ahead on, wr only (device -> host writes)
 set -u
 C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/jigsaw; SW=$J/sw/build
 IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-f6m/hw/bitstreams/cyt_top.bit}   # md5 33bafffc, RTL = 60c35ae3
@@ -61,6 +63,9 @@ grep -E '^SETUP|FAILED' $OUT/setup.try$try.log
 [ "$(grep -c '^SETUP OK' $OUT/setup.try$try.log)" = 2 ] || { echo "REMOTE PTDMA FAILED: setup"; exit 1; }
 
 for h in amy rose; do on $h "$BENV on > /dev/null; $BENV show" > $OUT/bench_env_$h.txt; done
+for h in ${RO_OFF:-}; do   # relaxed ordering off on this host's U280 (Loom's driver enables it at probe)
+    on $h "sudo setpci -s e1:00.0 CAP_EXP+8.w=0000:0010; echo \"$h U280 DevCtl: \$(sudo lspci -vvv -s e1:00.0 | grep -o 'RlxdOrd[+-]' | head -1)\"" | tee -a $OUT/relaxed_ordering.txt
+done
 echo "== $(date -u +%T) rose: PTDMA $BDF -> vfio-pci"
 on rose "sudo modprobe vfio-pci; D=/sys/bus/pci/devices/$BDF; echo | sudo tee \$D/reset_method > /dev/null; echo \"reset_method: [\$(cat \$D/reset_method)]\" >&2; echo vfio-pci | sudo tee \$D/driver_override > /dev/null; \
          [ -e \$D/driver ] && echo $BDF | sudo tee \$D/driver/unbind > /dev/null; echo $BDF | sudo tee /sys/bus/pci/drivers_probe > /dev/null; \
@@ -98,6 +103,7 @@ for p in $PARTS; do
     r2) run r2_ra_off off --phases lat,bw --sizes $SIZES --iters $ITERS --bw-iters $BW_ITERS || ok=0 ;;
     r3) run r3_dir_ra_on on --phases wr,rd --sizes $SIZES --iters $ITERS --bw-iters $BW_ITERS || ok=0 ;;
     r4) run r4_dir_ra_off off --phases rd --sizes $SIZES --iters $ITERS --bw-iters $BW_ITERS || ok=0 ;;
+    rw) run rw_ra_on on --phases wr --sizes $SIZES --iters $ITERS --bw-iters $BW_ITERS || ok=0 ;;
     esac
 done
 

@@ -1020,10 +1020,13 @@ struct Driver {
     uint32_t rd32(uint32_t off) const { return *reinterpret_cast<volatile uint32_t *>(regs + off); }
     bool w32 = false;                                    // --w32: every register write a 4 B store, as the stock driver
     void wr64(uint32_t off, uint64_t val) const {        // one aligned 8 B store, out of the WC buffer at once
-        if (w32) {                                       // or two 4 B stores, the high register first (TAIL before CONTROL)
-            *reinterpret_cast<volatile uint32_t *>(regs + off + 4) = uint32_t(val >> 32);
-            _mm_sfence();
-            *reinterpret_cast<volatile uint32_t *>(regs + off) = uint32_t(val);
+        if (w32) {                                       // or two 4 B stores, in the stock driver's order: a CONTROL
+            // that starts the queue goes after TAIL; any other (one that stops it) goes first, else the engine runs to
+            // the new TAIL while still running (2026-12-04: TAIL = 0 before the stop made it run through the ring)
+            const bool start = off == Q_CONTROL && (uint32_t(val) & CMD_Q_RUN);
+            volatile uint32_t *lo = reinterpret_cast<volatile uint32_t *>(regs + off), *hi = lo + 1;
+            if (start) { *hi = uint32_t(val >> 32); _mm_sfence(); *lo = uint32_t(val); }
+            else       { *lo = uint32_t(val); _mm_sfence(); *hi = uint32_t(val >> 32); }
             _mm_sfence();
             return;
         }
