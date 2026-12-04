@@ -12,6 +12,7 @@
  *                      (--w32: register writes as 4 B stores, as the stock driver; needs masked writes, step 1)
  *   either side: --ord-quiet G (this switch's loom_rd turns wait for G quiet bus cycles), --ord-delay D (this switch's
  *   loom_rx holds answers D cycles after their writes completed): ORD_CTL, jigsaw DESIGN.md U4 / U2
+ *   rose (--dev, --dev --vm): --ra-drain = read-ahead's old start rule (RD_CTL[10], loom_switch DESIGN.md 28)
  *   rose alone: remote_ptdma --selftest [--pci BDF] [--iova X]       (PTDMA's DMA into DRAM and the uwin)
  *               remote_ptdma --irq [--pci BDF] [--iova X] [--iters N] (its MSI-X entry pointed at our own address)
  *   rose for a VM on amy: remote_ptdma --dev --vm [--pci BDF] [--port P] [--ra on|off]   (amy: loom_vfu)
@@ -79,6 +80,7 @@ using clk = std::chrono::steady_clock;
 constexpr uint32_t MAGIC = 0x4a49474c;                 // "JIGL"
 constexpr uint64_t STAGING_SIZE = 1ULL << 20;
 uint64_t g_ord = 0;                                  // ORD_CTL for this switch (--ord-quiet, --ord-delay; jigsaw U4/U2)
+bool g_ra_drain = false;                              // --ra-drain: RD_CTL[10], read-ahead's old start rule (DESIGN.md 28)
 constexpr uint64_t PATTERN = 0x5054444d00000000ULL;
 constexpr uint64_t POISON  = 0xa5a5a5a5a5a5a5a5ULL;
 
@@ -318,7 +320,8 @@ int run_dev(const std::string &bdf, uint64_t iova, uint64_t len, uint16_t port, 
     for (uint64_t k = LOC_HALF / 8; k < LOC_LEN / 8; k++) loc[k] = POISON;
     if (!v.map_dma(loc, iova + (256ULL << 20), LOC_LEN)) { v.close_all(); return 1; }
     mine.loc_iova = iova + (256ULL << 20); mine.loc_len = LOC_LEN;
-    loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, ra_off, 0, 0));
+    loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, ra_off, 0, 0) |
+                                                          (g_ra_drain ? loom_switch::RD_CTL_RA_DRAIN : 0));
     loom_switch::csr_write(t_qp, loom_switch::ORD_CTL, g_ord);
     if (g_ord) printf("ORD_CTL %#lx (quiet %lu cycles, release delay %lu cycles)\n", (unsigned long) g_ord, (unsigned long) (g_ord & 0xffff), (unsigned long) (g_ord >> 16));
     printf("dev: local buffer %lu MiB at IOVA %#lx\n", (unsigned long) (LOC_LEN >> 20), (unsigned long) mine.loc_iova);
@@ -949,7 +952,8 @@ int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
     void *bar_va = loom_switch::reserve_va(v.bar_size);
     t_data->importDmabuf(dbuf, bar_va);
     loom_switch::program_export(t_qp, 1, t_data->getCtid(), bar_va, v.bar_size);
-    loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, ra_off, 0, 0));
+    loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, ra_off, 0, 0) |
+                                                          (g_ra_drain ? loom_switch::RD_CTL_RA_DRAIN : 0));
     loom_switch::csr_write(t_qp, loom_switch::ORD_CTL, g_ord);
     if (g_ord) printf("ORD_CTL %#lx (quiet %lu cycles, release delay %lu cycles)\n", (unsigned long) g_ord, (unsigned long) (g_ord & 0xffff), (unsigned long) (g_ord >> 16));
 
@@ -1438,6 +1442,7 @@ int main(int argc, char **argv) {
         else if (a == "--mb")             mb = strtoull(next(), nullptr, 0);
         else if (a == "--port")           port = uint16_t(atoi(next()));
         else if (a == "--ra")             ra_off = std::string(next()) == "off";
+        else if (a == "--ra-drain")       g_ra_drain = true;
         else if (a == "--ring")           ring_local = std::string(next()) == "local";
         else if (a == "--phases")         phases = next();
         else if (a == "--sizes")          sizes = parse_list(next());
