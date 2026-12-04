@@ -112,6 +112,14 @@ completions" and its AXI master up to 32 outstanding reads (PG194 v3.0,
 Master Bridge; `c_m_axi_num_write` choices 2..32); the shell crossbar also
 tops out at 32. More reads in flight would need our own PCIe completer in
 place of the XDMA's bridge in the static region.
+Checked again 2026-12-04: the QDMA's bridge master (our IP since section 14)
+offers c_m_axi_num_read 2..32 only (the generated IP's choice list); the
+open-source alternative for UltraScale+ (verilog-pcie, as in Corundum:
+pcie_us_axi_master_rd) passes one command register between its AR side and
+its completion side, so ~2 reads in flight. Our own completer on the hard
+block's CQ/CC interfaces would mean replacing the QDMA, which also carries
+the host DMA. Filling 12.2 GB/s over a 6.3-7.3 us get round trip with 256 B
+reads takes ~300-350 in flight.
 
 Even at 32, gets stay ~10x below puts. Reaching RDMA's 12.2 GB/s across a
 6.6 us round trip needs ~80 KB in flight: ~315 reads of 256 B (the V80's
@@ -582,7 +590,8 @@ limit, the round trip in front of every 32 reads is.
   get), any packet or store landing on this host, and any write into the
   uwin; fetches after a drop are fresh, reads attached before it are
   answered from their blocks (issued before the reader could know). A new
-  stream waits for the old blocks to drain and, after a landing or a uwin
+  stream waits for the old blocks to drain (until 2026-12-04; section 28:
+  now only until they are requested) and, after a landing or a uwin
   write, 512 quiet cycles. CPU loads (lines twice, out of order) rarely form
   streams.
   The first build (loom-switch-reads, 2026-10-26; measured
@@ -901,3 +910,47 @@ limit, the round trip in front of every 32 reads is.
   O_RCALC, loom_rx D_MCALC: one cycle per run of a masked write), so the run search feeds only registers.
 - Which GPU driver paths depend on the read ordering that is still open (amdgpu, nouveau, NVIDIA's open kernel
   modules): GPU_DRIVERS.md.
+
+## 28. Read-ahead: a new stream does not wait for the last one's blocks (2026-12-04)
+
+- Hardware (exord, get_bench --dma-reps 100, ~/loom-experiments/ra64k): PTDMA copies of 64 KiB through a window are
+  bimodal, 14.6 us or 22.4 us (16 KiB: 10.6 or 17.6 us); the difference is one get round trip. Back to back, under
+  10% are fast; with 30 us between copies (--dma-gap 30) all are (64 KiB 14.67 us). The old image f6m measured
+  22.28 us on 2026-11-11; the 4.43 GB/s baseline of 2026-10-30 was the fast mode.
+- Cause: a stream fetches up to 32 pages ahead (16 at its start, doubling), so a 64 KiB copy ends with ~30 blocks out.
+  The next copy's first read drops the stream, and a new stream started only once every old block had arrived (17).
+  When they had not by the time the next copy's reads entered its second page, read-ahead began a page later, and that
+  page waited a round trip. Capping the ramp at 16 pages made 64 KiB fast but 16 MiB copies 23% slower.
+- Change (loom_read): a new stream starts once every block the dropped stream's attached reads need has been
+  requested. The dropped stream's blocks stay in the ring as old entries (n_old) right before the new stream's: the
+  new stream maps page p to ring entry p mod 32 + s_off, its first page to the entry after the last held one; the old
+  entries are given back in ring order as their answers land and their attached reads are answered, and the new
+  stream's own pages only after them (answers from two far sides can arrive out of order); every room check counts
+  both (span_left = 32 - n_old pages, one comparison each). Blocks a new stream asks for while the ring is full wait
+  for an entry; a read that would need one waits (a_hold), as before. RD_CTL[10] restores the old rule exactly (page p
+  in entry p mod 32); get_bench --ra-drain sets it, test_image.sh step ra measures both.
+- Simulation (tb_loom_switch_top): the network as a timed wire (each rdma packet back into loom_rx after a fixed
+  800-cycle one-way delay, 48 B a cycle each way, in arrival order; the far side by the host-read mock). T58: a copy
+  engine (256 B reads, 32 in flight) makes 4 copies of 64 KiB, 256 KiB apart, with a gap after each, 7 gaps, both
+  rules, every byte checked. An isolated copy takes 3,359 cycles (13.4 us; hardware 14.6). Old rule: 5,080-6,346 for
+  gaps up to 2,000 cycles (hardware 22.4 us), one of three fast at 3,000, all fast at 6,000. New rule: 4,538-4,618 at
+  gap 0, 4,038 at 500, 3,538 at 1,000, within 20 cycles of isolated from 1,500. Bound (checked, new rule): a copy takes
+  at most the isolated time plus the link time of the blocks the last copy still had out when it ended, less the gap
+  (+64 cycles): B x 4,096 B / 48 B per cycle - gap, B = 30 here, 2,560 cycles. Reason: the new copy's requests leave
+  when they would alone, and its answers can only queue behind the old blocks on the in-order return link. The
+  measured cost is about half the bound (the old blocks are partly in before the new answers are due); the old rule
+  exceeds the bound at every gap below 6,000 cycles. Prediction for hardware: the bench's gap between copies (~10 us,
+  where the old rule is occasionally fast) is above 1,500 cycles (6 us), so back-to-back 64 KiB copies should take the
+  isolated time (~14.6 us, ~4.4 GB/s; 16 KiB ~10.6 us). Not yet measured.
+- T59 (new rule): (a) T36 (a): the next stream starts while the old blocks are out, in the two entries after them,
+  answers replayed last first; (b) 30 old blocks out: the new stream gets the 2 free entries, a read of its third page
+  waits until old entries are given back; (c) a full ring: no start until it empties; (d) T33 (pages wanted by
+  attached reads not yet requested): no start until they are requested; (e) an old block's answer held back (a second
+  far side): the new stream's first page is given back only after it, and the ring ends empty. T26-T38 run with
+  RD_CTL[10]. Mutations, each caught: entries p mod 32 under the new rule (hang), start without the room check
+  (hang), attach or prefetch without the old entries (wrong data; hang), old entry given back with reads attached
+  (reads never answered), the stream's pages given back before the old entries (T59 e: an entry never returns), old entries
+  not counted at a start (wrong data), start before the wanted pages are requested (T59 d: wrong data).
+- Open: interleaved streams that each read a page or more at a time now restart without waiting, so their unused
+  blocks cost link time; the ring's 32 entries bound it, and RD_CTL[10] turns it off.
+

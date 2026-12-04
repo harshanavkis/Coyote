@@ -63,11 +63,20 @@ import lynxTypes::*;
  * dropped the stream arrived. Reads attached to a block before a drop are
  * still answered from it (they were issued before the reader could have
  * seen what dropped it), and the blocks such reads need are still fetched.
- * A new stream starts only when the dropped one's blocks have drained and,
- * after a landing or a uwin write, RA_QUIET cycles have passed (so constant
- * drops, e.g. the peer's bulk puts landing, do not keep fetching blocks that
- * are thrown away); a transfer's first read, which drops the last
- * transfer's stream, does not keep its own from starting. Streams need a page-aligned window start in the uwin.
+ * A new stream starts once every block the dropped one's attached reads
+ * need has been requested (2026-12-04; RD_CTL[10] restores the old rule:
+ * only when the dropped one's blocks have all arrived) and, after a landing
+ * or a uwin write, RA_QUIET cycles have passed (so constant drops, e.g. the
+ * peer's bulk puts landing, do not keep fetching blocks that are thrown
+ * away); a transfer's first read, which drops the last transfer's stream,
+ * does not keep its own from starting. The dropped stream's blocks still in
+ * the ring (out, or in and not yet given back) stay there as old entries,
+ * just before the new stream's: the new stream maps its first page to the
+ * entry after them (s_off), the old entries are given back in ring order as
+ * their answers land and their attached reads are answered, and the ring's
+ * room (N_BLK entries) counts both. A copy engine's back-to-back transfers
+ * thus no longer wait a round trip for the last transfer's read-ahead
+ * (T58). Streams need a page-aligned window start in the uwin.
  *
  * (RD_CTL bit 9 starts a stream on the second consecutive read instead, as
  * built first.)
@@ -144,6 +153,7 @@ module loom_read #(
     input  logic                        ra_early,      // RD_CTL[9]: start on the second consecutive read
     input  logic [5:0]                  ra_dmax,
     input  logic [5:0]                  ra_d0,
+    input  logic                        ra_drain,      // RD_CTL[10]: a stream starts only on an empty ring (old rule)
     // What drops a read-ahead stream, besides reads
     input  logic                        s_drop_store,  // an inline store landed on this host
     input  logic                        s_drop_pkt,    // a packet landed on this host
@@ -220,6 +230,13 @@ logic [VADDR_BITS-1:0]  s_base;
 logic [UWIN_BITS-1:0]   s_ustart;
 logic [UA-1:0]          s_end, s_next, s_tail, s_fetch, s_need, s_cur;
 logic [BLK_W:0]         s_d;
+// The ring: page p of the stream is entry p[12 +: BLK_W] + s_off; the n_old
+// entries just before s_tail's are a dropped stream's, given back in order
+logic [BLK_W-1:0]       s_off;
+logic [BLK_W:0]         n_old;
+// the room the ring has for the stream's pages: N_BLK less the old entries (a 6-bit subtract, so each room check is
+// one comparison, as before the old entries)
+wire  [UA-1:0]          span_left = UA'((BLK_W+1)'(N_BLK) - n_old) << 12;
 
 // The ramp's bounds (CSR; 0 or too large = the defaults)
 wire  [DW-1:0]          d_max = ((ra_dmax == 6'd0) || (int'(ra_dmax) > N_BLK)) ? DW'(N_BLK) : DW'(ra_dmax);
@@ -301,23 +318,29 @@ wire                 a_join   = o_v && a_ok && (ub_ustart == o_win) && (a_addr[U
 wire [UA-1:0]        a_b0  = {1'b0, a_addr};
 wire [UA-1:0]        a_b1  = {1'b0, a_addr[UWIN_BITS-1:12], 12'b0} + UA'(a_next);
 wire [UA-1:0]        a_pg  = {1'b0, a_line[UWIN_BITS-1:12], 12'b0};
-wire [BLK_W-1:0]     a_idx = a_pg[12 +: BLK_W];
 
 wire in_l2      = (ast == A_L2);
 wire ev_land    = s_drop_store || s_drop_pkt || s_drop_write;
-wire ring_idle  = (s_tail == s_fetch) && (s_need <= s_fetch) && !pf_v;
+wire ring_idle  = (s_tail == s_fetch) && (s_need <= s_fetch) && !pf_v && (n_old == '0);
+// a new stream may start once the dropped one's wanted blocks are all requested and the ring has an entry left
+wire ring_ok    = ra_drain ? ring_idle
+                           : ((s_need <= s_fetch) && !pf_v && ((s_fetch - s_tail) < span_left));
 wire a_win_s    = (ub_pid == s_pid) && (ub_base == s_base) && (ub_ustart == s_ustart);
 wire a_win_l    = (ub_pid == l_pid) && (ub_base == l_base) && (ub_ustart == l_ustart);
 wire a_seq      = s_act && a_ok && a_incr && a_win_s && (a_b0 == s_next);
-wire a_room     = (a_pg - s_tail) < RA_SPAN;
+wire a_room     = (a_pg - s_tail) < span_left;
 wire a_cont     = a_seq && a_room;                 // answered from the stream
 wire a_hold     = a_seq && !a_room;                // waits for the oldest page to be used up
 wire a_cont_l   = a_ok && a_incr && l_ok && a_win_l && (a_b0 == l_end);   // continues the last read
 // a stream starts where the reads, a page or more already, enter a new page
 wire a_enter    = ra_early || ((a_b0[11:0] == 12'd0) && (l_run >= 17'd4096));
-wire a_start    = !s_act && !ra_off && a_cont_l && a_enter && ring_idle &&
+wire a_start    = !s_act && !ra_off && a_cont_l && a_enter && ring_ok &&
                   (quiet == QW'(RA_QUIET)) && (ub_ustart[11:0] == 12'd0) && !ev_land;
 wire a_attach   = in_l2 && (a_cont || a_start);
+// At a start the new stream's first page takes the entry after every held one (the old stream's s_fetch); under
+// the old rule the ring is empty then, and page p is entry p mod N_BLK as before
+wire [BLK_W-1:0] off_new = ra_drain ? '0 : (s_fetch[12 +: BLK_W] + s_off - a_pg[12 +: BLK_W]);
+wire [BLK_W-1:0] a_idx   = a_pg[12 +: BLK_W] + ((in_l2 && a_start) ? off_new : s_off);
 wire ev_read    = in_l2 && s_act && !a_cont && !a_hold;
 wire ra_drop    = s_act && (ev_read || ev_land || ra_off);
 
@@ -430,14 +453,18 @@ logic             r_ra;
 logic [BLK_W-1:0] r_blk;
 
 wire [UA-1:0]    f_left  = s_end - s_fetch;
-wire             pf_go   = !pf_v && ((s_fetch - s_tail) < RA_SPAN) && (s_fetch < s_end) &&
+wire             pf_go   = !pf_v && ((s_fetch - s_tail) < span_left) && (s_fetch < s_end) &&
                            ((s_act && (s_fetch < s_cur + (UA'(s_d) << 12))) || (s_fetch < s_need));
-wire [BLK_W-1:0] f_idx   = s_fetch[12 +: BLK_W];
-wire [BLK_W-1:0] t_idx   = s_tail[12 +: BLK_W];
-// The oldest page is given back once its answer is in, no attached read is
-// still unanswered, and the stream has moved past it (or is gone)
-wire             t_free  = (s_tail != s_fetch) && b_done[t_idx] && !b_sent[t_idx] && (b_cnt[t_idx] == 7'd0) &&
-                           (!s_act || ((s_next - s_tail) >= PAGE));
+wire [BLK_W-1:0] f_idx   = s_fetch[12 +: BLK_W] + s_off;
+wire [BLK_W-1:0] t_idx   = s_tail[12 +: BLK_W] + s_off;
+wire [BLK_W-1:0] o_idx   = t_idx - BLK_W'(n_old);
+wire             st_now  = in_l2 && a_start;
+// The oldest entry is given back once its answer is in and no attached read
+// is still unanswered: a dropped stream's first (in ring order), then the
+// stream's oldest page, once the stream has moved past it (or is gone)
+wire             o_free  = (n_old != '0) && !st_now && b_done[o_idx] && !b_sent[o_idx] && (b_cnt[o_idx] == 7'd0);
+wire             t_free  = (n_old == '0) && !st_now && (s_tail != s_fetch) && b_done[t_idx] && !b_sent[t_idx] &&
+                           (b_cnt[t_idx] == 7'd0) && (!s_act || ((s_next - s_tail) >= PAGE));
 
 // Completions: a get's (its first read's slot), or a block's
 wire               c_is_slot = (int'(s_cmp_slot) < N_SLOTS);
@@ -456,6 +483,8 @@ always_ff @(posedge aclk) begin
         s_next  <= '0;
         s_cur   <= '0;
         s_d     <= '0;
+        s_off   <= '0;
+        n_old   <= '0;
         l_ok    <= 1'b0;
         l_run   <= '0;
         quiet   <= QW'(RA_QUIET);
@@ -507,12 +536,15 @@ always_ff @(posedge aclk) begin
 
         // pages: a stream starts on its first page; the prefetcher asks for
         // the next; the oldest is given back
-        if (in_l2 && a_start) begin
+        if (st_now) begin
             s_tail  <= a_pg;
             s_fetch <= a_pg;
+            s_off   <= off_new;
+            n_old   <= n_old + (BLK_W+1)'((s_fetch - s_tail) >> 12);
         end else begin
             if (pf_go) s_fetch <= s_fetch + PAGE;
             if (t_free) s_tail <= s_tail + PAGE;
+            if (o_free) n_old <= n_old - 1'b1;
         end
 
         if (pf_go) begin
@@ -532,6 +564,7 @@ always_ff @(posedge aclk) begin
             b_err [c_blk] <= s_cmp_err;
         end
         if (t_free) b_done[t_idx] <= 1'b0;
+        if (o_free) b_done[o_idx] <= 1'b0;
 
         for (int i = 0; i < N_BLK; i++)
             b_cnt[i] <= b_cnt[i] + 7'(a_attach && (a_idx == BLK_W'(i))) - 7'(r_free && r_ra && (r_blk == BLK_W'(i)));

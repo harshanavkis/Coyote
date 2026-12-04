@@ -47,7 +47,7 @@ logic [3:0]             rx_chunk;            // CSR 76, unused
 /* verilator lint_on UNUSED */
 logic [7:0]             tx_window;
 logic [PID_BITS-1:0]    rd_qp_pid;
-logic                   rd_ra_off, rd_ra_early;
+logic                   rd_ra_off, rd_ra_early, rd_ra_drain;
 logic [5:0]             rd_ra_dmax, rd_ra_d0;
 
 // table -> ingress
@@ -194,7 +194,7 @@ loom_ctrl #(.N_Y(16)) inst_loom_ctrl (
     .tbl_route(tbl_route), .tbl_pid(tbl_pid), .tbl_dst_pid(tbl_dst_pid),
     .tbl_base(tbl_base), .tbl_len(tbl_len), .tbl_ustart(tbl_ustart),
     .rdma_staging_va(rdma_staging_va), .tx_window(tx_window), .rx_chunk(rx_chunk),
-    .rd_qp_pid(rd_qp_pid), .rd_ra_off(rd_ra_off), .rd_ra_early(rd_ra_early), .rd_ra_dmax(rd_ra_dmax), .rd_ra_d0(rd_ra_d0), .drain_cycles(drain_cycles),
+    .rd_qp_pid(rd_qp_pid), .rd_ra_off(rd_ra_off), .rd_ra_early(rd_ra_early), .rd_ra_drain(rd_ra_drain), .rd_ra_dmax(rd_ra_dmax), .rd_ra_d0(rd_ra_d0), .drain_cycles(drain_cycles),
     .ord_quiet(ord_quiet), .ord_delay(ord_delay),
     .cnt_ord_busy(cnt_ord_busy), .cnt_ord_qwait(cnt_ord_qwait), .cnt_ord_dwait(cnt_ord_dwait),
     .exp_commit(exp_commit), .exp_idx(exp_idx), .exp_valid(exp_valid), .exp_pid(exp_pid),
@@ -370,7 +370,7 @@ loom_read #(.N_SLOTS(N_RD_SLOTS), .N_BLK(N_RD_BLK)) inst_loom_read (
     .m_get_ref(get_ref), .m_get_word(get_word),
     .s_land_valid(land_valid), .s_land_line(land_line), .s_land_data(land_data),
     .s_cmp_valid(rcmp_valid), .s_cmp_slot(rcmp_slot), .s_cmp_err(rcmp_err),
-    .ra_off(rd_ra_off), .ra_early(rd_ra_early), .ra_dmax(rd_ra_dmax), .ra_d0(rd_ra_d0),
+    .ra_off(rd_ra_off), .ra_early(rd_ra_early), .ra_dmax(rd_ra_dmax), .ra_d0(rd_ra_d0), .ra_drain(rd_ra_drain),
     .s_drop_store(rx_cnt_store), .s_drop_pkt(rx_cnt_pkt),
     .s_drop_write(axi_udata.awvalid && axi_udata.awready),
     .busy(rdw_busy),

@@ -61,7 +61,10 @@ import lynxTypes::*;
  *   184 RD_CTL (RW) [5:0] the QP owner pid the get responses (loom_rd) go
  *          out on; [8] read-ahead off (loom_read, DESIGN.md 17); [9] a stream
  *          starts on the second consecutive read (else: entering a page
- *          after a whole page of consecutive reads); [21:16]
+ *          after a whole page of consecutive reads); [10] a new stream waits
+ *          until the dropped stream's blocks have all arrived (the rule
+ *          before 2026-12-04; else it starts once they are requested, T58);
+ *          [21:16]
  *          the most pages read-ahead fetches ahead, [29:24] the pages ahead
  *          when a stream starts (0 = loom_read's N_BLK, RA_D0); reset 0
  *          (read-ahead on, the defaults). Its own 64 B line, as TX_CTL.
@@ -170,6 +173,7 @@ module loom_ctrl #(
     output logic [PID_BITS-1:0]         rd_qp_pid,
     output logic                        rd_ra_off,
     output logic                        rd_ra_early,
+    output logic                        rd_ra_drain,
     output logic [5:0]                  rd_ra_dmax,
     output logic [5:0]                  rd_ra_d0,
     output logic [31:0]                 drain_cycles,   // DRAIN_CTL: loom_ingress's drain threshold
@@ -367,6 +371,7 @@ assign tbl_route       = r_tbl_cfg[1];
 assign rd_qp_pid       = r_rd_ctl[PID_BITS-1:0];
 assign rd_ra_off       = r_rd_ctl[8];
 assign rd_ra_early     = r_rd_ctl[9];
+assign rd_ra_drain     = r_rd_ctl[10];
 assign rd_ra_dmax      = r_rd_ctl[21:16];
 assign rd_ra_d0        = r_rd_ctl[29:24];
 assign drain_cycles    = r_drain_ctl[31:0];

@@ -104,6 +104,7 @@ localparam longint      U6 = 64'h040_0800;
 localparam logic [47:0] R6 = {8'd7, 40'h20_0000};
 localparam logic [63:0] RA_EARLY = 64'h200;         // RD_CTL[9]: a stream starts on the second consecutive read
 localparam logic [63:0] RA_FIRST = RA_EARLY | (64'd2 << 24);   // ... and 2 pages ahead at the start: the first build
+localparam logic [63:0] RA_OLD   = 64'h400;         // RD_CTL[10]: the old start rule (T26-T38; T58/T59 the new one)
 localparam longint      U7 = 64'h050_0000;            // window 7: rdma, export 7 here at 0, 1 MiB (read-ahead)
 localparam longint      U8 = 64'h060_0000;            // window 8 (T51): rdma, export 7 here at 0x5800 (half a page off)
 localparam logic [47:0] R7 = {8'd7, 40'h0};
@@ -336,6 +337,72 @@ initial begin
     end
 end
 
+
+// T58 (read-ahead performance): the network as a wire with a fixed one-way delay and a fixed rate. While wire_on,
+// every rdma packet this switch sends (get requests, loom_rd's answers) goes back into loom_rx as the far side or
+// the reader would receive it, in a fixed order: a packet leaves once its last beat has been handed over and its
+// direction's link is free (WIRE_BPC bytes a cycle; get requests travel one direction, everything else the other),
+// arrives wire_dly cycles after its last byte left, and arrivals are delivered in arrival order. The far side's
+// host reads are the host-read mock above. n_rlast counts the reads answered (R beats with rlast).
+localparam int WIRE_BPC = 48;          // 12 GB/s at 250 MHz: 100 Gb/s less the headers
+bit     wire_on = 0, w_busy = 0;
+int     wire_dly = 800;
+typedef struct { longint due; int len; logic [47:0] va; int nb; } wpkt_t;
+wpkt_t  wq0 [$], wq1 [$];              // in flight: get requests, answers
+logic [AXI_DATA_BITS-1:0] wb0 [$], wb1 [$];
+longint wfree [2] = '{0, 0};
+longint n_rlast = 0;
+always @(posedge aclk) if (aresetn && axi_udata.rvalid && axi_udata.rready && axi_udata.rlast) n_rlast++;
+initial forever begin
+    @(negedge aclk);
+    if (wire_on) begin
+        while (net_req.size() != 0 && n_d.size() >= net_req[0].beats) begin
+            netreq_t nr;
+            wpkt_t   p;
+            int      d;
+            longint  leave;
+            nr = net_req.pop_front();
+            d  = (nr.va == {8'hFF, 40'd0} && n_d[0][7:0] == 8'd3) ? 0 : 1;
+            leave = (wfree[d] > lc_cyc) ? wfree[d] : lc_cyc;
+            wfree[d] = leave + (nr.beats * 64 + WIRE_BPC - 1) / WIRE_BPC;
+            p.due = wfree[d] + wire_dly; p.len = nr.beats * 64; p.va = nr.va; p.nb = nr.beats;
+            if (d == 0) wq0.push_back(p); else wq1.push_back(p);
+            for (int j = 0; j < nr.beats; j++) begin
+                if (d == 0) wb0.push_back(n_d.pop_front()); else wb1.push_back(n_d.pop_front());
+                void'(n_l.pop_front());
+            end
+        end
+    end
+end
+initial forever begin
+    @(negedge aclk);
+    if (wire_on) begin
+        int d;
+        d = -1;
+        if (wq0.size() != 0 && wq0[0].due <= lc_cyc) d = 0;
+        if (wq1.size() != 0 && wq1[0].due <= lc_cyc && (d < 0 || wq1[0].due < wq0[0].due)) d = 1;
+        if (d >= 0) begin
+            wpkt_t p;
+            logic [AXI_DATA_BITS-1:0] b [$];
+            w_busy = 1;
+            b.delete();
+            p = (d == 0) ? wq0.pop_front() : wq1.pop_front();
+            for (int j = 0; j < p.nb; j++) b.push_back((d == 0) ? wb0.pop_front() : wb1.pop_front());
+            rx_lock.get();
+            rx_packet(p.len, b, p.va);
+            rx_lock.put();
+            w_busy = 0;
+        end
+    end
+end
+
+// Until nothing is on the wire and the switch is idle
+task automatic wire_drain();
+    do begin
+        while (wq0.size() != 0 || wq1.size() != 0 || w_busy || net_req.size() != 0) @(posedge aclk);
+        quiesce();
+    end while (wq0.size() != 0 || wq1.size() != 0 || w_busy || net_req.size() != 0);
+endtask
 
 // T24 (latency at zero load): the cycle of every handshake on the switch's
 // edges while lat_on
@@ -840,6 +907,12 @@ endtask
 // first. The get request messages are kept in lg_reqs.
 logic [AXI_DATA_BITS-1:0] lg_reqs [$];
 req_t lg_rd [$];    // loop_gets: the far side's host reads for them
+// loop_gets: lg_hold >= 0 keeps that get's answer back (lg_hb, lg_hva, lg_hlen) for the case to replay later, as a
+// second far side would deliver it; reset to -1 after each loop
+int lg_hold = -1;
+logic [AXI_DATA_BITS-1:0] lg_hb [$];
+logic [47:0] lg_hva;
+int lg_hlen;
 int last_gets;      // loop_gets: the get requests it answered (want_gets < 0: any number)
 task automatic loop_gets(input string name, input int want_gets, input bit reverse = 0);
     logic [AXI_DATA_BITS-1:0] reqs [$], beats [$], b [$];
@@ -879,10 +952,12 @@ task automatic loop_gets(input string name, input int want_gets, input bit rever
         for (int p = gfirst[g]; p < gfirst[g] + gcnt[g]; p++) begin
             b.delete();
             for (int j = 0; j < plen[p] / 64; j++) b.push_back(beats[pfirst[p] + j]);
-            rx_packet(plen[p], b, pva[p]);
+            if (g == lg_hold) begin lg_hb = b; lg_hva = pva[p]; lg_hlen = plen[p]; end
+            else rx_packet(plen[p], b, pva[p]);
         end
     end
     rx_lock.put();
+    lg_hold = -1;
     quiesce();
 endtask
 
@@ -1733,12 +1808,15 @@ initial begin
     // --- T26-T33: read-ahead (DESIGN.md 17), on from here (RD_CTL[8] = 0);
     //     T26-T36 as the first build: streams start on the second
     //     consecutive read (RD_CTL[9]), 2 pages ahead; T37/T38 the defaults
-    //     (a page of reads, then entering the next; 4 pages ahead).
+    //     (a page of reads, then entering the next; 4 pages ahead). T26-T38
+    //     keep the start rule they were written for (RD_CTL[10]: a new stream
+    //     only on an empty ring, page p in ring entry p mod 32); T58/T59 test
+    //     the new one.
     //     Counters 192+i: 199 reads answered from read-ahead, 200 blocks,
     //     201 starts, drops by 202 a read, 203 a store, 204 a packet, 205 a
     //     write. The prefetcher starts 2 pages ahead and doubles that on
     //     every new page the reads enter ---
-    csr_wr(184, RA_FIRST | 64'd5);
+    csr_wr(184, RA_OLD | RA_FIRST | 64'd5);
     program_win(7, 1, 5, 0, R7, 64'h10_0000, U7);
 
     // --- T26: 64 consecutive 256 B reads (a copy engine's) of window 3
@@ -1980,7 +2058,7 @@ initial begin
     //     the write pointer to 120 of its 128 values; then 16 reads are
     //     issued and none answered: all 16 are taken at once (the 8 after
     //     the wrap too), no cycle waiting for a slot; then answered, exact ---
-    csr_wr(184, RA_FIRST | 64'h105);
+    csr_wr(184, RA_OLD | RA_FIRST | 64'h105);
     begin
         logic [63:0] y0, y1, w0, w1;
         int n;
@@ -2009,7 +2087,7 @@ initial begin
         `CHECK(r_d.size() == 0, $sformatf("T34: %0d extra R beats", r_d.size()))
         clear();
     end
-    csr_wr(184, RA_FIRST | 64'd5);
+    csr_wr(184, RA_OLD | RA_FIRST | 64'd5);
     $display("ok   T34 reads in flight across the slot pointers' wrap");
 
     // --- T35: the ramp's bounds from RD_CTL: at most 2 pages ahead
@@ -2018,7 +2096,7 @@ initial begin
     //     pages at the start ([29:24] = 8) two reads fetch 8 pages ---
     begin
         logic [63:0] y0 [16], y1 [16];
-        csr_wr(184, RA_FIRST | 64'd5 | (64'd2 << 16));
+        csr_wr(184, RA_OLD | RA_FIRST | 64'd5 | (64'd2 << 16));
         ra_settle();
         for (int i = 0; i < 16; i++) csr_rd(192 + i, y0[i]);
         for (int k = 0; k < 64; k++) uread(U7 + 64'h1_0000 + 256*k, 3, 6, 1, k);
@@ -2028,7 +2106,7 @@ initial begin
         `CHECK(y1[7] - y0[7] == 63 && y1[8] - y0[8] == 5 && y1[9] - y0[9] == 1,
                $sformatf("T35: read-ahead reads %0d blocks %0d starts %0d", y1[7] - y0[7], y1[8] - y0[8], y1[9] - y0[9]))
         clear();
-        csr_wr(184, RA_EARLY | 64'd5 | (64'd8 << 24));
+        csr_wr(184, RA_OLD | RA_EARLY | 64'd5 | (64'd8 << 24));
         ra_settle();
         for (int i = 0; i < 16; i++) csr_rd(192 + i, y0[i]);
         uread(U7 + 64'h2_0000, 3, 6, 1, 0);
@@ -2038,7 +2116,7 @@ initial begin
         for (int i = 0; i < 16; i++) csr_rd(192 + i, y1[i]);
         `CHECK(y1[8] - y0[8] == 8, $sformatf("T35: %0d blocks at the start, want 8", y1[8] - y0[8]))
         clear();
-        csr_wr(184, RA_FIRST | 64'd5);
+        csr_wr(184, RA_OLD | RA_FIRST | 64'd5);
         ra_settle();
     end
     $display("ok   T35 the ramp's bounds from RD_CTL");
@@ -2078,7 +2156,7 @@ initial begin
         uread(U3 + 64'hA000, 3, 6, 1, 0);
         uread(U3 + 64'hA100, 3, 6, 1, 1);
         repeat (50) @(posedge aclk);
-        csr_wr(184, RA_FIRST | 64'h105);
+        csr_wr(184, RA_OLD | RA_FIRST | 64'h105);
         uread(U3 + 64'hA200, 3, 6, 1, 2);
         uread(U3 + 64'hA300, 3, 6, 1, 3);
         loop_gets("T36 (b)", 1 + 2 + 1);
@@ -2087,7 +2165,7 @@ initial begin
         `CHECK(y1[9] - y0[9] == 1 && y1[7] - y0[7] == 1,
                $sformatf("T36 (b): starts %0d read-ahead reads %0d", y1[9] - y0[9], y1[7] - y0[7]))
         clear();
-        csr_wr(184, RA_FIRST | 64'd5);
+        csr_wr(184, RA_OLD | RA_FIRST | 64'd5);
         ra_settle();
     end
     $display("ok   T36 no stream while old blocks are out; read-ahead off drops a stream");
@@ -2099,7 +2177,7 @@ initial begin
     //     gets. (c) 64 x 256 B from 0xC000: page 0xC is one get, the stream
     //     starts at 0xD000 (pages 0xD, 0xE, then 0xF as the reads enter 0xE:
     //     the window's end); 48 reads from read-ahead ---
-    csr_wr(184, 64'd5);
+    csr_wr(184, RA_OLD | 64'd5);
     begin
         logic [63:0] y0 [16], y1 [16];
         ra_settle();
@@ -2149,7 +2227,7 @@ initial begin
     //     (no quiet time after a drop by a read): a stream on window 3 at
     //     0x4000 (first rule), answered; then reads at 0x6000, 0x6100 at
     //     once: the first drops the stream, the second starts the next ---
-    csr_wr(184, RA_FIRST | 64'd5);
+    csr_wr(184, RA_OLD | RA_FIRST | 64'd5);
     begin
         logic [63:0] y0 [16], y1 [16];
         ra_settle();
@@ -2168,7 +2246,7 @@ initial begin
         `CHECK(y1[9] - y0[9] == 2 && y1[10] - y0[10] == 1,
                $sformatf("T38: starts %0d, drops by a read %0d", y1[9] - y0[9], y1[10] - y0[10]))
         clear();
-        csr_wr(184, 64'd5);
+        csr_wr(184, RA_OLD | 64'd5);
         ra_settle();
     end
     $display("ok   T38 a read that drops a stream does not hold back the next");
@@ -2813,6 +2891,261 @@ initial begin
     end
     $display("%s T57 (U2) ORD_CTL delay: R is held the given cycles after the earlier writes completed", (errors == e0) ? "ok  " : "FAIL");
 
+    // --- T58 (read-ahead performance, owner 2026-12-04): back-to-back 64 KiB copies by a copy engine (PTDMA:
+    //     256 B reads, at most 32 in flight) through window 7, over the timed wire (one-way wire_dly cycles,
+    //     12 GB/s each way), read-ahead as on hardware (16 pages at a stream's start, up to 32). A copy's time is
+    //     its first AR to its last R beat; the next copy starts gap cycles after that, 256 KiB further on (a new
+    //     stream: the copy's first read drops the last one's). Copy 0 of each run follows a drained ring (the
+    //     isolated time). RD_CTL[10] = 1 keeps the old rule (a new stream waits until the dropped stream's blocks
+    //     have all arrived); 0 is the new one (it starts once they are requested). Every byte is checked. The
+    //     bound, under the new rule: a copy takes at most the isolated time plus the link time of the blocks the
+    //     last copy still had out when it ended (WIRE_BPC bytes a cycle), less the gap, plus 64 cycles. The old
+    //     rule breaks it: there a copy that starts before the last copy's blocks are all in waits a round trip
+    //     more (hardware 12-04: back-to-back 64 KiB copies 22.4 us, 14.6 us with 30 us between them) ---
+    e0 = errors;
+    begin
+        int gaps [7] = '{0, 500, 1000, 1500, 2000, 3000, 6000};
+        logic [63:0] y0 [16], y1 [16];
+        csr_wr(66, 64'd0);
+        wire_on = 1;
+        for (int m = 0; m < 2; m++) begin
+            csr_wr(184, 64'd5 | (64'd16 << 24) | ((m == 0) ? RA_OLD : 64'h0));
+            for (int g = 0; g < 7; g++) begin
+                longint tc [4];
+                int     nout [4];
+                wire_drain();
+                ra_settle();
+                wire_drain();
+                clear();
+                for (int i = 0; i < 16; i++) csr_rd(192 + i, y0[i]);
+                for (int c = 0; c < 4; c++) begin
+                    longint off, t0, done0, inflight;
+                    int     issued;
+                    off = 64'h4_0000 * c;
+                    if (c > 0) repeat (gaps[g]) @(posedge aclk);
+                    done0 = n_rlast; issued = 0; t0 = lc_cyc;
+                    while (issued < 256) begin
+                        inflight = longint'(issued) - (n_rlast - done0);
+                        while (inflight >= 32) begin
+                            @(posedge aclk);
+                            inflight = longint'(issued) - (n_rlast - done0);
+                        end
+                        uread(U7 + off + 256 * issued, 3, 6, 1, issued % 64);
+                        issued++;
+                    end
+                    while (n_rlast - done0 < 256) @(posedge aclk);
+                    tc[c]   = lc_cyc - t0;
+                    nout[c] = $countones(inst_dut.inst_loom_read.b_sent);
+                    for (int k = 0; k < 256; k++)
+                        exp_read($sformatf("T58 rule %0d gap %0d copy %0d read %0d", m, gaps[g], c, k),
+                                 off + 256 * k, 3, 6, 1, k % 64, 0, X7);
+                end
+                for (int i = 0; i < 16; i++) csr_rd(192 + i, y1[i]);
+                $display("     T58 %s rule, gap %4d: copy cycles %4d %4d %4d %4d; blocks out at a copy's end %2d %2d %2d; blocks %0d for %0d pages read, from read-ahead %0d, starts %0d",
+                         (m == 0) ? "old" : "new", gaps[g], tc[0], tc[1], tc[2], tc[3], nout[0], nout[1], nout[2],
+                         y1[8] - y0[8], 4 * 16, y1[7] - y0[7], y1[9] - y0[9]);
+                `CHECK(y1[2] == y0[2] && y1[5] == y0[5], $sformatf("T58: %0d reads failed, %0d stray completions",
+                                                                   y1[2] - y0[2], y1[5] - y0[5]))
+                if (m == 1)
+                    for (int c = 1; c < 4; c++) begin
+                        longint lt, bnd;
+                        lt  = longint'(nout[c - 1]) * 4096 / WIRE_BPC;
+                        bnd = tc[0] + 64 + ((lt > gaps[g]) ? lt - gaps[g] : 0);
+                        `CHECK(tc[c] <= bnd, $sformatf("T58 new rule, gap %0d: copy %0d took %0d cycles, bound %0d (isolated %0d, %0d blocks out)",
+                                                       gaps[g], c, tc[c], bnd, tc[0], nout[c - 1]))
+                    end
+                wire_drain();
+                clear();
+            end
+        end
+        wire_drain();
+        wire_on = 0;
+        csr_wr(66, 64'd16);
+        csr_wr(184, 64'd5);
+        ra_settle();
+    end
+    $display("%s T58 read-ahead performance: back-to-back copies within the bound under the new start rule", (errors == e0) ? "ok  " : "FAIL");
+
+    // --- T59 (the new start rule): (a) T36 (a) without RD_CTL[10]: a stream on window 3 at 0x8000 (blocks for
+    //     pages 8 and 9 out, unanswered), a read elsewhere drops it; two consecutive reads of window 7 at 0x2_8000
+    //     (pages 0x28, 0x29: the same entries as 8, 9 under the old rule) start the next stream at once. Its blocks
+    //     take the two ring entries after the old ones, and with the answers replayed last first (the new blocks
+    //     land before the old) every read gets its own page's data ---
+    e0 = errors;
+    csr_wr(184, RA_FIRST | 64'd5);
+    begin
+        logic [63:0] y0 [16], y1 [16];
+        int e8;
+        ra_settle();
+        for (int i = 0; i < 16; i++) csr_rd(192 + i, y0[i]);
+        uread(U3 + 64'h8000, 3, 6, 1, 0);
+        uread(U3 + 64'h8100, 3, 6, 1, 1);
+        repeat (50) @(posedge aclk);
+        uread(U3 + 64'hE000, 0, 6, 1, 2);
+        repeat (700) @(posedge aclk);
+        uread(U7 + 64'h2_8000, 3, 6, 1, 3);
+        uread(U7 + 64'h2_8100, 3, 6, 1, 4);
+        // on the wire: read 0's get, blocks 8 and 9, read 2's get, read 3's get, blocks 0x28 and 0x29
+        loop_gets("T59 (a)", 1 + 2 + 1 + 1 + 2, 1);
+        e8 = int'(lg_reqs[1][167:128] / 40'd8192) - 64;
+        chk_get("T59 (a) block 8", 1, R3 + 48'h8000, 64, 64 + e8);
+        chk_get("T59 (a) block 9", 2, R3 + 48'h9000, 64, 64 + (e8 + 1) % 32);
+        chk_get("T59 (a) block 0x28", 5, R7 + 48'h2_8000, 64, 64 + (e8 + 2) % 32);
+        chk_get("T59 (a) block 0x29", 6, R7 + 48'h2_9000, 64, 64 + (e8 + 3) % 32);
+        exp_read("T59 (a) read 0", 64'h8000, 3, 6, 1, 0);
+        exp_read("T59 (a) read 1", 64'h8100, 3, 6, 1, 1);
+        exp_read("T59 (a) read 2", 64'hE000, 0, 6, 1, 2);
+        exp_read("T59 (a) read 3", 64'h2_8000, 3, 6, 1, 3, 0, X7);
+        exp_read("T59 (a) read 4", 64'h2_8100, 3, 6, 1, 4, 0, X7);
+        `CHECK(r_d.size() == 0, $sformatf("T59 (a): %0d extra R beats", r_d.size()))
+        for (int i = 0; i < 16; i++) csr_rd(192 + i, y1[i]);
+        `CHECK(y1[9] - y0[9] == 2 && y1[7] - y0[7] == 2 && y1[10] - y0[10] == 1 && y1[2] == y0[2],
+               $sformatf("T59 (a): starts %0d read-ahead reads %0d drops by read %0d failed %0d",
+                         y1[9] - y0[9], y1[7] - y0[7], y1[10] - y0[10], y1[2] - y0[2]))
+        clear();
+    end
+    // (b) a ring nearly full of a dropped stream's blocks: a stream of window 7 at 0x1_0000 fetches 30 pages at
+    //     once (RD_CTL[29:24] = 30; none answered), a read at 0x8_0000 drops it, and the next read starts the next
+    //     stream: it may hold only the 2 entries left (pages 0x80, 0x81), and the first read of page 0x82 waits.
+    //     Round 1 answers what is out (34 gets: no third block); once the old blocks are given back, the waiting
+    //     read goes on and the stream fetches ahead from 0x82; every read gets its own page's data ---
+    begin
+        logic [63:0] y0 [16], y1 [16];
+        int ea;
+        csr_wr(184, RA_EARLY | 64'd5 | (64'd30 << 24));
+        ra_settle();
+        for (int i = 0; i < 16; i++) csr_rd(192 + i, y0[i]);
+        uread(U7 + 64'h1_0000, 3, 6, 1, 0);
+        uread(U7 + 64'h1_0100, 3, 6, 1, 1);
+        repeat (300) @(posedge aclk);
+        for (int k = 0; k < 32; k++) uread(U7 + 64'h8_0000 + 256 * k, 3, 6, 1, 2 + k);
+        uread(U7 + 64'h8_2000, 3, 6, 1, 34);
+        repeat (100) @(posedge aclk);
+        `CHECK(inst_dut.inst_loom_read.in_l2 && inst_dut.inst_loom_read.a_hold && !axi_udata.arready,
+               "T59 (b): the read of page 0x82 did not wait for an entry")
+        loop_gets("T59 (b) round 1", 1 + 30 + 1 + 2);
+        ea = int'(lg_reqs[1][167:128] / 40'd8192) - 64;
+        chk_get("T59 (b) old block 0x10", 1, R7 + 48'h1_0000, 64, 64 + ea);
+        chk_get("T59 (b) new block 0x80", 32, R7 + 48'h8_0000, 64, 64 + (ea + 30) % 32);
+        chk_get("T59 (b) new block 0x81", 33, R7 + 48'h8_1000, 64, 64 + (ea + 31) % 32);
+        do loop_gets("T59 (b) next", -1); while (last_gets != 0);
+        exp_read("T59 (b) read 0", 64'h1_0000, 3, 6, 1, 0, 0, X7);
+        exp_read("T59 (b) read 1", 64'h1_0100, 3, 6, 1, 1, 0, X7);
+        for (int k = 0; k < 32; k++) exp_read($sformatf("T59 (b) read %0d", 2 + k), 64'h8_0000 + 256 * k, 3, 6, 1, 2 + k, 0, X7);
+        exp_read("T59 (b) read 34", 64'h8_2000, 3, 6, 1, 34, 0, X7);
+        `CHECK(r_d.size() == 0, $sformatf("T59 (b): %0d extra R beats", r_d.size()))
+        for (int i = 0; i < 16; i++) csr_rd(192 + i, y1[i]);
+        `CHECK(y1[9] - y0[9] == 2 && y1[7] - y0[7] == 33 && y1[2] == y0[2] && y1[5] == y0[5],
+               $sformatf("T59 (b): starts %0d read-ahead reads %0d failed %0d stray %0d",
+                         y1[9] - y0[9], y1[7] - y0[7], y1[2] - y0[2], y1[5] - y0[5]))
+        clear();
+    end
+    // (c) a full ring: the old stream fetches 32 pages at once and is dropped; the next consecutive reads (page
+    //     0x80) start no stream (no entry left) and share one get. Once the old blocks are given back, the read
+    //     entering page 0x81 starts the stream; every read gets its own page's data ---
+    begin
+        logic [63:0] y0 [16], y1 [16];
+        csr_wr(184, RA_EARLY | 64'd5 | (64'd32 << 24));
+        ra_settle();
+        for (int i = 0; i < 16; i++) csr_rd(192 + i, y0[i]);
+        uread(U7 + 64'h1_0000, 3, 6, 1, 0);
+        uread(U7 + 64'h1_0100, 3, 6, 1, 1);
+        repeat (300) @(posedge aclk);
+        for (int k = 0; k < 16; k++) uread(U7 + 64'h8_0000 + 256 * k, 3, 6, 1, 2 + k);
+        loop_gets("T59 (c) round 1", 1 + 32 + 1);
+        chk_get("T59 (c) page 0x80", 33, R7 + 48'h8_0000, 64, -1);
+        uread(U7 + 64'h8_1000, 3, 6, 1, 18);
+        do loop_gets("T59 (c) next", -1); while (last_gets != 0);
+        exp_read("T59 (c) read 0", 64'h1_0000, 3, 6, 1, 0, 0, X7);
+        exp_read("T59 (c) read 1", 64'h1_0100, 3, 6, 1, 1, 0, X7);
+        for (int k = 0; k < 16; k++) exp_read($sformatf("T59 (c) read %0d", 2 + k), 64'h8_0000 + 256 * k, 3, 6, 1, 2 + k, 0, X7);
+        exp_read("T59 (c) read 18", 64'h8_1000, 3, 6, 1, 18, 0, X7);
+        `CHECK(r_d.size() == 0, $sformatf("T59 (c): %0d extra R beats", r_d.size()))
+        for (int i = 0; i < 16; i++) csr_rd(192 + i, y1[i]);
+        `CHECK(y1[9] - y0[9] == 2 && y1[7] - y0[7] == 2 && y1[2] == y0[2] && y1[5] == y0[5],
+               $sformatf("T59 (c): starts %0d read-ahead reads %0d failed %0d stray %0d",
+                         y1[9] - y0[9], y1[7] - y0[7], y1[2] - y0[2], y1[5] - y0[5]))
+        clear();
+    end
+    // (d) T33 under the new rule: reads attached to pages not yet requested (the get port held) when a read drops the
+    //     stream; consecutive reads of window 3 after it could start the next stream, but it starts only once those
+    //     pages are requested (or the old stream's requests would be lost); every read gets its pages ---
+    begin
+        logic [63:0] y0 [16], y1 [16];
+        csr_wr(184, RA_FIRST | 64'd5);
+        ra_settle();
+        for (int i = 0; i < 16; i++) csr_rd(192 + i, y0[i]);
+        uread(U7 + 64'h8_0000, 63, 6, 1, 0);
+        wait (int'(inst_dut.inst_loom_read.ast) == 0 && !inst_dut.inst_loom_read.m_get_valid);
+        repeat (5) @(posedge aclk);
+        force inst_dut.inst_loom_ingress.pq_full = 1'b1;
+        for (int k = 1; k < 5; k++) uread(U7 + 64'h8_0000 + 4096 * k, 63, 6, 1, k);
+        repeat (20) @(posedge aclk);
+        `CHECK(inst_dut.inst_loom_read.s_need - inst_dut.inst_loom_read.s_fetch >= 3 * 4096,
+               $sformatf("T59 (d): pages wanted %h, requested up to %h", inst_dut.inst_loom_read.s_need,
+                         inst_dut.inst_loom_read.s_fetch))
+        uread(U3 + 64'h6000, 3, 6, 1, 5);
+        uread(U3 + 64'h6100, 3, 6, 1, 6);
+        repeat (20) @(posedge aclk);
+        force inst_dut.inst_loom_ingress.pq_full = 1'b0;
+        @(posedge aclk);
+        release inst_dut.inst_loom_ingress.pq_full;
+        for (int k = 7; k < 13; k++) uread(U3 + 64'h6000 + 256 * (k - 5), 3, 6, 1, k);
+        do loop_gets("T59 (d)", -1); while (last_gets != 0);
+        for (int k = 0; k < 5; k++)
+            for (int i = 0; i < 64; i++) begin
+                longint line = 64'h8_0000 + 4096 * k + 64 * i;
+                `CHECK(r_d.size() != 0, $sformatf("T59 (d): read %0d beat %0d missing", k, i))
+                if (r_d.size() == 0) break;
+                `CHECK(r_d.pop_front() == hpat(X7 + 48'(line)) && r_id.pop_front() == k && r_l.pop_front() == (i == 63) &&
+                       r_rs.pop_front() == 2'b00, $sformatf("T59 (d): read %0d beat %0d", k, i))
+            end
+        for (int k = 5; k < 13; k++) exp_read($sformatf("T59 (d) read %0d", k), 64'h6000 + 256 * (k - 5), 3, 6, 1, k);
+        `CHECK(r_d.size() == 0, $sformatf("T59 (d): %0d extra R beats", r_d.size()))
+        for (int i = 0; i < 16; i++) csr_rd(192 + i, y1[i]);
+        `CHECK(y1[2] == y0[2] && y1[5] == y0[5] && y1[8] - y0[8] >= 4,
+               $sformatf("T59 (d): failed %0d stray %0d blocks %0d", y1[2] - y0[2], y1[5] - y0[5], y1[8] - y0[8]))
+        clear();
+    end
+    // (e) answers out of order (two far sides): the old stream's block for page 9 (no read attached) is held back
+    //     while the new stream (window 7 from 0x2_8000) moves past its first page: that page is given back only
+    //     after the old entries (in ring order), and once page 9 lands the ring empties ---
+    begin
+        csr_wr(184, RA_FIRST | 64'd5);
+        ra_settle();
+        uread(U3 + 64'h8000, 3, 6, 1, 0);
+        uread(U3 + 64'h8100, 3, 6, 1, 1);
+        repeat (50) @(posedge aclk);
+        uread(U3 + 64'hE000, 0, 6, 1, 2);
+        repeat (700) @(posedge aclk);
+        for (int k = 0; k < 18; k++) uread(U7 + 64'h2_8000 + 256 * k, 3, 6, 1, 3 + k);
+        lg_hold = 2;
+        loop_gets("T59 (e)", -1);
+        chk_get("T59 (e) block 9 (held back)", 2, R3 + 48'h9000, 64, -1);
+        repeat (100) @(posedge aclk);
+        `CHECK(inst_dut.inst_loom_read.n_old == 1 && inst_dut.inst_loom_read.s_tail == 28'(U7 + 64'h2_8000),
+               $sformatf("T59 (e): with page 9 out, old entries %0d, the stream's oldest page %h (want 1, %h)",
+                         inst_dut.inst_loom_read.n_old, inst_dut.inst_loom_read.s_tail, U7 + 64'h2_8000))
+        rx_lock.get(); rx_packet(lg_hlen, lg_hb, lg_hva); rx_lock.put();
+        quiesce();
+        exp_read("T59 (e) read 0", 64'h8000, 3, 6, 1, 0);
+        exp_read("T59 (e) read 1", 64'h8100, 3, 6, 1, 1);
+        exp_read("T59 (e) read 2", 64'hE000, 0, 6, 1, 2);
+        for (int k = 0; k < 18; k++) exp_read($sformatf("T59 (e) read %0d", 3 + k), 64'h2_8000 + 256 * k, 3, 6, 1, 3 + k, 0, X7);
+        `CHECK(r_d.size() == 0, $sformatf("T59 (e): %0d extra R beats", r_d.size()))
+        ra_settle();
+        do loop_gets("T59 (e) rest", -1); while (last_gets != 0);
+        `CHECK(inst_dut.inst_loom_read.b_sent == '0 && inst_dut.inst_loom_read.b_done == '0 && inst_dut.inst_loom_read.n_old == '0,
+               $sformatf("T59 (e): blocks out %h, held %h, old entries %0d after the drop", inst_dut.inst_loom_read.b_sent,
+                         inst_dut.inst_loom_read.b_done, inst_dut.inst_loom_read.n_old))
+        clear();
+        csr_wr(184, 64'd5);
+        ra_settle();
+        `CHECK(inst_dut.inst_loom_read.b_sent == '0 && inst_dut.inst_loom_read.n_old == '0,
+               $sformatf("T59: blocks still out %h, old entries %0d", inst_dut.inst_loom_read.b_sent, inst_dut.inst_loom_read.n_old))
+    end
+    $display("%s T59 the new start rule: a stream starts while old blocks are out, in the entries after them", (errors == e0) ? "ok  " : "FAIL");
+
     if (errors == 0) $display("TB PASS (tb_loom_switch_top)");
     else             $display("TB FAIL (tb_loom_switch_top): %0d errors", errors);
     $finish;
@@ -2833,6 +3166,11 @@ initial begin
     $display("  rel head: job %0d tgt %0d slot %0d err %0d; rel_ok %0d job_ready %0d",
              inst_dut.inst_loom_rx.rel_head.job, inst_dut.inst_loom_rx.rel_head.tgt, inst_dut.inst_loom_rx.rel_head.slot,
              inst_dut.inst_loom_rx.rel_head.err, inst_dut.inst_loom_rx.rel_ok, inst_dut.job_ready);
+    $display("  wire: on %0d wq %0d/%0d busy %0d net_req %0d n_d %0d n_get %0d n_rlast %0d; loom_read rp %0d wp %0d s_act %0d pf_v %0d o_v %0d",
+             wire_on, wq0.size(), wq1.size(), w_busy, net_req.size(), n_d.size(), n_get, n_rlast,
+             inst_dut.inst_loom_read.rp, inst_dut.inst_loom_read.wp, inst_dut.inst_loom_read.s_act,
+             inst_dut.inst_loom_read.pf_v, inst_dut.inst_loom_read.o_v);
+    if (net_req.size() != 0) $display("  net_req[0] rd %0d beats %0d len %0d va %h", net_req[0].rd, net_req[0].beats, net_req[0].len, net_req[0].va);
     $finish;
 end
 
