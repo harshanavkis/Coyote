@@ -12,6 +12,7 @@
 #                                  AMY_EXTRA=--w32: the driver writes registers as 4 B stores (needs masked writes)
 #                                  RO_OFF="rose" (or "amy rose"): clear relaxed ordering on that U280 after setup
 #                                  part rw: rose read-ahead on, wr only (device -> host writes)
+#                                  part ro: rose read-ahead on, order only (copy ORDER_SIZE + flag; flag checked, no register read)
 #                                  DEV_EXTRA="--ord-quiet 64" / AMY_EXTRA="--ord-delay 200": ORD_CTL (jigsaw U4 / U2)
 set -u
 C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/jigsaw; SW=$J/sw/build
@@ -105,6 +106,7 @@ for p in $PARTS; do
     r3) run r3_dir_ra_on on --phases wr,rd --sizes $SIZES --iters $ITERS --bw-iters $BW_ITERS || ok=0 ;;
     r4) run r4_dir_ra_off off --phases rd --sizes $SIZES --iters $ITERS --bw-iters $BW_ITERS || ok=0 ;;
     rw) run rw_ra_on on --phases wr --sizes $SIZES --iters $ITERS --bw-iters $BW_ITERS || ok=0 ;;
+    ro) run ro_ra_on on --phases order --order-size ${ORDER_SIZE:-1048576} --iters $ITERS || ok=0 ;;
     esac
 done
 
