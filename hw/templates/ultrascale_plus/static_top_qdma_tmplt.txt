@@ -164,6 +164,7 @@ module static_top (
     logic [6:0] qdma_pfch_tag;
     logic [12:0] qsts_out_qid;
     logic [10:0] c2h_sts_qid;
+    logic        c2h_dmawr_cmp;     // the last write of a C2H packet has been written (qdma_wr_wrapper DONE_ON_WRITE)
 
     logic        usr_irq_valid;
     logic [4:0]  usr_irq_vec;
@@ -302,6 +303,7 @@ module static_top (
         .axis_c2h_drop_qid(c2h_sts_qid),
         .axis_c2h_drop_status_cmp(c2h_sts.cmp),
         .axis_c2h_drop_valid(c2h_sts.valid),
+        .axis_c2h_dmawr_cmp(c2h_dmawr_cmp),
 
         // Unused: completions, credits, descriptor status, bypass out
         .s_axis_c2h_cmpt_cmpt_type(2'b0),
@@ -422,15 +424,18 @@ module static_top (
         .dyn_out(axis_dyn_out_int)
     );
 
+    // done = written (C3, 2026-12-04): a completion the shell sends after done cannot overtake the write
     qdma_wr_wrapper #(
         .N_CHAN(N_HCHAN),
-        .N_QUEUES_PER_CHAN(N_OUTSTANDING)
+        .N_QUEUES_PER_CHAN(N_OUTSTANDING),
+        .DONE_ON_WRITE(1)
     ) inst_qdma_wr_wrapper (
         .aclk(xclk),
         .aresetn(sresetn),
         .s_dma_wr(dma_wr_req_int),
         .m_qdma_c2h_cmd(c2h_cmd_int),
         .s_qdma_c2h_sts(c2h_sts),
+        .c2h_dmawr_cmp(c2h_dmawr_cmp),
         .qdma_in(c2h_data_int),
         .dyn_in(axis_dyn_in_int),
         .pfch_tag_valid(qdma_pfch_tag_valid),

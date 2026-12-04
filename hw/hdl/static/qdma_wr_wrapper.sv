@@ -28,7 +28,16 @@ import lynxTypes::*;
 
 module qdma_wr_wrapper #(
     parameter integer N_CHAN = 1,
-    parameter integer N_QUEUES_PER_CHAN = 1
+    parameter integer N_QUEUES_PER_CHAN = 1,
+    // When is a write done (s_dma_wr[i].rsp.done)?
+    //   0: when the QDMA ACCEPTED the packet (axis_c2h_status, PG302 Table 48); its data may still be inside the QDMA.
+    //   1: when the QDMA has WRITTEN it (axis_c2h_dmawr_cmp, PG302 Table 49: the last write request of the packet got
+    //      its write completion, one pulse per packet). Then a completion that the shell sends after done (e.g. a
+    //      read answer on the bridge) cannot overtake the data on the link. See LOOM LOCAL CHANGE below.
+    parameter integer DONE_ON_WRITE = 0,
+    // DONE_ON_WRITE = 1: at most this many packets issued but not yet written (bounds the channel FIFO below);
+    // a power of 2
+    parameter integer N_OPEN = 64
 ) (
     input logic         aclk,
     input logic         aresetn,
@@ -36,6 +45,7 @@ module qdma_wr_wrapper #(
     dmaIntf.s           s_dma_wr [N_CHAN],
     qdmaC2HIntf.m       m_qdma_c2h_cmd,
     qdmaC2HSts.s        s_qdma_c2h_sts,
+    input  logic        c2h_dmawr_cmp,      // axis_c2h_dmawr_cmp (used when DONE_ON_WRITE = 1)
 
     qdmaC2HS.m          qdma_in,
     AXI4S.s             dyn_in [N_CHAN],
@@ -102,6 +112,17 @@ logic [5:0] data_mty;
 // Once obtained, this value is propagated to Coyote's static layer, through the static_slave module
 logic [QDMA_N_WR_QUEUES-1:0][6:0] pfch_tags;
 
+// Done = written (DONE_ON_WRITE = 1): channel of each accepted packet, in order (see LOOM LOCAL CHANGE below)
+localparam integer N_OPEN_BITS = clog2s(N_OPEN);
+logic [N_CHAN-1:0] sts_chan;
+logic [N_CHAN-1:0] wr_chan;
+logic [N_CHAN-1:0] wr_fifo [N_OPEN];
+logic [N_OPEN_BITS:0] wr_fifo_wp, wr_fifo_rp;
+logic [N_OPEN_BITS:0] n_open;
+logic [N_OPEN_BITS:0] n_cmp;
+logic wr_done;
+logic open_ok;
+
 ///////////////////////////////////////////
 //                I/O                   //
 //////////////////////////////////////////
@@ -121,13 +142,51 @@ for (genvar i = 0; i < N_CHAN; i++) begin
     // Completion status
     // Read (C2H) completed, per Table 167 QDMA specification [PG347 v3.4]
     // Don't check against cmp since we set has_cmp to zero in the C2H data stream (no completions issued to software / driver)
-    assign s_dma_wr[i].rsp.done = 
-        s_qdma_c2h_sts.valid && 
+    assign sts_chan[i] =
         ((QDMA_WR_QUEUE_START_IDX + (i * N_QUEUES_PER_CHAN)) <= s_qdma_c2h_sts.qid) &&
-        ((QDMA_WR_QUEUE_START_IDX + ((i + 1) * N_QUEUES_PER_CHAN)) > s_qdma_c2h_sts.qid) &&              
-        !s_qdma_c2h_sts.drop &&                                       
-        !s_qdma_c2h_sts.error;                                         
+        ((QDMA_WR_QUEUE_START_IDX + ((i + 1) * N_QUEUES_PER_CHAN)) > s_qdma_c2h_sts.qid);
+    assign s_dma_wr[i].rsp.done = (DONE_ON_WRITE != 0) ? (wr_done && wr_chan[i]) :
+        s_qdma_c2h_sts.valid && sts_chan[i] && !s_qdma_c2h_sts.drop && !s_qdma_c2h_sts.error;
 end
+
+// LOOM LOCAL CHANGE (2026-12-04, C3): done = written. axis_c2h_dmawr_cmp has no queue ID; the C2H engine writes
+// packets in the order it accepted them (packets enter it one at a time from this wrapper), so the k-th pulse
+// belongs to the k-th accepted packet. wr_fifo holds the channels of accepted packets (pushed on the last status of
+// a packet that was neither dropped nor in error), n_cmp the pulses not yet paired; a pair gives that channel its
+// done one cycle later (wr_done), whichever of status and pulse came first. A dropped packet is never written and
+// gets no pulse. n_open counts packets issued and not yet written or dropped; no command is issued while it is
+// N_OPEN, so neither the FIFO nor n_cmp can overflow. (The QDMA IP simulation of this could not be run: the 2023.2
+// QDMA example hangs at t=0 in xsim, the 2025.1 one leaks memory once the queues are set up.)
+wire sts_end = s_qdma_c2h_sts.valid && s_qdma_c2h_sts.last;
+wire sts_acc = sts_end && !s_qdma_c2h_sts.drop && !s_qdma_c2h_sts.error;
+wire sts_lost = sts_end && (s_qdma_c2h_sts.drop || s_qdma_c2h_sts.error);
+wire cmd_fire = m_qdma_c2h_cmd.valid && m_qdma_c2h_cmd.ready;
+
+assign wr_done = (wr_fifo_wp != wr_fifo_rp) && (n_cmp != '0);
+assign wr_chan = wr_fifo[wr_fifo_rp[N_OPEN_BITS-1:0]];
+assign open_ok = (DONE_ON_WRITE == 0) || (n_open < (N_OPEN_BITS+1)'(N_OPEN));
+
+always_ff @(posedge aclk) begin
+    if (aresetn == 1'b0) begin
+        wr_fifo_wp <= '0;
+        wr_fifo_rp <= '0;
+        n_open <= '0;
+        n_cmp <= '0;
+    end else begin
+        if (sts_acc) begin
+            wr_fifo[wr_fifo_wp[N_OPEN_BITS-1:0]] <= sts_chan;
+            wr_fifo_wp <= wr_fifo_wp + 1;
+        end
+        if (wr_done) wr_fifo_rp <= wr_fifo_rp + 1;
+        n_cmp <= n_cmp + (N_OPEN_BITS+1)'(c2h_dmawr_cmp) - (N_OPEN_BITS+1)'(wr_done);
+        n_open <= n_open + (N_OPEN_BITS+1)'(cmd_fire) - (N_OPEN_BITS+1)'(wr_done) - (N_OPEN_BITS+1)'(sts_lost);
+    end
+end
+
+// synthesis translate_off
+always @(posedge aclk) if (aresetn && (DONE_ON_WRITE != 0) && (n_cmp > n_open || (n_open == '0 && !cmd_fire && (sts_acc || c2h_dmawr_cmp))))
+    $error("qdma_wr_wrapper: status/dmawr_cmp do not match the packets issued (n_open %0d, n_cmp %0d)", n_open, n_cmp);
+// synthesis translate_on
 
 ///////////////////////////////////////////
 //                REG                   //
@@ -217,10 +276,10 @@ always_comb begin
             m_qdma_c2h_cmd.req.qid          = QDMA_WR_QUEUE_START_IDX + curr_ch_idx_N * N_QUEUES_PER_CHAN + chan_qid_C[curr_ch_idx_N];
             m_qdma_c2h_cmd.req.pfch_tag     = pfch_tags[curr_ch_idx_N * N_QUEUES_PER_CHAN + chan_qid_C[curr_ch_idx_N]];
 
-            // Handshake signals
-            m_qdma_c2h_cmd.valid            = s_dma_wr_valids[curr_ch_idx_N];
+            // Handshake signals (open_ok: see LOOM LOCAL CHANGE above)
+            m_qdma_c2h_cmd.valid            = s_dma_wr_valids[curr_ch_idx_N] && open_ok;
             s_dma_wr_readys                 = 0;
-            s_dma_wr_readys[curr_ch_idx_N]  = m_qdma_c2h_cmd.ready;
+            s_dma_wr_readys[curr_ch_idx_N]  = m_qdma_c2h_cmd.ready && open_ok;
 
             // For easier timing closure, don't send data and command in the same clock cycle
             // Data will always be sent at least one clock cycle after the command

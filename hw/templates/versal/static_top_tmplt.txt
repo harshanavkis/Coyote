@@ -180,6 +180,7 @@ module static_top (
         .s_dma_wr(dma_wr_req_int),
         .m_qdma_c2h_cmd(c2h_cmd_int),
         .s_qdma_c2h_sts(c2h_sts),
+        .c2h_dmawr_cmp(1'b0),           // DONE_ON_WRITE = 0 (the U280 soft QDMA static uses 1)
 
         .qdma_in(c2h_data_int),
         .dyn_in(axis_dyn_in_int),

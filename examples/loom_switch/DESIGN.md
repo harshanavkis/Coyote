@@ -954,3 +954,28 @@ limit, the round trip in front of every 32 reads is.
 - Open: interleaved streams that each read a page or more at a time now restart without waiting, so their unused
   blocks cost link time; the ring's 32 entries bound it, and RD_CTL[10] turns it off.
 
+
+## 29. A host write is done when the QDMA has written it, not when it accepted it (C3, 2026-12-04)
+- Symptom (ord image, test_image 20261204_1307): a 1 MiB PTDMA copy into amy's memory, the driver polling PTDMA's head
+  register through Loom, saw the head say done before the data had landed in 28 of 30,000 copies (always the last
+  words, late by p50 1.15 us, max 8.49 us; never lost). A device-written flag (0 of 30,000) and MSI-X (dmatest) never.
+- Cause, by ORD_CTL (section 27): rose's quiet-bus wait (64 or 1024 cycles) did not help (13, 12 of 30,000); amy's
+  release delay did (500 cycles: 2, late 0.32 us; 5000: 0). So amy: loom_rx releases the register read's answer once
+  the shell reported the earlier last=1 data writes done, and Coyote's U280 QDMA static reported done on
+  axis_c2h_status, which PG302 (v3.0, Table 48) defines per descriptor as "accepted" (not dropped). The data could
+  still be inside the QDMA's C2H engine while the answer left through the bridge (CC), so the answer overtook it.
+  PCIe ordering (a completion does not pass a posted write) only holds once both are in the PCIe core.
+- Change (static region, needs a static build): cr_pci_qdma.tcl exports axis_c2h_dmawr_cmp (Table 49: the last write
+  request of a packet got its write completion, one pulse per packet, no queue ID; a plain pin, its bus interface
+  needs SOFT_NIC); static_top wires it; qdma_wr_wrapper DONE_ON_WRITE = 1 gives done on it. The k-th pulse is the k-th
+  accepted packet (the wrapper feeds the C2H engine one packet at a time): a FIFO of the accepted packets' channels
+  and a count of unpaired pulses pair them, in either order; a dropped packet gets neither; at most N_OPEN = 64
+  packets are open (no command is issued beyond that). The Versal template ties the pulse to 0 (DONE_ON_WRITE 0).
+- Test: hw/tb tb_qdma_wr_done (scripted QDMA model: status then pulse, both in one cycle, pulse then status, 16
+  statuses then 16 pulses, 8 pulses then 8 statuses, drops, the 64 limit) PASS; mutations caught: done straight on
+  the pulse, no N_OPEN gate, dropped packets pushed, pairing without the pulse count, drops not released.
+- Not simulated with the QDMA IP: Vivado 2023.2's QDMA example (stock too) hangs at t=0 in xsim; the 2025.1 example
+  (QDMA 5.1 on the VU37P, the U280's die) runs but grows memory by ~1 GB per minute once the queues are set up and
+  was stopped at 40 GB (qdma_sim/ex_c3_25, c3_src/: Coyote's wrapper on the IP with the driver's queue setup).
+- Every Coyote host write now completes a little later (the write completion instead of the acceptance); check host
+  write bandwidth in the regression. Hardware check: test_image.sh ORD_AB=1 ORD_N=30000 (polled head: expect 0).

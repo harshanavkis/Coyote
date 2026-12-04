@@ -13,6 +13,8 @@
 # completion, credit, descriptor-status and bypass-out interfaces are exported and tied off in static_top.
 # Prefetch cache 64 deep: every C2H queue in simple bypass holds a prefetch tag, and at the default 16 the QDMA
 # hands out 15 (measured 2026-10-14: qid 271+ got no tag, 0x140C read 0, TRQ_ERR 0x8).
+# axis_c2h_dmawr_cmp (the last write of a C2H packet has been written, one pulse per packet; PG302 Table 49) is
+# exported for qdma_wr_wrapper's done (C3, 2026-12-04: the C2H status only says a packet was accepted).
 ######################################################################################
 
 proc cr_bd_design_static { parentCell } {
@@ -161,6 +163,9 @@ proc cr_bd_design_static { parentCell } {
   foreach i {m_axis_h2c s_axis_c2h s_axis_c2h_cmpt h2c_byp_in_st c2h_byp_in_st h2c_byp_out c2h_byp_out qsts_out axis_c2h_drop tm_dsc_sts dsc_crdt_in usr_irq} {
     connect_bd_intf_net [get_bd_intf_ports $i] [get_bd_intf_pins qdma_0/$i]
   }
+  # A plain pin (its bus interface axis_c2h_dmawr needs SOFT_NIC; the pin itself is on with MULTQ_EN and DMA_ST)
+  create_bd_port -dir O axis_c2h_dmawr_cmp
+  connect_bd_net [get_bd_ports axis_c2h_dmawr_cmp] [get_bd_pins qdma_0/axis_c2h_dmawr_cmp]
 
   # ---------------------------------------------------------------------------------
   # Port connections (clocks and resets as cr_pci.tcl)
