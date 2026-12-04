@@ -1275,8 +1275,8 @@ bool phase_dir(Driver &d, bool wr, const std::vector<uint64_t> &sizes, int iters
         if (wr) for (uint64_t k = 0; k < n; k++) dst[k] = POISON;
         else { for (uint64_t k = 0; k < n; k++) src[k] = pat(8 * k); d.dev_req('P', LOC_HALF, S); }
         // one copy per doorbell
-        std::vector<double> t;
-        uint64_t ahead = 0, late = 0, lost = 0;
+        std::vector<double> t, lag;   // lag: us from the head saying done to the data being there (copies with the head ahead)
+        uint64_t ahead = 0, late = 0, lost = 0, miss_first = 0, miss_last = 0;
         bool to = false;
         d.reset_ring();
         for (int i = 0; i < iters; i++) {
@@ -1291,9 +1291,12 @@ bool phase_dir(Driver &d, bool wr, const std::vector<uint64_t> &sizes, int iters
                 volatile uint64_t *vd = dst;
                 if (vd[n - 1] != pat(8 * (n - 1)) || vd[0] != pat(0)) {
                     ahead++;
+                    if (vd[0] != pat(0)) miss_first++;
+                    if (vd[n - 1] != pat(8 * (n - 1))) miss_last++;
                     const auto c = clk::now();
                     while ((vd[n - 1] != pat(8 * (n - 1)) || vd[0] != pat(0)) && us(c, clk::now()) < 10000) {}
-                    if (vd[n - 1] == pat(8 * (n - 1)) && vd[0] == pat(0)) late++; else lost++;
+                    if (vd[n - 1] == pat(8 * (n - 1)) && vd[0] == pat(0)) { late++; lag.push_back(us(b, clk::now())); }
+                    else lost++;
                 }
             }
         }
@@ -1302,6 +1305,9 @@ bool phase_dir(Driver &d, bool wr, const std::vector<uint64_t> &sizes, int iters
         else bad = d.dev_req('C', LOC_HALF, S);
         printf("  size %8lu: one copy p50 %8.2f p99 %8.2f us", (unsigned long) S, pct(t, 0.5), pct(t, 0.99));
         if (wr) printf(" | head ahead of data %lu (late %lu, never %lu)", (unsigned long) ahead, (unsigned long) late, (unsigned long) lost);
+        if (wr && ahead)   // 2026-12-04: how late, and which end of the copy was missing when the head said done
+            printf(" | late by p50 %.2f max %.2f us, first word missing %lu, last %lu", pct(lag, 0.5), pct(lag, 1.0),
+                   (unsigned long) miss_first, (unsigned long) miss_last);
         printf(" | wrong words %lu%s", (unsigned long) bad, to ? " | TIMEOUT" : "");
         if (to || bad || lost) { ok = false; printf("\n"); break; }
         // K copies per doorbell (dst blocks k * S), GB/s

@@ -5,7 +5,9 @@
 #   examples/loom_switch/test_image.sh <image.bit> [baseline metrics.tsv]
 #
 #   env: QUICK=1    a smoke test: fewer iterations, regression steps 3 and B only
-#        ORD_AB=1   ORD_CTL A/B on the 1 MiB polled case: off / rose quiet 64 / amy delay 500 / both (DESIGN.md 27)
+#        ORD_AB=1   ORD_CTL A/B on the 1 MiB polled case: off / rose quiet 64 / amy delay 500 / both (DESIGN.md 27);
+#                   ORD_SETS="q:d ..." other settings (rose quiet cycles : amy release delay cycles), ORD_N copies
+#                   per setting and for the polled/flag runs (default 3000)
 #        DEV_EXTRA, AMY_EXTRA  passed to every PTDMA and VM run (e.g. DEV_EXTRA="--ord-quiet 64")
 #        SKIP="vm irq ..."     steps to leave out (regress ra ptdma order irq vm)
 #
@@ -92,7 +94,7 @@ pt() {   # pt <label> <env assignments...>: one run_remote_ptdma.sh, a few summa
     for f in $d/r*.amy.log; do
         [ -f "$f" ] || continue
         grep -hE 'regs (PASS|FAIL)|read back x|size  1048576|flags ahead|TIMEOUT|ORD_CTL' $f \
-            | sed -E "s/ +/ /g; s/^ ?/  $(basename $f .amy.log): /" | cut -c1-210 | tee -a $S
+            | sed -E "s/ +/ /g; s/^ ?/  $(basename $f .amy.log): /" | cut -c1-280 | tee -a $S
         grep -hE 'turns with|quiet-wait|release delay' $f ${f%.amy.log}.rose.log 2>/dev/null | sed -E 's/ +/ /g; s/^/    ORD counter: /' | tee -a $S
     done
 }
@@ -106,13 +108,15 @@ if ! skip ptdma; then
     fi
 fi
 if ! skip order; then
-    n=3000; [ $QUICK = 1 ] && n=300
+    n=${ORD_N:-3000}; [ $QUICK = 1 ] && n=300
     pt order_polled PARTS=rw SIZES=1048576 ITERS=$n BW_ITERS=10 DEV_EXTRA="${DEV_EXTRA:-}" AMY_EXTRA="${AMY_EXTRA:-}"
     pt order_flag PARTS=ro ORDER_SIZE=1048576 ITERS=$n DEV_EXTRA="${DEV_EXTRA:-}" AMY_EXTRA="${AMY_EXTRA:-}"
     if [ "${ORD_AB:-0}" = 1 ]; then
-        pt ordab_rose_quiet64 PARTS=rw SIZES=1048576 ITERS=$n BW_ITERS=10 DEV_EXTRA="--ord-quiet 64"
-        pt ordab_amy_delay500 PARTS=rw SIZES=1048576 ITERS=$n BW_ITERS=10 AMY_EXTRA="--ord-delay 500"
-        pt ordab_both PARTS=rw SIZES=1048576 ITERS=$n BW_ITERS=10 DEV_EXTRA="--ord-quiet 64" AMY_EXTRA="--ord-delay 500"
+        for qd in ${ORD_SETS:-64:0 0:500 64:500}; do
+            q=${qd%:*}; d=${qd#*:}
+            pt ordab_q${q}_d${d} PARTS=rw SIZES=1048576 ITERS=$n BW_ITERS=10 \
+               DEV_EXTRA="$([ $q != 0 ] && echo --ord-quiet $q)" AMY_EXTRA="$([ $d != 0 ] && echo --ord-delay $d)"
+        done
     fi
 fi
 
@@ -123,10 +127,13 @@ if ! skip irq; then
     grep -hE '^irq [0-9]' $OUT/irq.log | sed -E 's/ +/ /g; s/\| /|/g; s/^/  /' | cut -c1-210 | tee -a $S
 fi
 
+NVM=0
 vm() {   # vm <label> <mode> <env...>
     local label=$1 mode=$2; shift 2
     echo "== $(date -u +%T) vm $label"
-    env IMG=$IMG DEV_EXTRA="${DEV_EXTRA:-}" "$@" $J/run_vm.sh $mode > $OUT/vm_$label.log 2>&1
+    # each run its own port, as pt(): the last run's agent may still hold its port (12-04: dmatest1m could not bind)
+    env IMG=$IMG DEV_EXTRA="${DEV_EXTRA:-}" PORT=$((24000 + 20 * NVM)) "$@" $J/run_vm.sh $mode > $OUT/vm_$label.log 2>&1
+    NVM=$((NVM + 1))
     sum "vm_$label  $(grep -m1 -oE 'dmatest: dma0chan0-copy0: summary .*|guest: done' $OUT/vm_$label.log | sed -E 's/ +/ /g' | cut -c1-120)  ($(dir_of $OUT/vm_$label.log))"
     grep -hE 'guest: pci .*0x1022|guest: BAR2\+0x1008|interrupts forwarded|host interrupts|VM FAILED' $OUT/vm_$label.log \
         | sed -E 's/ +/ /g; s/^/  /; s/vfu: config reads.*\| interrupts/interrupts/' | cut -c1-180 | sort -u | tee -a $S
