@@ -17,6 +17,7 @@
 #            the new rule and with RD_CTL[10] (--ra-drain, the old rule; images before 2026-12-04 ignore the bit)
 #   ptdma    PTDMA on rose driven from amy: register writes as 8 B pairs (r0-r4) and as 4 B stores (r0 r1 r3)
 #   order    1 MiB device -> host: completion by polling the head register (rw), by a device-written flag (ro)
+#            (every PTDMA run: a head or flag seen before its data is an ORDER FAIL line, jigsaw/DESIGN.md C3)
 #   irq      rose alone: PTDMA's MSI-X entry pointed at our own address (jigsaw run_selftest.sh MODE=irq)
 #   vm       unmodified QEMU + stock guest kernel: register reads, dmatest with 16 KiB and 1 MiB buffers (MSI-X)
 # Writes ~/loom-experiments/test_image/<time>_<image's directory>/summary.txt (a few lines per step; the runs' own
@@ -84,7 +85,7 @@ fi
 
 NPT=0
 pt() {   # pt <label> <env assignments...>: one run_remote_ptdma.sh, a few summary lines
-    local label=$1 d f; shift
+    local label=$1 d f bad; shift
     echo "== $(date -u +%T) ptdma $label"
     # each run its own ports: a run's control socket may still hold the port when the next starts seconds later
     env NOSETUP=1 IMG=$IMG PORT=$((23000 + 20 * NPT)) "$@" $J/run_remote_ptdma.sh > $OUT/ptdma_$label.log 2>&1
@@ -96,6 +97,9 @@ pt() {   # pt <label> <env assignments...>: one run_remote_ptdma.sh, a few summa
         grep -hE 'regs (PASS|FAIL)|read back x|size  1048576|flags ahead|TIMEOUT|ORD_CTL' $f \
             | sed -E "s/ +/ /g; s/^ ?/  $(basename $f .amy.log): /" | cut -c1-280 | tee -a $S
         grep -hE 'turns with|quiet-wait|release delay' $f ${f%.amy.log}.rose.log 2>/dev/null | sed -E 's/ +/ /g; s/^/    ORD counter: /' | tee -a $S
+        # PCIe ordering (C3): the head register or a flag must never be seen before the data it reports
+        bad=$(grep -hoE 'head ahead of data [1-9][0-9]*|[1-9][0-9]* flags ahead of their data' $f | tr '\n' ';')
+        [ -n "$bad" ] && sum "  ORDER FAIL $(basename $f .amy.log): $bad"
     done
 }
 if ! skip ptdma; then

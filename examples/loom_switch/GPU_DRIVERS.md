@@ -1,10 +1,10 @@
-# GPU drivers and Loom's read ordering (2026-12-04)
+# GPU drivers and Loom's read ordering (2026-12-04, results updated 2026-12-05)
 
 ## Question
 
 PCIe requires that the answer to a read of a device (a register, or the device's own memory through a BAR) does not
-overtake that device's earlier DMA writes into host memory. Loom does not yet meet this rule on hardware (see below).
-Do GPU drivers depend on it?
+overtake that device's earlier DMA writes into host memory. Loom met this rule on hardware only from image
+loom-switch-c3 (2026-12-05) on (see below). Do GPU drivers depend on it?
 
 ## What was measured
 
@@ -13,15 +13,19 @@ from amy through Loom, 1 MiB device-to-host copies:
 
 - Completion learned by **reading a device register** (PTDMA's head register, polled through Loom): in 1-10 of every
   1,000 copies the register said "done" before all the data had landed. The data always arrived shortly after; none
-  was lost or wrong. Relaxed ordering on or off at either U280 makes no difference. The cause is not settled: device
-  writes held inside rose's U280 while its switch back-pressures the bridge (jigsaw/DESIGN.md U4), or amy's card
-  reporting writes complete before they are visible (U2). `ORD_CTL` (DESIGN.md 27) is the experiment that decides.
+  was lost or wrong. Relaxed ordering on or off at either U280 makes no difference.
 - Completion learned from **memory the device writes**: a flag PTDMA writes after each copy was never early (0 of
   3,000); a guest's stock `ptdma` driver, woken by MSI-X through Loom, passed `dmatest` with 1 MiB buffers (1,000
   tests, 0 failures). Writes, MSI-X included, stay in order end to end.
 
-So only one pattern is exposed: a read answered by the device, taken as proof that the device's earlier DMA writes
+So only one pattern was exposed: a read answered by the device, taken as proof that the device's earlier DMA writes
 to host memory have landed.
+
+The cause was amy's card (jigsaw/DESIGN.md U2): its shell reported a host write complete when the QDMA had accepted
+it, so the switch let the register's answer go before the data was written. `ORD_CTL` (DESIGN.md 27) showed this,
+and the image loom-switch-c3 fixes it (DESIGN.md 29): the polled head register was ahead of the data in 0 of 30,000
+copies of 1 MiB (28 of 30,000 on the image before). From c3 on, Loom provides the ordering that every path in the
+table below relies on; the last column records which paths depended on the fix.
 
 ## Method
 
@@ -42,7 +46,7 @@ write-back word, then sends the MSI. Both arrive in order over Loom today.
 
 ## Findings
 
-| Driver | Path | How the driver learns | Exposed today? |
+| Driver | Path | How the driver learns | Exposed before c3? |
 |---|---|---|---|
 | amdgpu | job fences | `amdgpu_fence_read`: a write-back word in host memory | no |
 | amdgpu | interrupt ring | `ih_v6_0_get_wptr`: the write pointer's write-back word in host memory | no |
@@ -59,9 +63,10 @@ write-back word, then sends the MSI. Both arrive in order over Loom today.
 
 - amdgpu and NVIDIA's driver learn about finished work, interrupts and firmware commands mostly from memory the GPU
   writes, which arrives in order over Loom. Their normal paths should already be correct (from source, not measured).
-- The read-ordering fix is still needed for nouveau's VRAM fences, amdgpu's interrupt-ring overflow path, drivers that
+- The read-ordering fix (c3) was needed for nouveau's VRAM fences, amdgpu's interrupt-ring overflow path, drivers that
   poll status registers for DMA completion (as the PTDMA tests do), and for the "unmodified driver" claim: PCIe
-  guarantees the rule and any driver may rely on it.
+  guarantees the rule and any driver may rely on it. With c3 these paths should be correct too (PTDMA's polled head
+  measured; the GPU paths from source, not measured).
 
 ## Limits
 

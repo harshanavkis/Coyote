@@ -9,7 +9,7 @@
 set -u
 MODE=${1:-regs}
 C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/jigsaw; SW=$J/sw/build; VMD=$J/vm/out
-IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-f6m/hw/bitstreams/cyt_top.bit}
+IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-c3/hw/bitstreams/cyt_top.bit}   # the standard image (was f6m until 2026-12-05)
 ROSE_IP=131.159.102.21; BDF=${BDF:-0000:e9:00.2}; PORT=${PORT:-22400}; RAM_MB=${RAM_MB:-120}
 KERNEL=/nix/store/9a4c50ars2xirjdncnk198za96zf0wbh-linux-6.18.63/bzImage
 JSONC=/nix/store/nj21c2s3hvxnbdz9855vfbd4q9dhz8ld-json-c-0.18/lib/libjson-c.so.5

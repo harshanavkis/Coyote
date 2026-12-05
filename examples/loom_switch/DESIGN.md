@@ -941,7 +941,11 @@ limit, the round trip in front of every 32 reads is.
   measured cost is about half the bound (the old blocks are partly in before the new answers are due); the old rule
   exceeds the bound at every gap below 6,000 cycles. Prediction for hardware: the bench's gap between copies (~10 us,
   where the old rule is occasionally fast) is above 1,500 cycles (6 us), so back-to-back 64 KiB copies should take the
-  isolated time (~14.6 us, ~4.4 GB/s; 16 KiB ~10.6 us). Not yet measured.
+  isolated time (~14.6 us, ~4.4 GB/s; 16 KiB ~10.6 us).
+- Hardware (image loom-switch-ra, 933cb4be, md5 a74b4478, WNS -1.298 ns; test_image.sh step ra, 100 copies back to
+  back, test_image/20261204_2157_loom-switch-ra): 64 KiB median 14.64 us with the new rule, 21.57 us with RD_CTL[10];
+  16 KiB 10.66 and 17.38 us, as predicted. The regression against the ord image: PTDMA reads of 64 KiB 3.03 -> 4.53
+  GB/s, nothing worse. Same on c3 (29): 14.63 / 21.58 us and 10.74 / 17.45 us.
 - T59 (new rule): (a) T36 (a): the next stream starts while the old blocks are out, in the two entries after them,
   answers replayed last first; (b) 30 old blocks out: the new stream gets the 2 free entries, a read of its third page
   waits until old entries are given back; (c) a full ring: no start until it empties; (d) T33 (pages wanted by
@@ -979,3 +983,10 @@ limit, the round trip in front of every 32 reads is.
   was stopped at 40 GB (qdma_sim/ex_c3_25, c3_src/: Coyote's wrapper on the IP with the driver's queue setup).
 - Every Coyote host write now completes a little later (the write completion instead of the acceptance); check host
   write bandwidth in the regression. Hardware check: test_image.sh ORD_AB=1 ORD_N=30000 (polled head: expect 0).
+- Hardware (image loom-switch-c3: f2f8eb28 static and shell, md5 d9c55ee7, WNS -1.152 ns; test_image/
+  20261205_0231_loom-switch-c3): the polled head was ahead of the data in 0 of 30,000 copies with ORD_CTL 0 (ord image:
+  28), and 0 with every ORD_CTL setting; a device-written flag 0 of 30,000. Host write bandwidth unchanged (landing of
+  1 MiB x 64: 12.0-12.4 GB/s); the regression against loom-switch-ra flags one metric, 4 KiB ping-pong 6.7% faster.
+  PTDMA, irq and the VM (stock driver, dmatest 16 KiB and 1 MiB) pass. c3 is the standard U280 image since
+  2026-12-05 (`~/loom-experiments/images.sh`; its static is build_loom.sh's STATIC_PATH, 63ce9966); test_image.sh
+  now reports a head or flag seen before its data as ORDER FAIL.

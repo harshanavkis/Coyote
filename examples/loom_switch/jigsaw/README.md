@@ -13,9 +13,10 @@ First step, bare metal (no VM): an AMD PTDMA engine on rose (`0000:e9:00.2`), dr
 | Loom window | 1 -> R: the register window (read-ahead off) | 1 = uwin [0, 32 MiB) -> E |
 | IOMMU | - | VFIO type1: IOVA 0x1_0000_0000 + o -> rose's uwin + o |
 
-The driver writes registers only as aligned 8 B pairs (Loom drops 8 B words with partial byte enables), as
-`ptdma/ptdma_q.ko pair8=1` does, locally and remotely alike; rose's agent writes PTDMA's global registers once
-through vfio-pci.
+The bare-metal driver writes registers as aligned 8 B pairs by default, as `ptdma/ptdma_q.ko pair8=1` does, or as
+4 B stores (`--w32`, as the stock driver does): images before exord (2026-12-03) dropped 8 B words with partial
+byte enables, every image since lands each byte exactly (`../DESIGN.md` 25). rose's agent writes PTDMA's global
+registers once through vfio-pci.
 
 The BAR export is Loom's driver's (`IOCTL_EXPORT_DMABUF`, region `EXPORT_REGION_PCI_BAR`, only for a device bound to
 vfio-pci): the hosts' kernel (6.18.63) has no `VFIO_DEVICE_FEATURE_DMA_BUF`.
@@ -42,7 +43,7 @@ regress.sh step B) live one level up.
 - `scripts/run_pair8_local.sh [host] [bdf]` - step 1: PTDMA with 8 B pair writes, locally (pair8 0 vs 1).
 - `scripts/run_selftest.sh [host] [bdf]` - rose alone: PTDMA under VFIO, DRAM -> DRAM, DRAM -> uwin, uwin -> DRAM;
   `MODE=irq` runs `--irq` instead. Results in `~/loom-experiments/jigsaw/<time>_<selftest|irq>_<host>/`.
-- `scripts/run_remote_ptdma.sh` - the experiment: cards (loom-switch-f6m), vfio bind, parts r0 (regs) / r1 (rose
+- `scripts/run_remote_ptdma.sh` - the experiment: cards (the standard image, or IMG=), vfio bind, parts r0 (regs) / r1 (rose
   read-ahead on: lat, order, bw) / r2 (read-ahead off: lat, bw) / r3 (read-ahead on: wr, rd) / r4 (read-ahead off:
   rd), nstats, dmesg. Results in `~/loom-experiments/jigsaw/<time>_remote_ptdma_ring<remote|local>/`.
 
@@ -79,8 +80,8 @@ entry (the eventfd counts), 1 entry -> a word in rose's memory (the word appears
 interrupt), 2 entry -> rose's uwin (the write reaches the switch), 3 entry -> the word, a waiter thread (spin or
 MONITORX/MWAITX) signals an eventfd that is the KVM irqfd of a one-vCPU guest (real mode, x2APIC, 41 B of code) and
 the guest's handler takes the interrupt, 4 the kernel's entry back. Measured 2026-12-03 (`20261203_1710_irq_rose`):
-all pass. The image on the cards drops writes under 8 B, so an MSI-X write (4 B) lands on
-amy only with an image that has masked writes (`loom_switch` DESIGN.md 25).
+all pass. An MSI-X write (4 B) reaches amy through Loom only on images with masked writes (exord and later,
+`../DESIGN.md` 25); the VM below uses that path.
 
 ## VM
 
@@ -97,8 +98,10 @@ An unmodified QEMU 10.2 on amy (`-device vfio-user-pci`) talks vfio-user to `loo
   and writes the vector's eventfd, which QEMU gives it as the KVM irqfd
 
 2026-12-03, image f6m (`20261203_173856_vm_regs`): the guest sees PTDMA (1022:1498) and reads its queue registers
-through Loom with the values rose reads locally. The guest's stock driver (`dmatest`) needs an image with masked
-writes: it writes its registers 4 B at a time, and MSI-X messages are 4 B.
+through Loom with the values rose reads locally. The guest's stock driver writes its registers 4 B at a time and
+MSI-X messages are 4 B, so `dmatest` needs masked writes: since exord it passes with 16 KiB and 1 MiB buffers (1,000
+tests each, 0 failures); on c3 also with the driver's completion reads ordered behind the data (DESIGN.md 6).
+Throughput varies by about 20% between runs: compare several runs, never single ones.
 
 ## Build (on clara)
 

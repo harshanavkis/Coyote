@@ -41,7 +41,8 @@ The prototype saw no stale value in 10,000 write-then-read pairs, but nothing gu
 host today. The VRAM aperture of a GPU alone is 256 MiB or more.
 
 Each difference is a rule of PCIe that push-memory semantics leave out. Fixing them one module at a time produces a
-set of special cases. The design below adds the missing rules once, as a transaction layer.
+set of special cases. The design below adds the missing rules once, as a transaction layer. Section 6 gives each
+difference's status on hardware.
 
 ## 2. Constraints from the RoCE stack
 
@@ -108,25 +109,38 @@ Interrupts need nothing of their own (rule 5).
    including the test guest's exit to the host). If the thread's latency or its core matter, the driver's switch
    could raise a host interrupt itself (Coyote's notify path); not built.
 
-## 4. Open questions (2026-12-03)
+## 4. Questions U1-U5 (asked 2026-12-03, answered on hardware 2026-12-04)
+
+Each question as asked, then its answer. Switch-side records: `loom_switch/DESIGN.md` sections 25-29.
 
 - **U1, byte-granular host DMA.** The shell passes byte lengths: `qdma_wr_wrapper` derives the empty-byte count of
-  the last beat from `tkeep`, and `qdma_rd_wrapper` derives `tkeep` from it. On hardware, 8 B writes to 8 B-aligned
-  addresses work (every inline store). Lengths below 8 B and addresses that are not 8 B-aligned have not been tried,
-  and the QDMA's behaviour for them is not documented in our code. To be tested on hardware.
+  the last beat from `tkeep`, and `qdma_rd_wrapper` derives `tkeep` from it. Lengths below 8 B and addresses that are
+  not 8 B-aligned had not been tried.
+  **Answer: they work.** With masked writes (image exord and later), every CPU store of 1, 2, 4 and 8 B at every
+  offset lands exactly on the far host (regress.sh step B, 256 of 256 exact).
 - **U2, meaning of "done".** The shell reports a host write or read complete when the QDMA's status output
-  (`c2h_sts`, `h2c_sts`) is valid. Whether that means the write's PCIe packets have been issued is not stated in our
-  code; PG302's status table must be read. The executor (3.3) relies on it.
-- **U3, relaxed ordering.** Loom's driver enables relaxed ordering on the U280 (`pci_qdma.c`, `pci_xdma.c`). The
-  QDMA configuration (`hw/bd/ultrascale_plus/cr_pci_qdma.tcl`) sets no packet attributes, so the IP default applies.
-  If the QDMA marks writes or completions as relaxed, the root complex may reorder them. Option: do not enable relaxed
-  ordering for Loom.
+  (`c2h_sts`, `h2c_sts`) is valid. The executor (3.3) relies on it meaning that the write's PCIe packets are out.
+  **Answer: it did not mean that, and this was the cause of C3.** PG302 (v3.0, Table 48) defines `axis_c2h_status`
+  per packet as accepted (not dropped); the data can still be inside the QDMA's C2H engine. The U280 static now
+  reports a host write done on `axis_c2h_dmawr_cmp` (Table 49: the packet's last write request has completed)
+  (`loom_switch/DESIGN.md` 29, image loom-switch-c3).
+- **U3, relaxed ordering.** Loom's driver enables relaxed ordering on the U280 (`pci_qdma.c`, `pci_xdma.c`); the QDMA
+  configuration sets no packet attributes. If the QDMA marks writes or completions as relaxed, the root complex may
+  reorder them.
+  **Answer: not a cause of C3.** With relaxed ordering on or off at either U280 the head register overtook the data
+  equally often (exord); C3 was closed without changing it.
 - **U4, order inside the U280.** The device's writes enter the U280 through the AXI bridge, its read data through the
-  H2C engine. Whether the IP keeps them in PCIe order is unknown. The sequencer (3.2) is only as good as that order.
-  To be measured on hardware.
-- **U5, the size of a load.** The switch learns a read's bytes from the AXI read the bridge presents: araddr, arsize and
-  arlen. If the bridge presents a 4 B load as a full-width read (arsize 6), the switch reads to the end of the line, and
-  exact reads (3.1) need the bridge's byte enables some other way. To be tested on hardware.
+  H2C engine. Whether the IP keeps them in PCIe order was unknown.
+  **Answer: no reordering seen at the device's U280.** Holding rose's answer until its bus had been quiet for 64 or
+  1,024 cycles (`ORD_CTL`) did not help (13 and 12 of 30,000 copies early, 28 without); holding amy's answer after
+  its earlier writes completed did. With the U2 fix and `ORD_CTL` 0, 0 of 30,000. Measured, not guaranteed by PG302.
+- **U5, the size of a load.** The switch learns a read's bytes from the AXI read the bridge presents: araddr, arsize
+  and arlen.
+  **Answer: a hardware limit.** A CPU load of 1-4 B reaches the switch as a read to the end of its line (measured);
+  the bridge's read user bits carry no byte enables (PG302). So a read that enters through the bridge is known only
+  from its first byte to the end of its last beat, and the get fetches exactly that (3.1). A narrow load therefore
+  still reads the rest of its line. This matters only for a register with read side effects that shares a 64 B line
+  with the register read.
 
 ## 5. Verification
 
@@ -138,4 +152,18 @@ Interrupts need nothing of their own (rule 5).
 - **Hardware (amy and rose):** r0 to r4 unchanged; `ptdma_q` with plain 4 B register writes (`pair8=0`) driven
   remotely; status ahead of data 0 in ten runs of 1,000 copies of 1 MiB; unaligned PTDMA copies; `remote_ptdma --irq`
   with the MSI-X entry pointed through rose's window (the message lands in amy's interrupt word after the data); the
-  full `regress.sh` regression for the new bitstream.
+  full `regress.sh` regression for the new bitstream. All of it runs as one script, `../test_image.sh`; a register or
+  flag seen before its data makes it report ORDER FAIL.
+
+## 6. Status (2026-12-05, image loom-switch-c3)
+
+Measured on amy and rose (`~/loom-experiments/test_image/20261205_0231_loom-switch-c3`) unless stated otherwise.
+
+| | Status | Evidence |
+|---|---|---|
+| C1 access size | closed | masked writes (`loom_switch/DESIGN.md` 25): every store of 1-8 B at every offset lands exactly; the stock driver's 4 B register writes work (`remote_ptdma --w32`, VM `dmatest`) |
+| C2 read side effects | closed for the switch, a limit remains | reads carry byte ranges (25); read-ahead is off at the driver's switch (rule 4); a narrow CPU load still reads to the end of its line (U5) |
+| C3 ordering | closed | the write before an answer completes only once the QDMA has written it (U2, `loom_switch/DESIGN.md` 29): polled head ahead of data 0 of 30,000 copies of 1 MiB (28 of 30,000 on the image before) |
+| C4 read-after-write | closed | rule 3 at both switches (26): 0 of 10,000 write-then-read pairs saw the old value |
+| C5 interrupts | closed | MSI-X through Loom as a masked write (rule 5): a VM's stock `ptdma` driver passes `dmatest` with 16 KiB and 1 MiB buffers, 1,000 tests each, 0 failures |
+| C6 address space | open | 128 MiB of window per host; the next step |
