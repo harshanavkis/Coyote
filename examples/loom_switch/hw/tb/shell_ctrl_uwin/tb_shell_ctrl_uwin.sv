@@ -146,8 +146,12 @@ localparam integer NREG = 2;
 `else
 localparam integer NREG = 1;
 `endif
-localparam longint UWIN      = 64'h0800_0000;
-localparam longint UWIN_SIZE = 64'h0800_0000 / NREG;
+`ifndef BAR_BITS
+`define BAR_BITS 28
+`endif
+localparam integer BAR_BITS  = `BAR_BITS;                // the bypass BAR, 2^BAR_BITS B (cfg bpss_bar_bits)
+localparam longint UWIN      = 64'h1 << (BAR_BITS - 1);  // the uwin: its upper half (28: 0x0800_0000)
+localparam longint UWIN_SIZE = UWIN / NREG;
 localparam integer RD_IN_FLIGHT = 32;     // the shell's reads in flight into a uwin (cr_ctrl.tcl)
 
 logic xclk = 0, xresetn = 0, sys_reset = 1;
@@ -390,8 +394,15 @@ initial begin
     // Holes and past the uwin: DECERR, nothing forwarded
     wr(64'h0200_0000, 1, r);
     `CHECK(r == 2'b11, $sformatf("hole: resp %0d, expected DECERR", r))
-    wr(64'h1000_0000, 4, r);
+    wr(2*UWIN, 4, r);
     `CHECK(r == 2'b11, $sformatf("past the uwin: resp %0d, expected DECERR", r))
+    if (BAR_BITS > 28) begin
+        // the 28-bit layout's uwin and the gap below the new one are holes
+        wr(64'h0800_0000, 1, r);
+        `CHECK(r == 2'b11, $sformatf("old uwin address: resp %0d, expected DECERR", r))
+        wr(UWIN - 64'h1000, 2, r);
+        `CHECK(r == 2'b11, $sformatf("just below the uwin: resp %0d, expected DECERR", r))
+    end
     repeat (50) @(posedge aclk);
     expect_quiet("decerr");
     $display("ok   holes and past the uwin");

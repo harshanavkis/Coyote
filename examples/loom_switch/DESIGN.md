@@ -990,3 +990,43 @@ limit, the round trip in front of every 32 reads is.
   PTDMA, irq and the VM (stock driver, dmatest 16 KiB and 1 MiB) pass. c3 is the standard U280 image since
   2026-12-05 (`~/loom-experiments/images.sh`; its static is build_loom.sh's STATIC_PATH, 63ce9966); test_image.sh
   now reports a head or flag seen before its data as ORDER FAIL.
+
+## 30. A large uwin: the uwin is the upper half of the bypass BAR, BPSS_BAR_BITS (C6, 2026-12-05)
+- Why: a window is a range of the uwin, and the uwin was 128 MiB per host (jigsaw/DESIGN.md C6). A GPU's VRAM
+  aperture alone is 256 MiB or more (amy's side), and a VM's guest RAM, which the device reaches through rose's uwin,
+  was limited to 126 MiB (jigsaw/sw/src/vm_proto.hpp).
+- What set 128 MiB: the static (QDMA BAR4 256 MB, axi_main's segment 256M, axi_main addresses cut to
+  AXI_BPSS_BAR_BITS = 28 bits in static_top); the shell (cr_ctrl.tcl: the uwin segment at 0x0800_0000, 128 MB); the
+  switch (UWIN_BITS 27; TBL_USTART 27 bits; window lengths and window offsets in LEN_BITS, Coyote's 28-bit transfer
+  length, so a window over 256 MiB would have lost its offsets' upper bits); the driver (VFPGA_UWIN_OFFS/TOTAL
+  128 MB; the BAR length clipped to INT_MAX).
+- The hosts' limit: amy and rose give the U280's root bus (0000:e0) 512 GiB of 64-bit MMIO (/proc/iomem: amy
+  0x481_3020_0000-0x501_301f_ffff). A BAR is aligned to its size, so 256 GiB (at 0x4c0_0000_0000) is the largest
+  BAR4 that fits; 512 GiB does not. The QDMA offers BAR sizes of 4-512 KB, MB or GB (no 1 or 2 GB).
+- Change, one parameter: CMake BPSS_BAR_BITS (default 28 = the old layout; 28, 29, 32-39; other than 28 only for
+  the U280 QDMA static). It sets lynx_pkg's AXI_BPSS_BAR_BITS, the QDMA's BAR4 and axi_main's range
+  (cr_pci_qdma.tcl), and the uwin in the shell: the BAR's upper half, [2^(b-1), 2^b), split between regions
+  (cr_ctrl.tcl). A shell must be built with its static's value. The switch takes UWIN_BITS = AXI_BPSS_BAR_BITS - 1
+  (vfpga_top): window offsets have UWIN_BITS bits, lengths UWIN_BITS + 1 (a window may be the whole uwin), ends
+  UWIN_BITS + 2 (loom_table, loom_ingress, loom_read, loom_ctrl TBL_USTART and TBL_LEN); transfer lengths stay
+  LEN_BITS. The driver takes the uwin as the upper half of the bypass BAR from its real length (the old layout
+  results), maps only the first 128 MB (the shell's registers, VFPGA_SHELL_KMAP) into the kernel, and maps the uwin
+  from an offset on request (mmap MMAP_UWIN_AT + page offset; cThread::mapUwinAt), so a window high in a 128 GiB
+  uwin is mapped without page tables for everything below it. Tools: loom_switch::uwin_bytes() (sysfs);
+  loom_bigwin and regress.sh step W.
+- Simulation: hw/tb/shell_ctrl_uwin (run.sh <regions> <bits>; the generated shell_ctrl block design): 28, 33 and 38
+  bits pass, and 38 with two regions; above 28 bits, 0x0800_0000 and the page below the new uwin get DECERR.
+  hw/tb run_tbs.sh (BAR_BITS=n runs with a copy of the package): all four TBs pass at 28 and 38 bits; new
+  tb_loom_switch_top T60: local windows high in the uwin and longer than 2^28 B (first, last and 2^28 + x lines, a
+  window ending where the next starts), a line below a window going nowhere, rdma bulk and a masked store 2^28 + x
+  into a window, reads at a window's end and 2^28 + x in (one get each, the far reference checked) and 8 reads with
+  read-ahead on from there. Mutations at 38 bits, each caught by T60: window offset in loom_ingress (s3_off) or
+  loom_read (a_off) back to LEN_BITS, the table's end at LEN_BITS + 1, TBL_USTART at 27 bits, TBL_LEN at LEN_BITS;
+  loom_table's e_len at LEN_BITS is not (it feeds only the unused aperture output lu_len). The QDMA itself cannot be
+  simulated (29); its configuration validates (Vivado 2023.2 block design, 0 errors) with BAR4 256 GB, 8 GB, 256 MB.
+- Builds: static + shell with BPSS_BAR_BITS 38 (BAR4 256 GiB, uwin 128 GiB) and, in case a host's BIOS cannot place
+  that, 33 (8 GiB, uwin 4 GiB). On the hosts the root port's window was sized at boot for 256 MB, so the first setup
+  with a larger BAR4 may need one warm reboot with the image on the card.
+- Open: the jigsaw VM (vm_proto.hpp maps 128 MiB of rose's uwin, guest RAM at most 126 MiB, and QEMU places guest RAM
+  above its low-memory split at a file offset other than the guest physical address); Coyote's TLB capacity for large
+  exports (huge-page TLB 2^9 sets, 2 ways).

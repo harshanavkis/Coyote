@@ -99,6 +99,7 @@ set cfg(n_outs)                 ${N_OUTSTANDING}
 set cfg(en_avx)                 ${EN_AVX}
 set cfg(en_uwin)                ${EN_UWIN}
 set cfg(en_uwin_hbm)            ${EN_UWIN_HBM}
+set cfg(bpss_bar_bits)          ${BPSS_BAR_BITS}
 set cfg(en_wb)                  ${EN_WB}
 set cfg(en_rdma)                ${EN_RDMA}
 set cfg(en_tcp)                 ${EN_TCP}   

@@ -7,7 +7,7 @@
 #
 # Same PCIe block, quad and link as cr_pci.tcl (PCIE4C_X1Y1, GTY_Quad_227, Gen3 x16, 512 bit at 250 MHz)
 # and the same BAR order, so the driver's BAR indices hold: BAR0 AXI-Lite master -> axi_cnfg (static
-# config), BAR2 DMA (queues, MSI-X), BAR4 256 MB AXI bridge master -> axi_main (the shell). Device ID 913F
+# config), BAR2 DMA (queues, MSI-X), BAR4 2^bpss_bar_bits B (256 MB at 28) AXI bridge master -> axi_main (the shell). Device ID 913F
 # (the XDMA static is 903F). Data path as on the V80 (CPM5 QDMA): AXI-ST H2C/C2H with descriptor bypass,
 # H2C queue status (qsts_out) and C2H status (axis_c2h_drop) to the qdma_* wrappers in static_top. The
 # completion, credit, descriptor-status and bypass-out interfaces are exported and tied off in static_top.
@@ -20,6 +20,16 @@
 proc cr_bd_design_static { parentCell } {
   upvar #0 cfg cnfg
   set design_name design_static
+
+  # BAR4 (bypass, -> axi_main): 2^bpss_bar_bits bytes, the uwin its upper half (cr_ctrl.tcl); 28 = 256 MB
+  set bar_bits 28
+  if {[info exists cnfg(bpss_bar_bits)]} { set bar_bits $cnfg(bpss_bar_bits) }
+  if {$bar_bits >= 32} {
+    set bar4_scale Gigabytes; set bar4_size [expr {1 << ($bar_bits - 30)}]; set bar4_range "${bar4_size}G"
+  } else {
+    set bar4_scale Megabytes; set bar4_size [expr {1 << ($bar_bits - 20)}]; set bar4_range "${bar4_size}M"
+  }
+  puts "cr_pci_qdma: BAR4 $bar4_size $bar4_scale (bpss_bar_bits $bar_bits)"
   create_bd_design $design_name
 
   if { $parentCell eq "" } {
@@ -145,8 +155,8 @@ proc cr_bd_design_static { parentCell } {
     CONFIG.pf0_bar4_type_qdma {AXI_Bridge_Master} \
     CONFIG.pf0_bar4_64bit_qdma {true} \
     CONFIG.pf0_bar4_prefetchable_qdma {true} \
-    CONFIG.pf0_bar4_scale_qdma {Megabytes} \
-    CONFIG.pf0_bar4_size_qdma {256} \
+    CONFIG.pf0_bar4_scale_qdma $bar4_scale \
+    CONFIG.pf0_bar4_size_qdma $bar4_size \
     CONFIG.PF0_MSIX_CAP_TABLE_SIZE_qdma {01F} \
     CONFIG.c_m_axi_num_write {32} \
     CONFIG.pfch_cache_depth {64} \
@@ -202,7 +212,7 @@ proc cr_bd_design_static { parentCell } {
   # ---------------------------------------------------------------------------------
   # Address segments
   # ---------------------------------------------------------------------------------
-  assign_bd_address -offset 0x00000000 -range 256M [get_bd_addr_segs axi_main/Reg]
+  assign_bd_address -offset 0x00000000 -range $bar4_range [get_bd_addr_segs axi_main/Reg]
   assign_bd_address -offset 0x00000000 -range 1M [get_bd_addr_segs axi_cnfg/Reg]
 
   current_bd_instance $oldCurInst

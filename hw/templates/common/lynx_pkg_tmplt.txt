@@ -163,7 +163,7 @@ package lynxTypes;
     localparam integer AXI_DDR_BITS = 512;
     localparam integer AXI_TLB_BITS = 128;
     localparam integer AXI_ID_BITS = 6;
-    localparam integer AXI_BPSS_BAR_BITS = 28;
+    localparam integer AXI_BPSS_BAR_BITS = {{ cnfg.bpss_bar_bits }};   // the bypass BAR (BPSS_BAR_BITS); the uwin is its upper half
 
     // TLB ram
     localparam integer TLB_S_ORDER = {{ cnfg.tlbs_s }};

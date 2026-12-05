@@ -86,6 +86,8 @@ design_user_logic_c0_0 inst_dut (
 int errors = 0;
 `define CHECK(c, msg) if (!(c)) begin errors++; $display("FAIL [%0t] %s", $time, msg); end
 
+localparam integer      UWIN_BITS = AXI_BPSS_BAR_BITS - 1;   // as vfpga_top: the uwin is the BAR's upper half
+localparam longint      UWIN_BASE = 64'h1 << UWIN_BITS;      // its BAR offset (28-bit BAR: 0x0800_0000)
 localparam logic [47:0] STAGING = 48'h7d24_8ca0_0000;
 localparam logic [47:0] B1 = 48'h7f10_0000_0000;   // window 1: local, pid 3
 localparam logic [47:0] B2 = {8'd2, 40'h0};        // window 2: rdma, QP pid 5, far export 2
@@ -497,7 +499,7 @@ longint rdl_t [$];         // T53: the cycle each host read's last beat was hand
 task automatic uwr(input longint uaddr, input int beats, input logic [63:0] strb = '1);
     uwin_lock.get();
     @(negedge aclk);
-    axi_udata.awaddr = 64'h0800_0000 + uaddr; axi_udata.awlen = 8'(beats - 1);
+    axi_udata.awaddr = UWIN_BASE + uaddr; axi_udata.awlen = 8'(beats - 1);
     axi_udata.awid = 6'(uwin_id++); axi_udata.awvalid = 1;
     do @(posedge aclk); while (!axi_udata.awready);
     @(negedge aclk);
@@ -743,7 +745,7 @@ task automatic uwr_s(input longint uaddr, input int beats, input logic [63:0] fs
         begin
             repeat (aw_delay) @(negedge aclk);
             @(negedge aclk);
-            axi_udata.awaddr = 64'h0800_0000 + uaddr; axi_udata.awlen = 8'(beats - 1);
+            axi_udata.awaddr = UWIN_BASE + uaddr; axi_udata.awlen = 8'(beats - 1);
             axi_udata.awid = 6'(uwin_id++); axi_udata.awvalid = 1;
             do @(posedge aclk); while (!axi_udata.awready);
             @(negedge aclk);
@@ -852,7 +854,7 @@ task automatic uread(input longint uaddr, input int arlen, input int size = 6, i
                      input int id = 0);
     ar_lock.get();
     @(negedge aclk);
-    axi_udata.araddr = 64'h0800_0000 + uaddr; axi_udata.arlen = 8'(arlen);
+    axi_udata.araddr = UWIN_BASE + uaddr; axi_udata.arlen = 8'(arlen);
     axi_udata.arsize = 3'(size); axi_udata.arburst = 2'(burst); axi_udata.arid = 6'(id);
     axi_udata.arvalid = 1;
     do @(posedge aclk); while (!axi_udata.arready);
@@ -2802,7 +2804,7 @@ initial begin
             begin   // AW: 32 bursts back to back
                 for (int b = 0; b < 32; b++) begin
                     @(negedge aclk);
-                    axi_udata.awaddr = 64'h0800_0000 + U2 + 64'h3_0000 + 64'h1000 * b; axi_udata.awlen = 8'd63;
+                    axi_udata.awaddr = UWIN_BASE + U2 + 64'h3_0000 + 64'h1000 * b; axi_udata.awlen = 8'd63;
                     axi_udata.awid = 6'(uwin_id++); axi_udata.awvalid = 1;
                     do @(posedge aclk); while (!axi_udata.awready);
                 end
@@ -3123,7 +3125,7 @@ initial begin
         loop_gets("T59 (e)", -1);
         chk_get("T59 (e) block 9 (held back)", 2, R3 + 48'h9000, 64, -1);
         repeat (100) @(posedge aclk);
-        `CHECK(inst_dut.inst_loom_read.n_old == 1 && inst_dut.inst_loom_read.s_tail == 28'(U7 + 64'h2_8000),
+        `CHECK(inst_dut.inst_loom_read.n_old == 1 && 64'(inst_dut.inst_loom_read.s_tail) == U7 + 64'h2_8000,
                $sformatf("T59 (e): with page 9 out, old entries %0d, the stream's oldest page %h (want 1, %h)",
                          inst_dut.inst_loom_read.n_old, inst_dut.inst_loom_read.s_tail, U7 + 64'h2_8000))
         rx_lock.get(); rx_packet(lg_hlen, lg_hb, lg_hva); rx_lock.put();
@@ -3145,6 +3147,119 @@ initial begin
                $sformatf("T59: blocks still out %h, old entries %0d", inst_dut.inst_loom_read.b_sent, inst_dut.inst_loom_read.n_old))
     end
     $display("%s T59 the new start rule: a stream starts while old blocks are out, in the entries after them", (errors == e0) ? "ok  " : "FAIL");
+
+    // --- T60: a large uwin (BPSS_BAR_BITS, jigsaw DESIGN.md C6). The uwin has 2^UWIN_BITS bytes (UT); a window
+    //     may lie anywhere in it and be as long as it, so a window's offsets, length and end need the uwin's width,
+    //     not LEN_BITS (28: 256 MiB). FAR is an offset past 2^28 when the uwin has one (else a small one).
+    //     (a) local window 9, [UT/2, 3UT/4): its first lines, its last lines, a line FAR in;
+    //     (b) local window 11, [UT/2 - L11, UT/2), L11 > 2^28: its last line lands in 11, the next line in 9;
+    //         a line just below window 10 lands nowhere;
+    //     (c) rdma window 10, [UT/4, 3UT/8): bulk at its end and FAR in, a masked store FAR in;
+    //     (d) rdma window 12, [3UT/4, UT), onto export 9 here (loopback): with read-ahead off, a read at its end
+    //         and one FAR in, each one get from the right far reference; with read-ahead on, 8 consecutive reads
+    //         from a page FAR in, every get inside the export and every byte right ---
+    e0 = errors;
+    begin
+        longint UT   = 64'h1 << UWIN_BITS;
+        longint L11  = (UWIN_BITS > 28) ? (64'h1 << 28) + 64'h10_0000 : 64'h10_1000;
+        longint FAR  = (UWIN_BITS > 28) ? (64'h1 << 28) + 64'h2000 : 64'h8_2000;     // < L11, < UT/8
+        longint U9   = UT / 2, U10 = UT / 4, U11 = UT / 2 - L11, U12 = 3 * (UT / 4);
+        logic [47:0] B9  = 48'h7f30_0000_0000, B11 = 48'h7f40_0000_0000;
+        logic [47:0] R10 = {8'd2, 40'h0}, R12 = {8'd9, 40'h0}, X9 = 48'h7e90_0000_0000;
+        logic [AXI_DATA_BITS-1:0] h, p;
+        req_t r;
+        int n;
+        program_win(9, 0, 3, 0, B9, UT / 4, U9);
+        program_win(10, 1, 5, 9, R10, UT / 8, U10);
+        program_win(11, 0, 3, 0, B11, L11, U11);
+        program_win(12, 1, 5, 0, R12, UT / 4, U12);
+        program_export(9, 9, X9, UT / 4);
+        csr_wr(184, 64'h105);     // read-ahead off
+        ra_settle();
+
+        // (a)
+        uwr(U9 + 64'h100, 2);
+        uwr(U9 + UT / 4 - 256, 4);
+        uwr(U9 + FAR, 3);
+        quiesce();
+        exp_local("T60 (a) window 9 start", B9 + 48'h100, U9 + 64'h100, 2);
+        exp_local("T60 (a) window 9 end", B9 + 48'(UT / 4 - 256), U9 + UT / 4 - 256, 4);
+        exp_local("T60 (a) window 9 FAR in", B9 + 48'(FAR), U9 + FAR, 3);
+        `CHECK(wr_ing.size() == 0 && h0_d.size() == 0 && n_d.size() == 0, "T60 (a): extra traffic")
+        clear();
+
+        // (b)
+        uwr(U9 - 64, 1);
+        uwr(U9, 1);
+        uwr(U11 + FAR, 1);
+        quiesce();
+        exp_local("T60 (b) window 11 last line", B11 + 48'(L11 - 64), U9 - 64, 1);
+        exp_local("T60 (b) window 9 first line", B9, U9, 1);
+        exp_local("T60 (b) window 11 FAR in", B11 + 48'(FAR), U11 + FAR, 1);
+        uwr(U10 - 64, 1);
+        quiesce();
+        `CHECK(wr_ing.size() == 0 && h0_d.size() == 0 && n_d.size() == 0, "T60 (b): a line below window 10 went out")
+        clear();
+
+        // (c)
+        uwr(U10 + UT / 8 - 512, 8);
+        uwr(U10 + FAR, 4);
+        quiesce();
+        exp_rdma("T60 (c) window 10 end", R10 + 48'(UT / 8 - 512), U10 + UT / 8 - 512, 8);
+        exp_rdma("T60 (c) window 10 FAR in", R10 + 48'(FAR), U10 + FAR, 4);
+        clear();
+        uwr(U10 + FAR + 64'h40, 1, word(3));
+        quiesce();
+        p = pat(U10 + FAR + 64'h40);
+        `CHECK(wr_ing.size() == 1, $sformatf("T60 (c) masked store: %0d requests", wr_ing.size()))
+        if (wr_ing.size() != 0) begin
+            r = wr_ing.pop_front();
+            `CHECK(r.opcode == RC_RDMA_WRITE_ONLY && r.len == 128 && r.vaddr == {8'hFF, 40'd0}, "T60 (c) masked store: request")
+            h = n_d.pop_front();
+            `CHECK(h[63:0] == {28'd0, 28'd64, 8'd4} && h[127:64] == 64'(R10 + 48'(FAR + 64'h40)) && h[191:128] == word(3),
+                   $sformatf("T60 (c) masked store: header %h ref %h mask %h", h[63:0], h[127:64], h[191:128]))
+            h = n_d.pop_front();
+            `CHECK(h[64*3 +: 64] == p[64*3 +: 64], "T60 (c) masked store: line")
+        end
+        clear();
+
+        // (d) read-ahead off: one get per read
+        uread(U12 + UT / 4 - 256, 3, 6, 1, 1);
+        loop_gets("T60 (d) end", 1);
+        chk_get("T60 (d) end", 0, R12 + 48'(UT / 4 - 256), 4);
+        exp_read("T60 (d) end", UT / 4 - 256, 3, 6, 1, 1, 0, X9);
+        uread(U12 + FAR, 1, 6, 1, 2);
+        loop_gets("T60 (d) FAR in", 1);
+        chk_get("T60 (d) FAR in", 0, R12 + 48'(FAR), 2);
+        exp_read("T60 (d) FAR in", FAR, 1, 6, 1, 2, 0, X9);
+        `CHECK(r_d.size() == 0, $sformatf("T60 (d): %0d extra R beats", r_d.size()))
+        clear();
+
+        // (d) read-ahead on: 8 consecutive 256 B reads from the page FAR is in
+        csr_wr(184, 64'd5);
+        ra_settle();
+        for (int k = 0; k < 8; k++) uread(U12 + (FAR & ~64'hFFF) + 256 * k, 3, 6, 1, k);
+        n = 0;
+        do begin
+            loop_gets("T60 (d) read-ahead", -1);
+            foreach (lg_reqs[i])
+                `CHECK(lg_reqs[i][127:64] - 64'(R12 + 48'(FAR & ~64'hFFF)) < 64'h40_0000,
+                       $sformatf("T60 (d) read-ahead: a get from %h, outside the 4 MiB from %h", lg_reqs[i][127:64],
+                                 R12 + 48'(FAR & ~64'hFFF)))
+            n++;
+        end while (last_gets != 0 && n < 20);
+        for (int k = 0; k < 8; k++)
+            exp_read($sformatf("T60 (d) read-ahead read %0d", k), (FAR & ~64'hFFF) + 256 * k, 3, 6, 1, k, 0, X9);
+        `CHECK(r_d.size() == 0, $sformatf("T60 (d) read-ahead: %0d extra R beats", r_d.size()))
+        ra_settle();
+        do loop_gets("T60 (d) rest", -1); while (last_gets != 0);
+        `CHECK(inst_dut.inst_loom_read.b_sent == '0 && inst_dut.inst_loom_read.n_old == '0,
+               $sformatf("T60: blocks still out %h, old entries %0d", inst_dut.inst_loom_read.b_sent, inst_dut.inst_loom_read.n_old))
+        clear();
+        for (int i = 9; i <= 12; i++) begin csr_wr(0, 64'(i)); csr_wr(1, 64'd0); csr_wr(5, 64'd1); end
+    end
+    $display("%s T60 a %0d-bit uwin: windows high in it and longer than 2^28 B, writes, a masked store, reads (UWIN_BITS %0d)",
+             (errors == e0) ? "ok  " : "FAIL", UWIN_BITS, UWIN_BITS);
 
     if (errors == 0) $display("TB PASS (tb_loom_switch_top)");
     else             $display("TB FAIL (tb_loom_switch_top): %0d errors", errors);

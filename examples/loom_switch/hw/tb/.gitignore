@@ -4,3 +4,5 @@ xsim.dir/
 *.jou
 *.pb
 *.wdb
+shell_ctrl_uwin/work_n*/
+work_b*/

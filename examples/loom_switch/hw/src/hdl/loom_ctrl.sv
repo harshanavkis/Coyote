@@ -141,7 +141,8 @@ module loom_ctrl #(
     parameter integer N_X   = 32,
     parameter integer N_Y   = 8,
     parameter integer N_ST  = 9,
-    parameter integer ST_DEPTH = 4096
+    parameter integer ST_DEPTH = 4096,
+    parameter integer UWIN_BITS = 27         // the uwin's offset bits (vfpga_top): TBL_USTART, TBL_LEN
 ) (
     input  logic                        aclk,
     input  logic                        aresetn,
@@ -156,8 +157,8 @@ module loom_ctrl #(
     output logic [PID_BITS-1:0]         tbl_pid,
     output logic [PID_BITS-1:0]         tbl_dst_pid,
     output logic [VADDR_BITS-1:0]       tbl_base,
-    output logic [LEN_BITS-1:0]         tbl_len,
-    output logic [26:0]                 tbl_ustart,
+    output logic [UWIN_BITS:0]          tbl_len,
+    output logic [UWIN_BITS-1:0]        tbl_ustart,
 
     output logic [VADDR_BITS-1:0]       rdma_staging_va,
 
@@ -380,8 +381,8 @@ assign ord_delay       = r_ord_ctl[31:16];
 assign tbl_pid         = r_tbl_pid[PID_BITS-1:0];
 assign tbl_dst_pid     = r_tbl_pid[8 +: PID_BITS];
 assign tbl_base        = r_tbl_base[VADDR_BITS-1:0];
-assign tbl_len         = r_tbl_len[LEN_BITS-1:0];
-assign tbl_ustart      = r_tbl_ustart[26:0];
+assign tbl_len         = r_tbl_len[UWIN_BITS:0];
+assign tbl_ustart      = r_tbl_ustart[UWIN_BITS-1:0];
 assign rdma_staging_va = r_rdma_staging[VADDR_BITS-1:0];
 assign tx_window       = r_tx_ctl[7:0];
 assign rx_chunk        = (r_rx_chunk[3:0] == 4'd0) ? 4'd1 : r_rx_chunk[3:0];   // 0 is not a size

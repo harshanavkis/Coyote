@@ -240,6 +240,13 @@ set(EN_UWIN 0 CACHE STRING "User data window")
 # the exported window writes into HBM, like into a GPU's BAR.
 set(EN_UWIN_HBM 0 CACHE STRING "User data window into HBM")
 
+# LOOM LOCAL CHANGE: width of the U280 QDMA static's bypass BAR (BAR4 -> axi_main), 2^BPSS_BAR_BITS bytes. The
+# uwin is its upper half: offset and size 2^(BPSS_BAR_BITS-1), split between regions; the driver takes it from
+# BAR4's length. 28 = 256 MB (uwin 128 MiB at 0x0800_0000, as before); 38 = 256 GiB (uwin 128 GiB), the largest
+# BAR amy's and rose's root buses can place (512 GiB of 64-bit MMIO each, a BAR aligned to its size). A static
+# build sets the BAR; a shell must be built with its static's value (STATIC_PATH).
+set(BPSS_BAR_BITS 28 CACHE STRING "Bypass BAR width in bits (U280 QDMA static)")
+
 # Enable writeback, for polling completions from the host CPU --- best NOT to change
 set(EN_WB 1 CACHE STRING "Enable writeback")
 
@@ -782,6 +789,12 @@ macro(validation_checks_hw)
             endif()
         endif()
 
+        if(NOT BPSS_BAR_BITS EQUAL 28)
+            if(NOT FPGA_ARCH STREQUAL "ultrascale_plus" OR NOT STATIC_DMA STREQUAL "qdma" OR
+               BPSS_BAR_BITS LESS 28 OR BPSS_BAR_BITS GREATER 39 OR BPSS_BAR_BITS EQUAL 30 OR BPSS_BAR_BITS EQUAL 31)
+                message(FATAL_ERROR "BPSS_BAR_BITS ${BPSS_BAR_BITS}: 28, 29 or 32-39 (the QDMA's BAR sizes are 4-512 MB or GB), and other than 28 only for the U280 QDMA static (STATIC_DMA=qdma).")
+            endif()
+        endif()
         if(EN_UWIN)
             if(EN_UCLK)
                 message(FATAL_ERROR "EN_UWIN does not support EN_UCLK (no AXI4 clock crossing on the uwin path).")

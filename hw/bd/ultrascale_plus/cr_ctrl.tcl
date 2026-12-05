@@ -347,15 +347,20 @@ create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 proc_sys_reset_u
     }
   }
 
-  # User data window: 0x0800_0000..0x0FFF_FFFF, split equally (power-of-two
-  # ranges, as address segments must be) between the regions
+  # User data window: the upper half of the bypass BAR (2^bpss_bar_bits B; 28:
+  # 0x0800_0000..0x0FFF_FFFF), split equally (power-of-two ranges, as address
+  # segments must be) between the regions. The driver finds it the same way,
+  # from BAR4's length.
   if {$cnfg(en_uwin) eq 1} {
-    set uwin_range 0x08000000
+    set bar_bits 28
+    if {[info exists cnfg(bpss_bar_bits)]} { set bar_bits $cnfg(bpss_bar_bits) }
+    set uwin_base [expr {wide(1) << ($bar_bits - 1)}]
+    set uwin_range $uwin_base
     for {set n 1} {$n < $cnfg(n_reg)} {set n [expr {$n * 2}]} {
       set uwin_range [expr {$uwin_range / 2}]
     }
     for {set i 0}  {$i < $cnfg(n_reg)} {incr i} {
-      set cmd [format "create_bd_addr_seg -range 0x%08x -offset 0x%08x \[get_bd_addr_spaces /axi_main] \[get_bd_addr_segs axim_udata_$i/Reg] SEG_axim_udata_$i\_Reg" $uwin_range [expr {0x08000000 + $i * $uwin_range}]]
+      set cmd [format "create_bd_addr_seg -range 0x%llx -offset 0x%llx \[get_bd_addr_spaces /axi_main] \[get_bd_addr_segs axim_udata_$i/Reg] SEG_axim_udata_$i\_Reg" $uwin_range [expr {$uwin_base + $i * $uwin_range}]]
       eval $cmd
     }
   }

@@ -129,7 +129,7 @@ module loom_read #(
     input  logic [PID_BITS-1:0]         ub_pid,
     input  logic [VADDR_BITS-1:0]       ub_base,
     input  logic [UWIN_BITS-1:0]        ub_ustart,
-    input  logic [LEN_BITS:0]           ub_end,
+    input  logic [UWIN_BITS+1:0]        ub_end,
 
     // Get requests (to loom_ingress s_get)
     output logic                        m_get_valid,
@@ -309,8 +309,8 @@ logic [SLOT_W-1:0]    a_slot;
 wire [UWIN_BITS-1:0] a_line   = {a_addr[UWIN_BITS-1:6], 6'b0};    // the first line
 wire [6:0]           a_nlines = 7'(a_lastl) - 7'(a_addr[11:6]) + 7'd1;
 wire [UWIN_BITS:0]   a_end    = {1'b0, a_line} + {{(UWIN_BITS-12){1'b0}}, a_nlines, 6'b0};
-wire                 a_ok     = ub_hit && ub_route && !a_bad && ((LEN_BITS+1)'(a_end) <= ub_end);
-wire [LEN_BITS-1:0]  a_off    = LEN_BITS'(a_addr - ub_ustart);       // its first byte, in the window
+wire                 a_ok     = ub_hit && ub_route && !a_bad && ((UWIN_BITS+2)'(a_end) <= ub_end);
+wire [UWIN_BITS-1:0] a_off    = a_addr - ub_ustart;                  // its first byte, in the window
 wire                 a_join   = o_v && a_ok && (ub_ustart == o_win) && (a_addr[UWIN_BITS-1:12] == o_page) &&
                                 ({1'b0, a_addr[11:0]} == o_next);
 

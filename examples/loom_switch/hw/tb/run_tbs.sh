@@ -23,6 +23,16 @@ if [ ! -f "$LYNX_PKG" ]; then
 fi
 
 TBS="${TBS:-tb_stamp_rec tb_loom_ingress tb_loom_switch_top tb_qdma_wr_done}"
+# BAR_BITS=<n>: the bypass BAR's width (BPSS_BAR_BITS; the uwin its upper half), default the package's (28):
+# runs in work_b<n> with a copy of the package that has AXI_BPSS_BAR_BITS = n
+BAR_BITS=${BAR_BITS:-28}
+WORK=work
+if [ "$BAR_BITS" != 28 ]; then
+    WORK=work_b$BAR_BITS; mkdir -p $WORK
+    sed -E "s/AXI_BPSS_BAR_BITS = [0-9]+/AXI_BPSS_BAR_BITS = $BAR_BITS/" $LYNX_PKG > $WORK/lynx_pkg.sv
+    grep -q "AXI_BPSS_BAR_BITS = $BAR_BITS;" $WORK/lynx_pkg.sv || { echo "ERROR: no AXI_BPSS_BAR_BITS in $LYNX_PKG"; exit 1; }
+    LYNX_PKG=$WORK/lynx_pkg.sv
+fi
 # The shell primitives vfpga_top uses have behavioural stand-ins in
 # examples/loom's tb directory (the register slice and the rx FIFO IPs)
 SRCS="$LYNX_PKG $COYOTE_ROOT/hw/hdl/pkg/axi_intf.sv $COYOTE_ROOT/hw/hdl/pkg/lynx_intf.sv \
@@ -31,7 +41,7 @@ SRCS="$LYNX_PKG $COYOTE_ROOT/hw/hdl/pkg/axi_intf.sv $COYOTE_ROOT/hw/hdl/pkg/lynx
       $COYOTE_ROOT/hw/hdl/common/regs/axisr_reg.sv $USER_LOGIC \
       $COYOTE_ROOT/hw/hdl/static/qdma_wr_wrapper.sv sim_qdma_ecc.sv"
 
-mkdir -p work && cd work
+mkdir -p $WORK && cd $WORK
 
 # The data FIFO is an XPM primitive: xelab links it from the precompiled xpm
 # library, which needs glbl.

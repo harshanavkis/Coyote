@@ -41,7 +41,7 @@ module loom_table #(
     input  logic [PID_BITS-1:0]     prog_pid,
     input  logic [PID_BITS-1:0]     prog_dst_pid,
     input  logic [VADDR_BITS-1:0]   prog_base,
-    input  logic [LEN_BITS-1:0]     prog_len,
+    input  logic [UWIN_BITS:0]      prog_len,       // a window may be the whole uwin
     input  logic [UWIN_BITS-1:0]    prog_ustart,
 
     // Aperture lookup by index (combinational)
@@ -51,7 +51,7 @@ module loom_table #(
     output logic [PID_BITS-1:0]     lu_pid,
     output logic [PID_BITS-1:0]     lu_dst_pid,
     output logic [VADDR_BITS-1:0]   lu_base,
-    output logic [LEN_BITS-1:0]     lu_len,
+    output logic [UWIN_BITS:0]      lu_len,
 
     // Ingress lookup by uwin address (two stages): the window whose range
     // holds ua_addr, its start and its end
@@ -65,7 +65,7 @@ module loom_table #(
     output logic [PID_BITS-1:0]     ua_dst_pid,
     output logic [VADDR_BITS-1:0]   ua_base,
     output logic [UWIN_BITS-1:0]    ua_ustart,
-    output logic [LEN_BITS:0]       ua_end,       // ustart + len
+    output logic [UWIN_BITS+1:0]    ua_end,       // ustart + len (no wrap: UWIN_BITS + 2 bits)
 
     // Read lookup by uwin address (two stages, as ua_*)
     input  logic                    ub_ce1,
@@ -76,18 +76,18 @@ module loom_table #(
     output logic [PID_BITS-1:0]     ub_pid,
     output logic [VADDR_BITS-1:0]   ub_base,
     output logic [UWIN_BITS-1:0]    ub_ustart,
-    output logic [LEN_BITS:0]       ub_end
+    output logic [UWIN_BITS+1:0]    ub_end
 );
 
 localparam integer IW       = $clog2(N_WIN);
-localparam integer END_BITS = LEN_BITS + 1;
+localparam integer END_BITS = UWIN_BITS + 2;
 
 logic                  e_valid [N_WIN];
 logic                  e_route [N_WIN];
 logic [PID_BITS-1:0]   e_pid   [N_WIN];
 logic [PID_BITS-1:0]   e_dpid  [N_WIN];
 logic [VADDR_BITS-1:0] e_base  [N_WIN];
-logic [LEN_BITS-1:0]   e_len   [N_WIN];
+logic [UWIN_BITS:0]    e_len   [N_WIN];
 logic [UWIN_BITS-1:0]  e_ustart[N_WIN];
 logic [END_BITS-1:0]   e_end   [N_WIN];
 

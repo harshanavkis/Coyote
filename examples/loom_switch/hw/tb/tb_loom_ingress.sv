@@ -41,7 +41,8 @@ import lynxTypes::*;
  */
 module tb_loom_ingress;
 
-localparam integer UWIN_BITS = 27;
+localparam integer UWIN_BITS = AXI_BPSS_BAR_BITS - 1;     // as vfpga_top: the uwin is the BAR's upper half
+localparam longint UWIN_BASE = 64'h1 << UWIN_BITS;        // its BAR offset (28-bit BAR: 0x0800_0000)
 localparam integer FLUSH     = 16;
 localparam integer DRAIN     = 20000;   // loom_ingress drain_cycles (10 ms on the card): above every shut window of the suite
 localparam integer PKT_BEATS = PMTU_BYTES / 64;
@@ -58,7 +59,7 @@ logic [3:0]            tbl_idx = 0;
 logic                  tbl_valid = 0, tbl_route = 0;
 logic [PID_BITS-1:0]   tbl_pid = 0, tbl_dst_pid = 0;
 logic [VADDR_BITS-1:0] tbl_base = 0;
-logic [LEN_BITS-1:0]   tbl_len = 0;
+logic [UWIN_BITS:0]    tbl_len = 0;
 logic [UWIN_BITS-1:0]  tbl_ustart = 0;
 
 logic [UWIN_BITS-1:0]  ua_addr;
@@ -67,7 +68,7 @@ logic [3:0]            ua_idx;
 logic [PID_BITS-1:0]   ua_pid, ua_dst_pid;
 logic [VADDR_BITS-1:0] ua_base;
 logic [UWIN_BITS-1:0]  ua_ustart;
-logic [LEN_BITS:0]     ua_end;
+logic [UWIN_BITS+1:0]  ua_end;
 logic                  ua_ce1, ua_ce2;
 
 localparam logic [VADDR_BITS-1:0] STAGING = 48'h7f00_0000_0000;
@@ -150,7 +151,7 @@ task automatic program_win(input int i, input win_t w);
     @(posedge aclk);
     tbl_idx <= 4'(i); tbl_valid <= w.valid; tbl_route <= w.route;
     tbl_pid <= w.pid; tbl_dst_pid <= w.dst_pid; tbl_base <= w.base;
-    tbl_len <= LEN_BITS'(w.len); tbl_ustart <= UWIN_BITS'(w.ustart);
+    tbl_len <= (UWIN_BITS+1)'(w.len); tbl_ustart <= UWIN_BITS'(w.ustart);
     tbl_commit <= 1;
     @(posedge aclk);
     tbl_commit <= 0;
@@ -317,7 +318,7 @@ always begin
     if (aw_q.size() == 0) @(posedge aclk);
     else begin
         int k = aw_q.pop_front();
-        axi.awaddr  <= 64'h0800_0000 + bursts[k].uaddr;   // the BAR offset, as the shell passes it
+        axi.awaddr  <= UWIN_BASE + bursts[k].uaddr;       // the BAR offset, as the shell passes it
         axi.awlen   <= 8'(bursts[k].beats - 1);
         axi.awid    <= AXI_ID_BITS'(k);
         axi.awvalid <= 1;
@@ -372,7 +373,7 @@ always begin
             end
             if (!av && ai < n && (pace == 1 ? (g > first[ai] - lead || (g == first[ai] - lead && wv))
                                             : (ai == 0 || (wi >= ai && t >= wl_at[ai-1] + lag)))) begin
-                axi.awaddr  <= 64'h0800_0000 + bursts[ks[ai]].uaddr;
+                axi.awaddr  <= UWIN_BASE + bursts[ks[ai]].uaddr;
                 axi.awlen   <= 8'(bursts[ks[ai]].beats - 1);
                 axi.awid    <= AXI_ID_BITS'(ks[ai]);
                 axi.awvalid <= 1;

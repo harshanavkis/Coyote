@@ -33,13 +33,18 @@
 // ---------------------------------------------------------------------------
 // ctrl -> table
 // ---------------------------------------------------------------------------
+// The uwin is the upper half of the bypass BAR (cr_ctrl.tcl, BPSS_BAR_BITS; one region): its offsets are the
+// address's low UWIN_BITS bits (28-bit BAR: 27 bits, 128 MiB). A window is any range of it, so a window's
+// offsets have UWIN_BITS bits, its length UWIN_BITS + 1 (a window may be the whole uwin), its end
+// (ustart + len) UWIN_BITS + 2. Transfer lengths stay LEN_BITS (packets are at most 4 KiB).
+localparam integer UWIN_BITS = AXI_BPSS_BAR_BITS - 1;
 logic                   tbl_commit;
 logic [3:0]             tbl_idx;
 logic                   tbl_valid, tbl_route;
 logic [PID_BITS-1:0]    tbl_pid, tbl_dst_pid;
 logic [VADDR_BITS-1:0]  tbl_base;
-logic [LEN_BITS-1:0]    tbl_len;
-logic [26:0]            tbl_ustart;
+logic [UWIN_BITS:0]     tbl_len;
+logic [UWIN_BITS-1:0]   tbl_ustart;
 
 /* verilator lint_off UNUSED */
 logic [VADDR_BITS-1:0]  rdma_staging_va;     // CSR 16, unused: each packet's RETH is its own reference
@@ -51,22 +56,22 @@ logic                   rd_ra_off, rd_ra_early, rd_ra_drain;
 logic [5:0]             rd_ra_dmax, rd_ra_d0;
 
 // table -> ingress
-logic [26:0]            ua_addr;
+logic [UWIN_BITS-1:0]   ua_addr;
 logic                   ua_hit, ua_route;
 logic [3:0]             ua_idx;
 logic [PID_BITS-1:0]    ua_pid, ua_dst_pid;
 logic [VADDR_BITS-1:0]  ua_base;
-logic [26:0]            ua_ustart;
-logic [LEN_BITS:0]      ua_end;
+logic [UWIN_BITS-1:0]   ua_ustart;
+logic [UWIN_BITS+1:0]   ua_end;
 logic                   ua_ce1, ua_ce2;
 
 // table -> loom_read
-logic [26:0]            ub_addr;
+logic [UWIN_BITS-1:0]   ub_addr;
 logic                   ub_ce1, ub_ce2, ub_hit, ub_route;
 logic [PID_BITS-1:0]    ub_pid;
 logic [VADDR_BITS-1:0]  ub_base;
-logic [26:0]            ub_ustart;
-logic [LEN_BITS:0]      ub_end;
+logic [UWIN_BITS-1:0]   ub_ustart;
+logic [UWIN_BITS+1:0]   ub_end;
 
 // loom_read <-> loom_ingress (get requests) and loom_rx (answers)
 localparam integer N_RD_SLOTS = 64;                     // reads in flight
@@ -188,7 +193,7 @@ assign sel_rd      = rd_turn;
 // ---------------------------------------------------------------------------
 // Modules
 // ---------------------------------------------------------------------------
-loom_ctrl #(.N_Y(16)) inst_loom_ctrl (
+loom_ctrl #(.N_Y(16), .UWIN_BITS(UWIN_BITS)) inst_loom_ctrl (
     .aclk(aclk), .aresetn(aresetn), .axi_ctrl(axi_ctrl),
     .tbl_commit(tbl_commit), .tbl_idx(tbl_idx), .tbl_valid(tbl_valid),
     .tbl_route(tbl_route), .tbl_pid(tbl_pid), .tbl_dst_pid(tbl_dst_pid),
@@ -234,7 +239,7 @@ loom_exports inst_loom_exports (
     .b_idx(xb_idx), .b_hit(xb_hit), .b_pid(xb_pid), .b_base(xb_base), .b_len(xb_len)
 );
 
-loom_table inst_loom_table (
+loom_table #(.UWIN_BITS(UWIN_BITS)) inst_loom_table (
     .aclk(aclk), .aresetn(aresetn),
     .commit(tbl_commit), .prog_idx(tbl_idx), .prog_valid(tbl_valid),
     .prog_route(tbl_route), .prog_pid(tbl_pid), .prog_dst_pid(tbl_dst_pid),
@@ -249,7 +254,7 @@ loom_table inst_loom_table (
     .ub_pid(ub_pid), .ub_base(ub_base), .ub_ustart(ub_ustart), .ub_end(ub_end)
 );
 
-loom_ingress #(.HOST_DEST(0), .NET_DEST(0)) inst_loom_ingress (
+loom_ingress #(.HOST_DEST(0), .NET_DEST(0), .UWIN_BITS(UWIN_BITS)) inst_loom_ingress (
     .aclk(aclk), .aresetn(aresetn), .axi_udata(axi_udata),
     .ua_ce1(ua_ce1), .ua_ce2(ua_ce2),
     .ua_addr(ua_addr), .ua_hit(ua_hit), .ua_route(ua_route), .ua_pid(ua_pid),
@@ -357,9 +362,9 @@ loom_rd #(.NET_DEST(0), .RD_DEST(1), .RD_AHEAD(32), .BUF_BEATS(512)) inst_loom_r
 
 // Reads on the uwin (read-ahead: dropped by any landing here or write into
 // the uwin, DESIGN.md 17)
-loom_read #(.N_SLOTS(N_RD_SLOTS), .N_BLK(N_RD_BLK)) inst_loom_read (
+loom_read #(.N_SLOTS(N_RD_SLOTS), .N_BLK(N_RD_BLK), .UWIN_BITS(UWIN_BITS)) inst_loom_read (
     .aclk(aclk), .aresetn(aresetn),
-    .s_araddr(axi_udata.araddr[26:0]), .s_arlen(axi_udata.arlen), .s_arsize(axi_udata.arsize),
+    .s_araddr(axi_udata.araddr[UWIN_BITS-1:0]), .s_arlen(axi_udata.arlen), .s_arsize(axi_udata.arsize),
     .s_arburst(axi_udata.arburst), .s_arid(axi_udata.arid),
     .s_arvalid(axi_udata.arvalid), .s_arready(axi_udata.arready),
     .s_rdata(axi_udata.rdata), .s_rresp(axi_udata.rresp), .s_rlast(axi_udata.rlast),

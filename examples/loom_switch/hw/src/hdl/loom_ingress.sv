@@ -150,7 +150,7 @@ module loom_ingress #(
     input  logic [PID_BITS-1:0]         ua_dst_pid,
     input  logic [VADDR_BITS-1:0]       ua_base,
     input  logic [UWIN_BITS-1:0]        ua_ustart,
-    input  logic [LEN_BITS:0]           ua_end,
+    input  logic [UWIN_BITS+1:0]        ua_end,
     input  logic [3:0]                  ua_idx,
 
     // Get requests (from loom_read): pid = the QP owner, ref = the far
@@ -238,7 +238,7 @@ logic                   s3_hit, s3_ok, s3_route;
 logic [3:0]             s3_idx;
 logic [PID_BITS-1:0]    s3_pid, s3_dst_pid;
 logic [VADDR_BITS-1:0]  s3_base;
-logic [LEN_BITS-1:0]    s3_off;
+logic [UWIN_BITS-1:0]   s3_off;            // offset in the window (a window may span the uwin)
 
 wire s3_en = !s3_v || aw_take;
 wire s2_en = !s2_v || s3_en;
@@ -281,13 +281,13 @@ always_ff @(posedge aclk) begin
     end
     if (s3_en) begin
         s3_hit     <= ua_hit;
-        s3_ok      <= ua_hit && ((LEN_BITS+1)'(s2_aend) <= ua_end);
+        s3_ok      <= ua_hit && ((UWIN_BITS+2)'(s2_aend) <= ua_end);
         s3_idx     <= ua_idx;
         s3_route   <= ua_route;
         s3_pid     <= ua_pid;
         s3_dst_pid <= ua_dst_pid;
         s3_base    <= ua_base;
-        s3_off     <= LEN_BITS'(s2_addr - ua_ustart);
+        s3_off     <= s2_addr - ua_ustart;
         s3_len     <= s2_len;
         s3_id      <= s2_id;
         s3_mis     <= s2_mis;
@@ -350,7 +350,7 @@ logic [3:0]            b_idx;
 logic                  b_route;
 logic [PID_BITS-1:0]   b_pid, b_dst_pid;
 logic [VADDR_BITS-1:0] b_base;
-logic [LEN_BITS-1:0]   b_off;             // binding offset of the next beat
+logic [UWIN_BITS-1:0]  b_off;             // binding offset of the next beat
 logic [AXI_ID_BITS-1:0] b_id;
 
 // B: one response register
@@ -403,7 +403,7 @@ always_ff @(posedge aclk) begin
         end else if (w_end) begin
             b_act <= 1'b0;
         end
-        if (w_hs && !w_end) b_off <= b_off + LEN_BITS'(64);
+        if (w_hs && !w_end) b_off <= b_off + UWIN_BITS'(64);
     end
 end
 
@@ -429,7 +429,7 @@ logic [3:0]            pk_idx;
 logic                  pk_route;
 logic [PID_BITS-1:0]   pk_pid, pk_dst_pid;
 logic [VADDR_BITS-1:0] pk_va;             // base + offset of the first beat
-logic [LEN_BITS-1:0]   pk_next;           // binding offset the next beat must have
+logic [UWIN_BITS-1:0]  pk_next;           // binding offset the next beat must have
 logic [BEAT_W-1:0]     pk_beats;
 logic [$clog2(FLUSH_CYCLES+1)-1:0] idle;
 
@@ -570,7 +570,7 @@ always_ff @(posedge aclk) begin
         if (good_beat) begin
             if (cont) begin
                 pk_beats <= pk_beats + 1'b1;
-                pk_next  <= pk_next + LEN_BITS'(64);
+                pk_next  <= pk_next + UWIN_BITS'(64);
                 if (pk_beats + 1'b1 == cap_cur) pk_open <= 1'b0;
             end else begin
                 pk_open    <= 1'b1;
@@ -579,7 +579,7 @@ always_ff @(posedge aclk) begin
                 pk_pid     <= b_pid;
                 pk_dst_pid <= b_dst_pid;
                 pk_va      <= b_base + VADDR_BITS'(b_off);
-                pk_next    <= b_off + LEN_BITS'(64);
+                pk_next    <= b_off + UWIN_BITS'(64);
                 pk_beats   <= BEAT_W'(1);
             end
         end else if ((part_close && !pq_full) || flush || g_close || r_close) begin
