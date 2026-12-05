@@ -112,8 +112,16 @@ bool fetch(int fd, uint64_t off, uint64_t len, std::vector<uint8_t> &out) {
     return write_full(fd, &g, sizeof(g)) && read_full(fd, out.data(), len);
 }
 
+bool g_u64 = false;    // --u64: bulk as 8 B stores (as cThread::uwinWrite), not 32 B streaming stores
+
 // 64 B lines from src into the window with streaming stores (whole lines leave as one write each)
 void put_lines(volatile uint8_t *dst, const uint64_t *src, uint64_t len) {
+    if (g_u64) {
+        volatile uint64_t *d = reinterpret_cast<volatile uint64_t *>(dst);
+        for (uint64_t i = 0; i < len / 8; i++) d[i] = src[i];
+        _mm_sfence();
+        return;
+    }
     for (uint64_t i = 0; i < len / 8; i += 8) {
         __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
         __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i + 4));
@@ -215,8 +223,11 @@ int run_probe(const std::string &ip, uint16_t port, int64_t ustart_arg) {
         for (uint64_t i = 0; i < BULK / 8; i++) src[i] = sw(bo / 8 + i, 100 + unsigned(pass));
         const auto t0 = clk::now();
         put_lines(u + bo, src.data(), BULK);
+        const auto t1 = clk::now();
         (void) *reinterpret_cast<volatile uint64_t *>(u + bo + BULK - 8);   // ordered behind the stores
         const double us_ = std::chrono::duration<double, std::micro>(clk::now() - t0).count();
+        printf("%s: bulk stores issued in %.0f us, the read behind them back at %.0f us (%s)\n", pass == 0 ? "top" : "low",
+               std::chrono::duration<double, std::micro>(t1 - t0).count(), us_, g_u64 ? "8 B stores" : "32 B streaming stores");
         gbs[pass] = BULK / us_ / 1e3;
         if (!fetch(fd, bo, BULK, back)) { printf("FAIL: fetch\n"); return 1; }
         uint64_t wrong = 0;
@@ -252,10 +263,11 @@ int main(int argc, char **argv) {
         else if (a == "--probe" && i + 1 < argc) ip = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = uint16_t(atoi(argv[++i]));
         else if (a == "--ustart" && i + 1 < argc) ustart = int64_t(strtoull(argv[++i], nullptr, 0));
+        else if (a == "--u64") g_u64 = true;
         else { mem = false; ip.clear(); break; }
     }
     if (mem == !ip.empty()) {
-        printf("usage: %s --mem [--port P] | --probe <mem host ip> [--port P] [--ustart B]\n", argv[0]);
+        printf("usage: %s --mem [--port P] | --probe <mem host ip> [--port P] [--ustart B] [--u64]\n", argv[0]);
         return 2;
     }
     return mem ? run_mem(port) : run_probe(ip, port, ustart);

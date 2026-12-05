@@ -313,9 +313,9 @@ grep -q 'LOOM BYTES PASS' $OUT/bytes_probe.log || hung "loom_bytes"
 [[ $STEPS == *W* ]] && {
 step "W. a window anywhere in the uwin (loom_bigwin, amy's window at the top of its uwin and at 0 -> rose's memory)"
 nextport; p=$PORT
-on rose "cd $SW && sudo stdbuf -oL timeout 300 ./loom_bigwin --mem --port $p" > $OUT/bigwin_mem.log 2>&1 & sp=$!
+on rose "cd $SW && sudo stdbuf -oL timeout 300 $NUMA ./loom_bigwin --mem --port $p" > $OUT/bigwin_mem.log 2>&1 & sp=$!
 sleep 3
-on amy "cd $SW && sudo stdbuf -oL timeout 290 ./loom_bigwin --probe ${IP[rose]} --port $p" > $OUT/bigwin_probe.log 2>&1
+on amy "cd $SW && sudo stdbuf -oL timeout 290 $NUMA ./loom_bigwin --probe ${IP[rose]} --port $p" > $OUT/bigwin_probe.log 2>&1
 wait $sp
 echo "-- $(grep -hE '^bigwin:' $OUT/bigwin_probe.log) $(grep -hoE 'LOOM BIGWIN (PASS|FAIL)' $OUT/bigwin_probe.log)"
 grep -hE '^(top|low) \(uwin' $OUT/bigwin_probe.log | sed -E 's/^/   /' | cut -c1-200
