@@ -143,7 +143,7 @@ int run_probe(const std::string &ip, uint16_t port, int64_t ustart_arg) {
     loom_switch::csr_write(t_qp, loom_switch::RDMA_STAGING_VA, h.staging_va);
     loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, true, 0, 0));
 
-    std::vector<uint64_t> pts = {0, 4096 + 8, L / 2 - 64, L - 64};
+    std::vector<uint64_t> pts = {0, 4096 + 64, L / 2 - 64, L - 64};   // whole lines (put_lines: aligned streaming stores)
     if (L > OLD_LIMIT) for (uint64_t p : {OLD_LIMIT - 64, OLD_LIMIT, OLD_LIMIT + 0x1238}) pts.push_back(p & ~63ULL);
     bool ok = true;
     double gbs[2] = {0, 0};
