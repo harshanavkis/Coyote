@@ -314,10 +314,13 @@ extern bool en_hmm;
 #define VFPGA_CTRL_CNFG_AVX_SIZE 256 * 1024
 #define VFPGA_CTRL_CNFG_AVX_OFFS 0x1000000
 
-// User data window (uwin; shells built with EN_UWIN): 128 MB of the bypass BAR
-// from this offset, split equally (in power-of-two sizes) between the vFPGAs
-#define VFPGA_UWIN_OFFS 0x8000000
-#define VFPGA_UWIN_TOTAL 0x8000000
+// User data window (uwin; shells built with EN_UWIN): the upper half of the bypass BAR, split equally (in
+// power-of-two sizes) between the vFPGAs, as cr_ctrl.tcl places it (BPSS_BAR_BITS: a 256 MB BAR gives
+// 0x0800_0000, 128 MB; 256 GB gives 128 GB). The shell's own registers lie below VFPGA_SHELL_KMAP in every
+// layout, and only that much of the BAR is mapped into the kernel. A BAR under 2 * VFPGA_SHELL_KMAP has no uwin.
+#define VFPGA_SHELL_KMAP 0x8000000ULL
+#define VFPGA_UWIN_OFFS(bar_len) ((u64) (bar_len) >= 2 * VFPGA_SHELL_KMAP ? (u64) (bar_len) / 2 : 0)
+#define VFPGA_UWIN_TOTAL(bar_len) VFPGA_UWIN_OFFS(bar_len)
 
 /*
  * Various values that can be written to the above control registers
@@ -424,6 +427,7 @@ extern bool en_hmm;
 #define MMAP_CNFG_AVX 0x2
 #define MMAP_CTRL 0x3
 #define MMAP_UWIN 0x4
+#define MMAP_UWIN_AT 0x100000000UL   // + offset in pages: the uwin from that offset (a window high in a large uwin)
 #define MMAP_RECONFIG 0x100
 
 // vFPGA IOCTL calls; see vfpga_ops.c for more details

@@ -692,24 +692,26 @@ int vfpga_dev_mmap(struct file *file, struct vm_area_struct *vma) {
     }
 
     // Memory map the user data window (EN_UWIN shells), write-combining: the
-    // CPU's stores are data, and full lines leave as one PCIe write
-    if (vma->vm_pgoff == MMAP_UWIN) {
+    // CPU's stores are data, and full lines leave as one PCIe write. MMAP_UWIN
+    // maps it from its start; MMAP_UWIN_AT + n from page n (a window high in a
+    // large uwin, without mapping, and building page tables for, all below it)
+    if (vma->vm_pgoff == MMAP_UWIN || vma->vm_pgoff >= MMAP_UWIN_AT) {
         unsigned long len = vma->vm_end - vma->vm_start;
-        if (len > device->uwin_size ||
-            VFPGA_UWIN_OFFS + VFPGA_UWIN_TOTAL > device->bd_data->bar_len[BAR_SHELL_CONFIG]) {
-            pr_warn("uwin mmap of %lu bytes refused: window %llu bytes, BAR %llu bytes\n",
-                    len, device->uwin_size, (u64) device->bd_data->bar_len[BAR_SHELL_CONFIG]);
+        u64 off = vma->vm_pgoff == MMAP_UWIN ? 0 : (u64) (vma->vm_pgoff - MMAP_UWIN_AT) << PAGE_SHIFT;
+        if (!device->uwin_size || off >= device->uwin_size || len > device->uwin_size - off) {
+            pr_warn("uwin mmap of %lu bytes at offset %#llx refused: window %llu bytes, BAR %llu bytes\n",
+                    len, off, device->uwin_size, (u64) device->bd_data->bar_len[BAR_SHELL_CONFIG]);
             return -EINVAL;
         }
         dbg_info(
-            "fpga dev. %d, memory mapping user data window at %llx of size %lx\n",
-            device->id, device->uwin_phys_addr, len
+            "fpga dev. %d, memory mapping user data window at %llx + %llx, size %lx\n",
+            device->id, device->uwin_phys_addr, off, len
         );
         vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
         int ret_val = remap_pfn_range(
             vma,
             vma->vm_start,
-            device->uwin_phys_addr >> PAGE_SHIFT,
+            (device->uwin_phys_addr + off) >> PAGE_SHIFT,
             len,
             vma->vm_page_prot
         );

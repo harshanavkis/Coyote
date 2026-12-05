@@ -151,8 +151,8 @@ int map_single_bar(struct bus_driver_data *bd_data, struct pci_dev *pdev, int id
     // what lies below the user data window: the kernel never touches the window, and an uncached kernel
     // mapping over it would make PAT downgrade the write-combining user mapping (MMAP_UWIN) to uncached-minus.
     kmap_len = map_len;
-    if (curr_idx == BAR_SHELL_CONFIG && kmap_len > VFPGA_UWIN_OFFS)
-        kmap_len = VFPGA_UWIN_OFFS;
+    if (curr_idx == BAR_SHELL_CONFIG && kmap_len > VFPGA_SHELL_KMAP)
+        kmap_len = VFPGA_SHELL_KMAP;
     dbg_info("mapping BAR %d, %llu bytes to be mapped", idx, (u64) kmap_len);
     bd_data->bar[curr_idx] = pci_iomap(pdev, idx, kmap_len);
 
@@ -168,7 +168,7 @@ int map_single_bar(struct bus_driver_data *bd_data, struct pci_dev *pdev, int id
 
     // Populate metadata in the bus driver bd_data structure
     bd_data->bar_phys_addr[curr_idx] = bar_start;
-    bd_data->bar_len[curr_idx] = map_len;
+    bd_data->bar_len[curr_idx] = bar_len;   // the BAR's real length (the uwin is its upper half), not map_len
 
     return (int) map_len;
 }

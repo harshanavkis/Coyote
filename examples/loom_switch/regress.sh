@@ -47,10 +47,13 @@
 #      progput_v80_*_wbeat; the RDMA baseline uses the same counter
 #      (land_server --trace)
 # Without the V80s (v80.pdi = none, owner 2026-10-22: the V80s are not used any more) the default steps are the U280's
-# host-memory paths instead (STEPS=3GLPRCS):
+# host-memory paths instead (STEPS=3BWGLPRCS):
 #   3. CPU puts through the window (uwin_probe), each host
 #   B. exact bytes (loom_bytes): CPU stores of 1-8 B at every offset from amy into rose's memory land exactly; loads
 #      at the end of an export that ends 4 B into a line (U5, reported: the U280's bridge reads to the line's end)
+#   W. a window anywhere in the uwin (loom_bigwin; jigsaw DESIGN.md C6): window 1 at the top of amy's uwin (the upper
+#      half of the bypass BAR: 128 MiB on the 256 MB BAR, 128 GiB on BPSS_BAR_BITS 38), then at offset 0: loads,
+#      stores and a 16 MiB bulk write (across 2^28 when the window is larger) into rose's memory, GB/s top vs low
 #   G. CPU gets (get_bench), rose reads amy
 #   L. CPU-store latency host -> host (uwin_pingpong 0 / 64 / 4096 B, 4100 rounds, one-way p50)
 #   P. PTDMA puts host -> network -> peer host, acked (ce_remote --engine ptdma --ptq-user --ack; 4 KiB, 1 MiB, 16 MiB)
@@ -66,7 +69,7 @@
 # COMPARE=<file>): a change beyond the tolerance is marked CHECK.
 set -u
 OUT=${1:?usage: regress.sh OUTDIR [--setup <u280.bit> <v80.pdi|none>]}; shift
-if [ "${3:-}" = none ] || [ -n "${NOV80:-}" ]; then STEPS=${STEPS:-3BGLPRCS}; else STEPS=${STEPS:-1234567}; fi
+if [ "${3:-}" = none ] || [ -n "${NOV80:-}" ]; then STEPS=${STEPS:-3BWGLPRCS}; else STEPS=${STEPS:-1234567}; fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 source "$REPO/scripts/fpga/hosthog_loom.sh"
@@ -305,6 +308,20 @@ echo "-- $(grep -hE '^U1 STORES|^U5 LOADS' $OUT/bytes_probe.log | tr '\n' ' ')$(
 metric bytes_stores_exact "$(sed -nE 's/^U1 STORES [A-Z]+ \(([0-9]+) of 256.*/\1/p' $OUT/bytes_probe.log)" 0
 metric bytes_end_loads_exact "$(sed -nE 's/^U5 LOADS .*\(([0-9]+) of 3.*/\1/p' $OUT/bytes_probe.log)" 0
 grep -q 'LOOM BYTES PASS' $OUT/bytes_probe.log || hung "loom_bytes"
+}
+
+[[ $STEPS == *W* ]] && {
+step "W. a window anywhere in the uwin (loom_bigwin, amy's window at the top of its uwin and at 0 -> rose's memory)"
+nextport; p=$PORT
+on rose "cd $SW && sudo stdbuf -oL timeout 300 ./loom_bigwin --mem --port $p" > $OUT/bigwin_mem.log 2>&1 & sp=$!
+sleep 3
+on amy "cd $SW && sudo stdbuf -oL timeout 290 ./loom_bigwin --probe ${IP[rose]} --port $p" > $OUT/bigwin_probe.log 2>&1
+wait $sp
+echo "-- $(grep -hE '^bigwin:' $OUT/bigwin_probe.log) $(grep -hoE 'LOOM BIGWIN (PASS|FAIL)' $OUT/bigwin_probe.log)"
+grep -hE '^(top|low) \(uwin' $OUT/bigwin_probe.log | sed -E 's/^/   /' | cut -c1-200
+metric bigwin_uwin_mib "$(sed -nE 's/^bigwin: uwin ([0-9]+) MiB.*/\1/p' $OUT/bigwin_probe.log)" 0
+metric bigwin_bulk_top_gbs "$(sed -nE 's/^bigwin: .*bulk ([0-9.]+) GB\/s \(top\).*/\1/p' $OUT/bigwin_probe.log)" 15
+grep -q 'LOOM BIGWIN PASS' $OUT/bigwin_probe.log || hung "loom_bigwin"
 }
 
 [[ $STEPS == *G* ]] && {

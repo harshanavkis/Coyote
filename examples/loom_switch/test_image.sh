@@ -12,7 +12,7 @@
 #        SKIP="vm irq ..."     steps to leave out (regress ra ptdma order irq vm)
 #
 # The software is built first (build_sw.sh), the cards are set up once, and the run holds one hosthog claim.
-#   regress  the U280 regression (regress.sh, steps 3BGLPRCS), compared with the baseline
+#   regress  the U280 regression (regress.sh, steps 3BWGLPRCS), compared with the baseline
 #   ra       read-ahead start rule A/B: PTDMA window reads (regress step R, 100 copies a size, back to back) with
 #            the new rule and with RD_CTL[10] (--ra-drain, the old rule; images before 2026-12-04 ignore the bit)
 #   ptdma    PTDMA on rose driven from amy: register writes as 8 B pairs (r0-r4) and as 4 B stores (r0 r1 r3)
@@ -61,7 +61,7 @@ setup && sum "setup     ok: $(grep '^SETUP OK' $OUT/setup.log | sed -E 's/^SETUP
 
 if ! skip regress; then
     echo "== $(date -u +%T) regress"
-    st=3BGLPRCS; [ $QUICK = 1 ] && st=3B
+    st=3BWGLPRCS; [ $QUICK = 1 ] && st=3BW
     (cd $C && env STEPS=$st ${BASE:+COMPARE=$BASE} examples/loom_switch/regress.sh $OUT/regress) > $OUT/regress.log 2>&1
     r=$(grep -m1 -oE 'REGRESS DONE|ABORT: [^(]*' $OUT/regress.log)
     sum "regress   $([ "$r" = "REGRESS DONE" ] && echo PASS || echo "FAIL: $r") $(grep -oE '[0-9]+ metric\(s\) to CHECK' $OUT/regress.log)"

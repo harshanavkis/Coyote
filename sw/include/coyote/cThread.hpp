@@ -293,6 +293,17 @@ protected:
 	 */
 	void *mapUwin(uint64_t len);
 
+	/**
+	 * @brief As mapUwin, but from offset off of the window (page aligned): a
+	 * window high in a large uwin without mapping everything below it.
+	 * Replaces any earlier mapping; offsets into the mapping start at off.
+	 *
+	 * @param off Window offset of the mapping's first byte, page aligned
+	 * @param len Bytes to map, page aligned; off + len at most the window's size
+	 * @return The mapping
+	 */
+	void *mapUwinAt(uint64_t off, uint64_t len);
+
 	/// Unmaps the user data window, if mapped
 	void unmapUwin();
 

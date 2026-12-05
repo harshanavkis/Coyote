@@ -427,6 +427,18 @@ void *cThread::mapUwin(uint64_t len) {
     return uwin;
 }
 
+void *cThread::mapUwinAt(uint64_t off, uint64_t len) {
+    DBG1("cThread: Called mapUwinAt, offset " << off << ", length " << len);
+    unmapUwin();
+    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off_t(MMAP_UWIN_AT + off));
+    if (p == MAP_FAILED) {
+        throw std::runtime_error("ERROR: uwin mmap at an offset failed");
+    }
+    uwin = p;
+    uwin_len = len;
+    return uwin;
+}
+
 void cThread::unmapUwin() {
     if (uwin) {
         if (munmap(uwin, uwin_len) != 0) {

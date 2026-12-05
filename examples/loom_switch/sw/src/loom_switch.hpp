@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
+#include <string>
+#include <dirent.h>
 #include <sys/mman.h>
 #include <coyote/cThread.hpp>
 
@@ -106,6 +108,28 @@ inline const char *const ING_NAMES[N_ING] = {
 // (vfpga_gup.c coalesces 4 KiB pages only at 2 MiB-aligned VAs). At a
 // 4 KiB-aligned VA every page takes a small-TLB entry, and a window larger
 // than the small TLB is served through page faults.
+// The user data window's size: the upper half of the U280's bypass BAR (BAR4 of the QDMA static 913f, or of the
+// XDMA static 903f), as the driver and cr_ctrl.tcl place it (BPSS_BAR_BITS; 256 MB BAR: 128 MiB). 0 if none found.
+inline uint64_t uwin_bytes() {
+    auto rd = [](const std::string &f) { char b[64] = {0}; FILE *p = fopen(f.c_str(), "r");
+                                         if (p) { if (!fgets(b, sizeof(b), p)) b[0] = 0; fclose(p); } return std::string(b); };
+    DIR *dir = opendir("/sys/bus/pci/devices");
+    if (!dir) return 0;
+    uint64_t len = 0;
+    for (dirent *e; !len && (e = readdir(dir));) {
+        const std::string d = std::string("/sys/bus/pci/devices/") + e->d_name;
+        const std::string dev = rd(d + "/device");
+        if (rd(d + "/vendor").rfind("0x10ee", 0) != 0 || (dev.rfind("0x913f", 0) != 0 && dev.rfind("0x903f", 0) != 0)) continue;
+        FILE *f = fopen((d + "/resource").c_str(), "r");
+        unsigned long long s = 0, x = 0, fl = 0;
+        for (int i = 0; f && i <= 4; i++) if (fscanf(f, "%llx %llx %llx", &s, &x, &fl) != 3) { s = x = 0; break; }
+        if (f) fclose(f);
+        if (x > s && x - s + 1 >= (256ULL << 20)) len = (x - s + 1) / 2;
+    }
+    closedir(dir);
+    return len;
+}
+
 inline void *reserve_va(uint64_t len) {
     constexpr uint64_t HUGE = 2ULL << 20;
     void *p = mmap(nullptr, len + HUGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
