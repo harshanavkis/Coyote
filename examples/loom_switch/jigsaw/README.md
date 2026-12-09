@@ -92,8 +92,10 @@ An unmodified QEMU 10.2 on amy (`-device vfio-user-pci`) talks vfio-user to `loo
   the BARs and emulates the MSI-X table, as for vfio-pci
 - BAR2: QEMU maps amy's Loom window 1 (an fd of Loom's driver at `MMAP_UWIN`), which is rose's export of the BAR;
   the guest's register accesses go through Loom without an exit
-- DMA: the guest's RAM is a hugetlbfs file `loom_vfu` creates and exports (offset = guest physical address); QEMU maps
-  the same file (`memory-backend-file,share=on`); rose maps IOVA = guest physical address onto its window 1
+- DMA: the guest's RAM is a hugetlbfs file `loom_vfu` creates and exports as q35 lays it out (`max-ram-below-4g=2G`:
+  export 1 = guest physical [0, 2 GiB), export 3 = the rest, from guest physical 4 GiB); QEMU maps the same file
+  (`memory-backend-file,share=on`); rose maps IOVA = guest physical address onto its windows 1 and 3 (any guest that
+  fits its uwin: 128 GiB on w38; `RAM_MB=4096 run_vm.sh dmatest`). DESIGN.md section 7
 - interrupts: the MSI-X entries point at amy's interrupt line (export 2); `loom_vfu` waits on it with MONITORX/MWAITX
   and writes the vector's eventfd, which QEMU gives it as the KVM irqfd
 

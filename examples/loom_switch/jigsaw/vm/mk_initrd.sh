@@ -20,7 +20,7 @@ cat > $R/init <<'EOF'
 #!/bin/sh
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
 arg() { sed -n "s/.*\b$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
-mode=$(arg jig); iters=$(arg dt_iters); size=$(arg dt_size)
+mode=$(arg jig); iters=$(arg dt_iters); size=$(arg dt_size); threads=$(arg dt_threads)
 echo "guest: kernel $(cat /proc/sys/kernel/osrelease), mode ${mode:-none}"
 pt=
 for d in /sys/bus/pci/devices/*; do
@@ -40,8 +40,9 @@ dmatest)
     insmod /lib/modules/virt-dma.ko && insmod /lib/modules/ptdma.ko || { echo "guest: insmod failed"; poweroff -f; }
     sleep 1
     ls /sys/class/dma/
+    grep -i 'System RAM' /proc/iomem | sed 's/^/guest: ram /'
     insmod /lib/modules/dmatest.ko timeout=5000 iterations=${iters:-1000} test_buf_size=${size:-16384} \
-        threads_per_chan=1 max_channels=1
+        threads_per_chan=${threads:-1} max_channels=1
     echo dma0chan0 > /sys/module/dmatest/parameters/channel
     echo 1 > /sys/module/dmatest/parameters/run
     n=0

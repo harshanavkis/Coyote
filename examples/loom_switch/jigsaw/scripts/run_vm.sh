@@ -5,7 +5,8 @@
 #   amy:  loom_vfu                   (vfio-user server: config space, BAR2 = Loom window, guest RAM export, irqfds)
 #         qemu-system-x86_64 -device vfio-user-pci,socket=...
 #   run_vm.sh [mode]     mode = lspci | regs | dmatest (the guest's test, see mk_initrd.sh); default regs
-#   env: IMG (card image), SETUP=1 (set the cards up even if Loom's driver is loaded), RAM_MB, DT_ITERS, DT_SIZE, DEV_EXTRA (rose agent, e.g. --ord-quiet 64)
+#   env: IMG (card image), SETUP=1 (set the cards up even if Loom's driver is loaded), RAM_MB (guest RAM; above 2048 the
+#        rest sits at guest physical 4 GiB up, vm_proto.hpp), DT_ITERS, DT_SIZE, DT_THREADS, DEV_EXTRA (rose agent, e.g. --ord-quiet 64)
 set -u
 MODE=${1:-regs}
 C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/jigsaw; SW=$J/sw/build; VMD=$J/vm/out
@@ -65,11 +66,11 @@ for i in $(seq 1 120); do grep -q 'vfu: listening' $OUT/amy_vfu.log && break; gr
 grep -q 'vfu: listening' $OUT/amy_vfu.log || { echo "VM FAILED: loom_vfu"; cat $OUT/amy_vfu.log $OUT/rose.log; exit 1; }
 cat > $OUT/qemu.sh <<EOF
 exec timeout 900 qemu-system-x86_64 -name loomvm -nodefaults -display none -no-reboot \\
-  -machine q35,accel=kvm,memory-backend=mem -cpu host -smp 2 -m ${RAM_MB}M \\
+  -machine q35,accel=kvm,memory-backend=mem,max-ram-below-4g=2G -cpu host -smp 2 -m ${RAM_MB}M \\
   -object memory-backend-file,id=mem,size=${RAM_MB}M,mem-path=/dev/hugepages/loom_vm_ram,share=on \\
   -device '{"driver":"vfio-user-pci","rombar":0,"socket":{"type":"unix","path":"/tmp/loom_vfu.sock"}}' \\
   -kernel $KERNEL -initrd $VMD/initrd.cpio.gz -serial stdio \\
-  -append "console=ttyS0 panic=-1 jig=$MODE dt_iters=${DT_ITERS:-1000} dt_size=${DT_SIZE:-16384}"
+  -append "console=ttyS0 panic=-1 jig=$MODE dt_iters=${DT_ITERS:-1000} dt_size=${DT_SIZE:-16384} dt_threads=${DT_THREADS:-1}"
 EOF
 T=1000 on amy "sudo bash $OUT/qemu.sh" > $OUT/guest.log 2>&1; QRC=$?
 wait $AP; wait $RP

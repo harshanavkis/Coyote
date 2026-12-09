@@ -166,4 +166,36 @@ Measured on amy and rose (`~/loom-experiments/test_image/20261205_0231_loom-swit
 | C3 ordering | closed | the write before an answer completes only once the QDMA has written it (U2, `loom_switch/DESIGN.md` 29): polled head ahead of data 0 of 30,000 copies of 1 MiB (28 of 30,000 on the image before) |
 | C4 read-after-write | closed | rule 3 at both switches (26): 0 of 10,000 write-then-read pairs saw the old value |
 | C5 interrupts | closed | MSI-X through Loom as a masked write (rule 5): a VM's stock `ptdma` driver passes `dmatest` with 16 KiB and 1 MiB buffers, 1,000 tests each, 0 failures |
-| C6 address space | closed in hardware, VM software open | image loom-switch-w38: 128 GiB of window per host (the upper half of a 256 GiB BAR4, `loom_switch/DESIGN.md` 30), a window at the top of it exact; the VM still maps 128 MiB of rose's uwin (guests up to 126 MiB) |
+| C6 address space | closed | image loom-switch-w38: 128 GiB of window per host (the upper half of a 256 GiB BAR4, `loom_switch/DESIGN.md` 30); VMs of 4 GiB and 16 GiB run with RAM above 4 GiB (section 7) |
+| C7 completion before data, copies in flight | open | section 7: with 8-16 dmatest threads, about 1 copy in 10,000 is seen complete before all its data landed |
+
+## 7. Large guests (2026-12-09, image loom-switch-w38)
+
+Address plan (`sw/src/vm_proto.hpp`): QEMU runs q35 with `max-ram-below-4g=2G`, so a guest of R bytes has its RAM at
+guest physical [0, min(R, 2 GiB)) and, above that, from 4 GiB; the hugetlbfs file holds both parts back to back.
+amy exports the two parts separately (exports 1 and 3); rose maps IOVA = guest physical address = uwin offset for
+the two parts and for the interrupt window, which sits in the gap at 0xF000_0000 (windows 1, 3 and 2). rose's agent
+refuses a guest whose span does not fit its uwin (128 GiB on w38). `loom_vfu` checks every RAM region QEMU registers
+for DMA against this layout: a cookie written through its own mapping of the file at the planned offset must read
+back through QEMU's mapping of the region.
+
+Measured (`scripts/run_vm.sh dmatest`, RAM_MB, DT_THREADS; 1 MiB buffers, 1,000 copies per thread):
+
+| Guest | Threads | Layout check | Copies failed |
+|---|---|---|---|
+| 120 MiB | 1 | ok | 0 of 1,000 |
+| 4 GiB (2 GiB low, 2 GiB from 4 GiB) | 8 | 14 regions ok | 3 of 8,000 |
+| 16 GiB (14 GiB from 4 GiB) | 16 | 14 regions ok | 1 of 16,000 |
+| 120 MiB | 8 | ok | 8 of 88,000 (11 runs, relaxed ordering on); 1 of 88,000 (11 runs, off at both U280s) |
+
+Guests over 1 GiB exceed the reach of Coyote's huge-page TLB (2^9 entries of 2 MiB): amy's driver handles TLB page
+faults during these runs. They are not the cause of the failures (a 120 MiB guest, which fits the TLB, fails too).
+
+**C7, open: completion before data with copies in flight.** Every failure is a copy that dmatest saw complete before
+all its data had landed: bytes outside the next copy's range still receiving the previous copy's data ("was
+copied"), or most of a copy not landed yet ("not copied"). It appears only with several dmatest threads, so several
+descriptors queued on PTDMA's one queue; one thread (and the bare-metal order tests, 0 of 30,000) never showed it.
+Clearing relaxed ordering at both U280s lowers the rate about eightfold but does not remove it. Not yet known: which
+path the guest's driver takes to learn of the completion here (the interrupt word, or a register read after it),
+and where the data falls behind. Next: reproduce on bare metal with several descriptors queued (remote_ptdma),
+locate with ORD_CTL (DESIGN.md 27) as for C3, then reproduce in simulation before changing RTL.

@@ -19,7 +19,8 @@
 #   order    1 MiB device -> host: completion by polling the head register (rw), by a device-written flag (ro)
 #            (every PTDMA run: a head or flag seen before its data is an ORDER FAIL line, jigsaw/DESIGN.md C3)
 #   irq      rose alone: PTDMA's MSI-X entry pointed at our own address (jigsaw run_selftest.sh MODE=irq)
-#   vm       unmodified QEMU + stock guest kernel: register reads, dmatest with 16 KiB and 1 MiB buffers (MSI-X)
+#   vm       unmodified QEMU + stock guest kernel: register reads, dmatest with 16 KiB and 1 MiB buffers (MSI-X), and a
+#            4 GiB guest with 8 dmatest threads (RAM above 4 GiB; copies in flight, jigsaw/DESIGN.md C7)
 # Writes ~/loom-experiments/test_image/<time>_<image's directory>/summary.txt (a few lines per step; the runs' own
 # directories are named in it) and run.log.
 set -u
@@ -139,6 +140,15 @@ vm() {   # vm <label> <mode> <env...>
     env IMG=$IMG DEV_EXTRA="${DEV_EXTRA:-}" PORT=$((24000 + 20 * NVM)) "$@" $J/run_vm.sh $mode > $OUT/vm_$label.log 2>&1
     NVM=$((NVM + 1))
     sum "vm_$label  $(grep -m1 -oE 'dmatest: dma0chan0-copy0: summary .*|guest: done' $OUT/vm_$label.log | sed -E 's/ +/ /g' | cut -c1-120)  ($(dir_of $OUT/vm_$label.log))"
+    # every dmatest thread's summary (each line appears twice, console and dmesg): copies and failures added up
+    local d; d=$(dir_of $OUT/vm_$label.log)
+    if [ "$mode" = dmatest ] && [ -f "$d/guest.log" ]; then
+        grep -hoE 'copy[0-9]+: summary [0-9]+ tests, [0-9]+ failures' $d/guest.log | sort -u | awk '{n++; t+=$3; f+=$5}
+            END {printf "  dmatest %d thread(s), %d copies, %d failed%s\n", n, t, f, (f || !n) ? " FAIL" : ""}' | tee -a $S
+        grep -hE 'guest: ram ' $d/guest.log | sed -E 's/^/  /' | tee -a $S
+        grep -hE 'checked against the layout' $OUT/vm_$label.log | sed -E 's/^/  /; s/MISMATCH/MISMATCH/' | tee -a $S
+        grep -qE '[1-9][0-9]* MISMATCH' $OUT/vm_$label.log && sum "  LAYOUT FAIL"
+    fi
     grep -hE 'guest: pci .*0x1022|guest: BAR2\+0x1008|interrupts forwarded|host interrupts|VM FAILED' $OUT/vm_$label.log \
         | sed -E 's/ +/ /g; s/^/  /; s/vfu: config reads.*\| interrupts/interrupts/' | cut -c1-180 | sort -u | tee -a $S
 }
@@ -146,6 +156,8 @@ if ! skip vm; then
     vm regs regs
     vm dmatest16k dmatest DT_SIZE=16384 DT_ITERS=$([ $QUICK = 1 ] && echo 100 || echo 1000)
     vm dmatest1m dmatest DT_SIZE=1048576 DT_ITERS=$([ $QUICK = 1 ] && echo 100 || echo 1000)
+    # a 4 GiB guest (2 GiB of its RAM from guest physical 4 GiB, rose's window 3), 8 threads: copies in flight (C7)
+    vm dmatest4g_t8 dmatest RAM_MB=4096 DT_THREADS=8 DT_SIZE=1048576 DT_ITERS=$([ $QUICK = 1 ] && echo 100 || echo 1000)
 fi
 
 sum "TEST DONE $(date -u +%T): $(grep -cE ' FAIL|FAILED|TIMEOUT|a part FAILED' $S) failure line(s); summary $S"

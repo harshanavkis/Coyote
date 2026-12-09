@@ -944,8 +944,8 @@ int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
     printf("dev vm: QP exchange on port %u ...\n", port);
     void *staging = t_qp.initRDMA(STAGING_SIZE, port);
     if (!staging) { printf("FAIL: initRDMA\n"); v.close_all(); return 1; }
-    void *uwin = t_qp.mapUwin(vm::VM_UWIN);
-    if (!v.map_dma(uwin, 0, vm::VM_UWIN)) { v.close_all(); return 1; }
+    const uint64_t uwin_len = loom_switch::uwin_bytes();
+    if (!uwin_len) { printf("FAIL: no U280 bypass BAR in sysfs\n"); v.close_all(); return 1; }
     int dbuf = -1;
     try { dbuf = t_data->exportPciBar(bdf, PT_BAR, 0, v.bar_size); }
     catch (const std::exception &e) { printf("FAIL: BAR%d dma-buf: %s\n", PT_BAR, e.what()); v.close_all(); return 1; }
@@ -960,13 +960,26 @@ int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
     const int fd = connect_or_accept("", uint16_t(port + 1));
     mine.magic = vm::MAGIC; mine.ctid = uint32_t(t_data->getCtid()); mine.r_ref = loom_switch::export_ref(1);
     mine.bar2_size = v.bar_size; mine.bar5_size = r5_size; mine.staging_va = reinterpret_cast<uint64_t>(staging);
-    mine.nvec = nvec;
+    mine.nvec = nvec; mine.uwin_len = uwin_len;
     vm::DrvHello h{};
-    if (fd < 0 || !read_full(fd, &h, sizeof(h)) || h.magic != vm::MAGIC || h.ram_len > vm::RAM_MAX || !write_full(fd, &mine, sizeof(mine))) {
-        printf("FAIL: hello (guest RAM at most %lu MiB)\n", (unsigned long) (vm::RAM_MAX >> 20)); v.close_all(); return 1;
+    if (fd < 0 || !read_full(fd, &h, sizeof(h)) || h.magic != vm::MAGIC) {
+        printf("FAIL: hello\n"); v.close_all(); return 1;
     }
+    if (vm::span(h.ram_len) > uwin_len) {
+        printf("FAIL: a guest of %lu MiB spans %lu MiB of IOVA, more than the %lu MiB uwin\n", (unsigned long) (h.ram_len >> 20),
+               (unsigned long) (vm::span(h.ram_len) >> 20), (unsigned long) (uwin_len >> 20));
+        v.close_all(); return 1;
+    }
+    if (!write_full(fd, &mine, sizeof(mine))) { printf("FAIL: hello\n"); v.close_all(); return 1; }
+    // IOVA = guest physical = uwin offset: the low RAM, the high RAM, the interrupt window (nothing else is mapped)
+    const uint64_t ram_lo = vm::ram_low(h.ram_len), ram_hi = vm::ram_high(h.ram_len);
+    uint8_t *uwin = static_cast<uint8_t *>(t_qp.mapUwin(vm::span(h.ram_len)));
+    if (!v.map_dma(uwin, 0, ram_lo) || (ram_hi && !v.map_dma(uwin + vm::HIGH_GPA, vm::HIGH_GPA, ram_hi)) ||
+        !v.map_dma(uwin + vm::IRQ_U, vm::IRQ_U, vm::IRQ_LEN)) { v.close_all(); return 1; }
     loom_switch::csr_write(t_qp, loom_switch::RDMA_STAGING_VA, h.staging_va);
-    loom_switch::program_window(t_qp, 1, true, t_qp.getCtid(), reinterpret_cast<void *>(h.ram_ref), h.ram_len, 0, h.ctid);
+    loom_switch::program_window(t_qp, 1, true, t_qp.getCtid(), reinterpret_cast<void *>(h.ram_ref), ram_lo, 0, h.ctid);
+    if (ram_hi)
+        loom_switch::program_window(t_qp, 3, true, t_qp.getCtid(), reinterpret_cast<void *>(h.ram_hi_ref), ram_hi, vm::HIGH_GPA, h.ctid);
     loom_switch::program_window(t_qp, 2, true, t_qp.getCtid(), reinterpret_cast<void *>(h.irq_ref), vm::IRQ_LEN, vm::IRQ_U, h.ctid);
 
     // MSI-X: on through vfio (an eventfd nobody waits on), then entry v -> word v of amy's interrupt line
@@ -981,9 +994,11 @@ int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
         char what[64]; snprintf(what, sizeof(what), "dev vm: entry %u -> amy, read back:", k);
         print_entry(what, rd_entry(tab + 4 * k));
     }
-    printf("dev vm: IOVA [0, %lu MiB) -> uwin; window 1 -> amy's guest RAM (%lu MiB), window 2 -> amy's interrupt line; "
-           "BAR2 = export 1; read-ahead %s\n", (unsigned long) (vm::VM_UWIN >> 20), (unsigned long) (h.ram_len >> 20),
-           ra_off ? "off" : "on");
+    printf("dev vm: guest RAM %lu MiB; IOVA = uwin offset (uwin %lu MiB): window 1 [0, %#lx) -> amy's low RAM, window 3 "
+           "[%#lx, %#lx) -> amy's high RAM, window 2 [%#lx, +2 MiB) -> amy's interrupt line; BAR2 = export 1; read-ahead %s\n",
+           (unsigned long) (h.ram_len >> 20), (unsigned long) (uwin_len >> 20), (unsigned long) ram_lo,
+           (unsigned long) (ram_hi ? vm::HIGH_GPA : 0), (unsigned long) (ram_hi ? vm::HIGH_GPA + ram_hi : 0),
+           (unsigned long) vm::IRQ_U, ra_off ? "off" : "on");
     const Counters c0 = Counters::read(t_qp);
     char go = 'R';
     write_full(fd, &go, 1);
@@ -1001,6 +1016,7 @@ int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
     ::close(efd);
     loom_switch::release_window(t_qp, 1);
     loom_switch::release_window(t_qp, 2);
+    if (ram_hi) loom_switch::release_window(t_qp, 3);
     loom_switch::release_export(t_qp, 1);
     v.unmap_all();
     t_data.reset();
