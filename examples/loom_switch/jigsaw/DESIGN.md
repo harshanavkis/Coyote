@@ -166,4 +166,4 @@ Measured on amy and rose (`~/loom-experiments/test_image/20261205_0231_loom-swit
 | C3 ordering | closed | the write before an answer completes only once the QDMA has written it (U2, `loom_switch/DESIGN.md` 29): polled head ahead of data 0 of 30,000 copies of 1 MiB (28 of 30,000 on the image before) |
 | C4 read-after-write | closed | rule 3 at both switches (26): 0 of 10,000 write-then-read pairs saw the old value |
 | C5 interrupts | closed | MSI-X through Loom as a masked write (rule 5): a VM's stock `ptdma` driver passes `dmatest` with 16 KiB and 1 MiB buffers, 1,000 tests each, 0 failures |
-| C6 address space | in progress | 128 MiB of window per host; `loom_switch/DESIGN.md` 30: the uwin becomes the upper half of the bypass BAR (up to 128 GiB), simulated, images building |
+| C6 address space | closed in hardware, VM software open | image loom-switch-w38: 128 GiB of window per host (the upper half of a 256 GiB BAR4, `loom_switch/DESIGN.md` 30), a window at the top of it exact; the VM still maps 128 MiB of rose's uwin (guests up to 126 MiB) |

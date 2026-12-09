@@ -1027,6 +1027,16 @@ limit, the round trip in front of every 32 reads is.
 - Builds: static + shell with BPSS_BAR_BITS 38 (BAR4 256 GiB, uwin 128 GiB) and, in case a host's BIOS cannot place
   that, 33 (8 GiB, uwin 4 GiB). On the hosts the root port's window was sized at boot for 256 MB, so the first setup
   with a larger BAR4 may need one warm reboot with the image on the card.
+- Hardware (image loom-switch-w38: Coyote 9eea0e10, static + shell, md5 aeea6e1f, post-route WNS -0.909 ns; w33 built
+  too, md5 02782f82, WNS -1.237, unused). The first setup left BAR4 unassigned on both hosts (the root ports' windows
+  were sized at boot for 256 MB); after one warm reboot each, with the image on the card, both BIOSes placed BAR4,
+  256 GiB, at 0x4c0_0000_0000, and later setups keep it. The driver reports the uwin: 128 GiB at BAR offset
+  0x20_0000_0000. test_image.sh (test_image/20261209_2112_loom-switch-w38, against c3 20261205_0858): 0 failure lines.
+  Step W: window 1 (512 MiB) at the uwin's top, 0x1f_e000_0000, and at 0: loads at 7 points, among them both sides of
+  2^28, stores and a 16 MiB bulk write across 2^28 all exact. Every other step unchanged from c3 (PTDMA window reads
+  64 KiB 14.62 us, 16 MiB 11.86 GB/s; PTDMA, ordering, irq, VM dmatest 16 KiB and 1 MiB). Two programs had the old
+  offset BAR4 + 0x0800_0000 built in (a hole on w38): ptdma_q (get_bench --ptq timed out on the first run) and
+  uwin_ptdma; both now take the BAR's upper half (abf3a508).
 - Open: the jigsaw VM (vm_proto.hpp maps 128 MiB of rose's uwin, guest RAM at most 126 MiB, and QEMU places guest RAM
   above its low-memory split at a file offset other than the guest physical address); Coyote's TLB capacity for large
   exports (huge-page TLB 2^9 sets, 2 ways).
