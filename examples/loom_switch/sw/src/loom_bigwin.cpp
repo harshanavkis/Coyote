@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <immintrin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -153,14 +154,21 @@ int run_probe(const std::string &ip, uint16_t port, int64_t ustart_arg) {
 
     std::vector<uint64_t> pts = {0, 4096 + 64, L / 2 - 64, L - 64};   // whole lines (put_lines: aligned streaming stores)
     if (L > OLD_LIMIT) for (uint64_t p : {OLD_LIMIT - 64, OLD_LIMIT, OLD_LIMIT + 0x1238}) pts.push_back(p & ~63ULL);
+    std::sort(pts.begin(), pts.end());                  // distinct points (L / 2 - 64 is 2^28 - 64 at L = 512 MiB)
+    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
     bool ok = true;
     double gbs[2] = {0, 0};
     uint64_t b0_lo = 0, b0_hi = 0;                       // pass 0's bulk range (rose's memory holds it since)
     // what rose's memory holds at word w after pass 0: the bulk, a point's line, or the pattern
+    // in the order pass 0 wrote: the pattern, the points' lines, their 4 B stores, the bulk
     auto held = [&](uint64_t w) {
         if (8 * w >= b0_lo && 8 * w < b0_hi) return sw(w, 100);
-        for (size_t k = 0; k < pts.size(); k++) if (8 * w >= pts[k] && 8 * w < pts[k] + 64) return sw(w, unsigned(k));
-        return pw(w);
+        uint64_t v = pw(w);
+        for (size_t k = 0; k < pts.size(); k++) if (8 * w >= pts[k] && 8 * w < pts[k] + 64) v = sw(w, unsigned(k));
+        for (size_t k = 0; k < pts.size(); k++)
+            if (pts[k] + 128 <= L && 8 * w == pts[k] + 64)   // the store at +68: bytes 4-7 of this word
+                v = (v & 0xFFFFFFFFULL) | (uint64_t(0xC0FFEE00u + unsigned(k)) << 32);
+        return v;
     };
     std::vector<uint8_t> back;
     std::vector<uint64_t> src(BULK / 8);
@@ -199,16 +207,14 @@ int run_probe(const std::string &ip, uint16_t port, int64_t ustart_arg) {
                 const uint64_t lo = pts[k] >= 64 ? pts[k] - 64 : 0, hi = std::min<uint64_t>(pts[k] + 192, L);
                 if (!fetch(fd, lo, hi - lo, back)) { printf("FAIL: fetch\n"); return 1; }
                 for (uint64_t a = lo; a < hi; a++) {
+                    // in the order written: the pattern, every point's line, then every point's 4 B store
+                    // (a 4 B store 68 B past one point may lie in the next point's line; the last write wins)
                     uint8_t want = pbyte(a);
-                    if (a >= pts[k] && a < pts[k] + 64) want = uint8_t(sw(a / 8, unsigned(k)) >> (8 * (a % 8)));
-                    else if (pts[k] + 128 <= L && a >= pts[k] + 68 && a < pts[k] + 72)
-                        want = uint8_t((0xC0FFEE00u + unsigned(k)) >> (8 * (a - pts[k] - 68)));
-                    // a neighbouring point's line or store may lie in this range
-                    for (size_t m = 0; m < pts.size(); m++) if (m != k) {
+                    for (size_t m = 0; m < pts.size(); m++)
                         if (a >= pts[m] && a < pts[m] + 64) want = uint8_t(sw(a / 8, unsigned(m)) >> (8 * (a % 8)));
-                        else if (pts[m] + 128 <= L && a >= pts[m] + 68 && a < pts[m] + 72)
+                    for (size_t m = 0; m < pts.size(); m++)
+                        if (pts[m] + 128 <= L && a >= pts[m] + 68 && a < pts[m] + 72)
                             want = uint8_t((0xC0FFEE00u + unsigned(m)) >> (8 * (a - pts[m] - 68)));
-                    }
                     if (back[a - lo] != want) { if (bad_st++ < 4) printf("  %s: byte %#lx after the stores: %#x want %#x\n",
                                                                          where, (unsigned long) a, back[a - lo], want); }
                 }

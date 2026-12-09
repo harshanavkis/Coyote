@@ -67,8 +67,7 @@ constexpr uint32_t MAGIC = 0x55505444;                 // "UPTD"
 constexpr uint64_t STAGING_SIZE = 1ULL << 20;
 constexpr uint64_t PATTERN = 0x5054444d00000000ULL;    // ptdma_bw.c PTBW_PATTERN
 constexpr uint64_t POISON  = 0xa5a5a5a5a5a5a5a5ULL;
-constexpr uint64_t UWIN_OFFS  = 0x08000000;            // driver coyote_defs.h VFPGA_UWIN_OFFS
-constexpr uint64_t UWIN_TOTAL = 0x08000000;            // VFPGA_UWIN_TOTAL = 2^UWIN_BITS (loom_table)
+constexpr uint64_t UWIN_TOTAL = 0x08000000;            // the smallest uwin (256 MB BAR); the uwin is BAR4's upper half
 constexpr uint64_t FLAG_LEN = 4096;
 using clk = std::chrono::steady_clock;
 
@@ -323,6 +322,7 @@ int main(int argc, char **argv) {
         printf("FAIL: cannot read BAR4 of %s from sysfs\n", pci.c_str());
         errors++;
     } else {
+        const uint64_t UWIN_OFFS = (bar_e - bar_s + 1) / 2;   // driver coyote_defs.h VFPGA_UWIN_OFFS(bar_len)
         phys = bar_s + UWIN_OFFS;    // vFPGA 0
         printf("uwin: %s (driver %s) BAR4 [%#lx, %#lx], %lu MiB; uwin offset 0 = PHYS %#lx (BAR4 + %#lx); "
                "window 1 = [%#lx, %#lx), window 2 (flag) = [%#lx, %#lx); mapped at %p\n",
@@ -331,8 +331,8 @@ int main(int argc, char **argv) {
                (unsigned long) phys, (unsigned long) (phys + size), (unsigned long) (phys + size),
                (unsigned long) (phys + size + FLAG_LEN), uwin);
         if (drv != "coyote_driver") { printf("FAIL: %s is not driven by coyote_driver\n", pci.c_str()); errors++; }
-        if (bar_e - bar_s + 1 < UWIN_OFFS + UWIN_TOTAL) {
-            printf("FAIL: BAR4 is smaller than the uwin's end (%#lx)\n", (unsigned long) (UWIN_OFFS + UWIN_TOTAL));
+        if (bar_e - bar_s + 1 < 2 * UWIN_TOTAL) {
+            printf("FAIL: BAR4 is smaller than 256 MB: no uwin\n");
             errors++;
         }
         const int p = pat_lookup(phys, pat);

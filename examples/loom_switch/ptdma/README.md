@@ -83,7 +83,7 @@ unavailable" is the intended `-EAGAIN`.
 
 Over Loom (amy -> rose, U280s on the Loom image): run the scripts above in tmux on clara;
 they set the cards up, start `uwin_ptdma --server` on rose and `--client` on amy, check
-the printed `insmod` line (destination = amy's U280 BAR4 + 0x0800_0000, the uwin, checked
+the printed `insmod` line (destination = amy's U280 uwin: the upper half of BAR4, BAR4 + 0x0800_0000 on a 256 MB BAR, checked
 against sysfs and the kernel's write-combining list), load the module, and restore the
 standard images at the end.
 

@@ -70,8 +70,9 @@
 #define CMD_DESC_DW0_VAL		0x500012	/* passthru engine 5, eom, ioc (as the stock driver) */
 #define PTQ_BAR				2
 
-#define U280_UWIN_OFFS			0x8000000ULL	/* coyote_defs.h VFPGA_UWIN_OFFS / VFPGA_UWIN_TOTAL */
-#define U280_UWIN_LEN			0x8000000ULL
+/* The U280's uwin: the upper half of its bypass BAR (coyote_defs.h VFPGA_UWIN_OFFS/TOTAL, BPSS_BAR_BITS): a 256 MB
+ * BAR gives 0x0800_0000 + 128 MiB, a 256 GiB BAR 0x20_0000_0000 + 128 GiB. A smaller BAR has no uwin. */
+#define U280_SHELL_KMAP			0x8000000ULL
 
 static unsigned int qlen = 128;
 module_param(qlen, uint, 0444);
@@ -255,6 +256,7 @@ static int ptq_reg_uwin(struct ptq_dev *d, struct ptq_reg_uwin __user *arg)
 	struct ptq_reg_uwin a = {};
 	struct ptq_region *r;
 	unsigned int bus, slot, fn, dom;
+	u64 ulen;
 	int i, n = 0, h;
 
 	if (!uwin_bdf || sscanf(uwin_bdf, "%x:%x:%x.%x", &dom, &bus, &slot, &fn) != 4)
@@ -268,30 +270,33 @@ static int ptq_reg_uwin(struct ptq_dev *d, struct ptq_reg_uwin __user *arg)
 		if (++n == 3)
 			break;
 	}
-	if (n != 3 || pci_resource_len(u, i) < U280_UWIN_OFFS + U280_UWIN_LEN) {
+	if (n != 3 || pci_resource_len(u, i) < 2 * U280_SHELL_KMAP) {
 		pci_dev_put(u);
 		return -ENODEV;
 	}
+	ulen = pci_resource_len(u, i) / 2;
 	h = ptq_free_slot(d);
 	if (h < 0) {
 		pci_dev_put(u);
 		return h;
 	}
 	r = &d->reg[h];
-	r->phys = pci_resource_start(u, i) + U280_UWIN_OFFS;
+	r->phys = pci_resource_start(u, i) + ulen;
 	pci_dev_put(u);
-	r->dma = dma_map_resource(dev, r->phys, U280_UWIN_LEN, DMA_BIDIRECTIONAL, 0);
-	if (dma_mapping_error(dev, r->dma))
+	r->dma = dma_map_resource(dev, r->phys, ulen, DMA_BIDIRECTIONAL, 0);
+	if (dma_mapping_error(dev, r->dma)) {
+		dev_warn(dev, "ptq: dma_map_resource of the uwin (%llu bytes at %#llx) failed\n", ulen, (u64) r->phys);
 		return -EIO;
+	}
 	r->seg = kzalloc(sizeof(*r->seg), GFP_KERNEL);
 	if (!r->seg) {
-		dma_unmap_resource(dev, r->dma, U280_UWIN_LEN, DMA_BIDIRECTIONAL, 0);
+		dma_unmap_resource(dev, r->dma, ulen, DMA_BIDIRECTIONAL, 0);
 		return -ENOMEM;
 	}
 	r->used = r->mmio = true;
-	r->len = U280_UWIN_LEN;
+	r->len = ulen;
 	r->nseg = 1;
-	r->seg[0] = (struct ptq_seg){ 0, r->dma, U280_UWIN_LEN };
+	r->seg[0] = (struct ptq_seg){ 0, r->dma, ulen };
 	a.handle = h;
 	a.len = r->len;
 	a.phys = r->phys;
