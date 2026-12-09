@@ -195,7 +195,11 @@ faults during these runs. They are not the cause of the failures (a 120 MiB gues
 all its data had landed: bytes outside the next copy's range still receiving the previous copy's data ("was
 copied"), or most of a copy not landed yet ("not copied"). It appears only with several dmatest threads, so several
 descriptors queued on PTDMA's one queue; one thread (and the bare-metal order tests, 0 of 30,000) never showed it.
-Clearing relaxed ordering at both U280s lowers the rate about eightfold but does not remove it. Not yet known: which
-path the guest's driver takes to learn of the completion here (the interrupt word, or a register read after it),
-and where the data falls behind. Next: reproduce on bare metal with several descriptors queued (remote_ptdma),
-locate with ORD_CTL (DESIGN.md 27) as for C3, then reproduce in simulation before changing RTL.
+Clearing relaxed ordering at both U280s lowers the rate about eightfold but does not remove it. A failing copy has
+1,885 to 683,716 wrong bytes (copies up to 1 MiB; once 59% of a copy missing), unlike C3, where the last line of a copy
+was about 1 us late. So it is not shown that the interrupt overtakes its data: the completion may belong to another
+copy (several threads submit to one queue), or the copy may not have run yet, in the stock driver, in loom_vfu's
+interrupt forwarding or in Loom. Next: a control without Loom (the same dmatest, 8 threads, natively on rose); then,
+if Loom is involved, separate the interrupt word, a device-written flag and the head register on bare metal with
+several descriptors queued, locate with ORD_CTL (DESIGN.md 27) as for C3, and reproduce in simulation before changing
+RTL.
