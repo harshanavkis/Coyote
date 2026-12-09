@@ -2,6 +2,7 @@
 # The guest for Jigsaw on Loom: the hosts' own kernel (6.18.63, stock) and an initramfs with a static busybox, the
 # stock modules virt-dma, ptdma and dmatest, and an init that runs one test and powers off.
 #   mk_initrd.sh [out_dir]          -> out_dir/initrd.cpio.gz (default examples/loom_switch/jigsaw/vm/out)
+#   env PTDMA_KO=<ptdma.ko>         use this ptdma module instead of the stock one (mk_ptdma_fix.sh, C7)
 # The test is chosen on the kernel command line, jig=<mode>:
 #   lspci    list the guest's PCI devices
 #   regs     the PTDMA function's queue registers, read through its BAR2 (devmem)
@@ -14,8 +15,9 @@ R=$(mktemp -d)
 trap 'rm -rf $R' EXIT
 mkdir -p $R/{bin,dev,proc,sys,lib/modules} $OUT
 cp $BB $R/bin/busybox
-for a in sh mount cat echo ls sleep dmesg grep sed awk insmod poweroff devmem printf seq head tail cut tr; do ln -s busybox $R/bin/$a; done
+for a in sh mount cat echo ls sleep dmesg grep sed awk insmod poweroff devmem printf seq head tail cut tr md5sum; do ln -s busybox $R/bin/$a; done
 for m in virt-dma.ko.xz amd/ptdma/ptdma.ko.xz dmatest.ko.xz; do xz -dc $MODS/$m > $R/lib/modules/$(basename $m .xz); done
+[ -n "${PTDMA_KO:-}" ] && cp -f "$PTDMA_KO" $R/lib/modules/ptdma.ko
 cat > $R/init <<'EOF'
 #!/bin/sh
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
@@ -37,6 +39,7 @@ regs)
         echo "guest: BAR2+$o = $(devmem $(printf 0x%x $((b2 + o))) 32)"
     done ;;
 dmatest)
+    echo "guest: ptdma.ko md5 $(md5sum /lib/modules/ptdma.ko | cut -c1-8)"
     insmod /lib/modules/virt-dma.ko && insmod /lib/modules/ptdma.ko || { echo "guest: insmod failed"; poweroff -f; }
     sleep 1
     ls /sys/class/dma/

@@ -167,7 +167,7 @@ Measured on amy and rose (`~/loom-experiments/test_image/20261205_0231_loom-swit
 | C4 read-after-write | closed | rule 3 at both switches (26): 0 of 10,000 write-then-read pairs saw the old value |
 | C5 interrupts | closed | MSI-X through Loom as a masked write (rule 5): a VM's stock `ptdma` driver passes `dmatest` with 16 KiB and 1 MiB buffers, 1,000 tests each, 0 failures |
 | C6 address space | closed | image loom-switch-w38: 128 GiB of window per host (the upper half of a 256 GiB BAR4, `loom_switch/DESIGN.md` 30); VMs of 4 GiB and 16 GiB run with RAM above 4 GiB (section 7) |
-| C7 completion before data, copies in flight | open | section 7: with 8-16 dmatest threads, about 1 copy in 10,000 is seen complete before all its data landed |
+| C7 completion before data, copies in flight | closed: the stock driver, not Loom | section 7: a race in the stock `ptdma` driver completes a copy before PTDMA has run it; it fails natively on rose too; with `vm/ptdma-status-lock.patch` 0 of 328,000 copies fail |
 
 ## 7. Large guests (2026-12-09, image loom-switch-w38)
 
@@ -187,19 +187,22 @@ Measured (`scripts/run_vm.sh dmatest`, RAM_MB, DT_THREADS; 1 MiB buffers, 1,000 
 | 4 GiB (2 GiB low, 2 GiB from 4 GiB) | 8 | 14 regions ok | 3 of 8,000 |
 | 16 GiB (14 GiB from 4 GiB) | 16 | 14 regions ok | 1 of 16,000 |
 | 120 MiB | 8 | ok | 8 of 88,000 (11 runs, relaxed ordering on); 1 of 88,000 (11 runs, off at both U280s) |
+| 120 MiB, stock vs patched `ptdma` | 8 | ok | stock 3 of 86,000 and one guest panic (11 runs); patched 0 of 88,000 (11 runs, interleaved) and 0 of 240,000 (30 runs) |
 
 Guests over 1 GiB exceed the reach of Coyote's huge-page TLB (2^9 entries of 2 MiB): amy's driver handles TLB page
 faults during these runs. They are not the cause of the failures (a 120 MiB guest, which fits the TLB, fails too).
 
-**C7, open: completion before data with copies in flight.** Every failure is a copy that dmatest saw complete before
-all its data had landed: bytes outside the next copy's range still receiving the previous copy's data ("was
-copied"), or most of a copy not landed yet ("not copied"). It appears only with several dmatest threads, so several
-descriptors queued on PTDMA's one queue; one thread (and the bare-metal order tests, 0 of 30,000) never showed it.
-Clearing relaxed ordering at both U280s lowers the rate about eightfold but does not remove it. A failing copy has
-1,885 to 683,716 wrong bytes (copies up to 1 MiB; once 59% of a copy missing), unlike C3, where the last line of a copy
-was about 1 us late. So it is not shown that the interrupt overtakes its data: the completion may belong to another
-copy (several threads submit to one queue), or the copy may not have run yet, in the stock driver, in loom_vfu's
-interrupt forwarding or in Loom. Next: a control without Loom (the same dmatest, 8 threads, natively on rose); then,
-if Loom is involved, separate the interrupt word, a device-written flag and the head register on bare metal with
-several descriptors queued, locate with ORD_CTL (DESIGN.md 27) as for C3, and reproduce in simulation before changing
-RTL.
+**C7, closed: a race in the stock ptdma driver, not Loom.** Every failure was a copy that dmatest saw complete
+before all its data had landed ("not copied", or "was copied" when the previous copy's data landed late), and only
+with several dmatest threads. The same dmatest natively on rose, without Loom (rose's stock `ptdma` on e9:00.2, 8
+threads, 1 MiB, 1,000 copies each; `~/loom-experiments/jigsaw/20261209_223147_c7_native_rose`), failed 8 of 8,000
+copies in its first run, each copy missing entirely, with IOMMU page faults on the copies' already unmapped buffers;
+rose went down in the second run. Cause (Linux 6.18.63 `drivers/dma/amd/ptdma`, the same in mainline): the driver
+gives PTDMA one descriptor at a time, and `pt_check_status_trans()` completes the command in `pt->tdata.cmd` when it
+finds the queue's interrupt status set, then starts the next one. The IRQ handler and `pt_tx_status()` both call it
+without a lock, and dmatest calls `pt_tx_status()` after every copy. When two callers read the status before either
+acknowledges it, the second completes the command the first has just started: its callback runs before PTDMA has
+copied anything, and the descriptor is later completed twice (one stock guest: `list_del corruption` in
+`pt_cmd_callback` from the IRQ handler, kernel panic). `vm/ptdma-status-lock.patch` reads and acknowledges the status
+and takes its command under a lock (`vm/mk_ptdma_fix.sh`; `VMD=vm/out/fix run_vm.sh dmatest`). The stock guest
+remains the default.

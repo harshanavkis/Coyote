@@ -1,0 +1,71 @@
+diff --git a/drivers/dma/amd/ptdma/ptdma-dev.c b/drivers/dma/amd/ptdma/ptdma-dev.c
+index a2bf13f..1ee2ccc 100644
+--- a/drivers/dma/amd/ptdma/ptdma-dev.c
++++ b/drivers/dma/amd/ptdma/ptdma-dev.c
+@@ -121,10 +121,8 @@ int pt_core_perform_passthru(struct pt_cmd_queue *cmd_q,
+ 	return pt_core_execute_cmd(&desc, cmd_q);
+ }
+ 
+-static void pt_do_cmd_complete(unsigned long data)
++static void pt_do_cmd_complete(struct pt_cmd *cmd)
+ {
+-	struct pt_tasklet_data *tdata = (struct pt_tasklet_data *)data;
+-	struct pt_cmd *cmd = tdata->cmd;
+ 	struct pt_cmd_queue *cmd_q = &cmd->pt->cmd_q;
+ 	u32 tail;
+ 
+@@ -143,8 +141,18 @@ static void pt_do_cmd_complete(unsigned long data)
+ 
+ void pt_check_status_trans(struct pt_device *pt, struct pt_cmd_queue *cmd_q)
+ {
++	struct pt_cmd *cmd = NULL;
++	unsigned long flags;
+ 	u32 status;
+ 
++	/*
++	 * Both the IRQ handler and pt_tx_status() get here, possibly at the
++	 * same time on different CPUs. Read and acknowledge the status and
++	 * take the command it belongs to in one step, so that only one of
++	 * them handles a completion: a second one would complete the command
++	 * that the first has just started, before the hardware has run it.
++	 */
++	spin_lock_irqsave(&cmd_q->status_lock, flags);
+ 	status = ioread32(cmd_q->reg_control + 0x0010);
+ 	if (status) {
+ 		cmd_q->int_status = status;
+@@ -157,8 +165,12 @@ void pt_check_status_trans(struct pt_device *pt, struct pt_cmd_queue *cmd_q)
+ 
+ 		/* Acknowledge the completion */
+ 		iowrite32(status, cmd_q->reg_control + 0x0010);
+-		pt_do_cmd_complete((ulong)&pt->tdata);
++		cmd = pt->tdata.cmd;
+ 	}
++	spin_unlock_irqrestore(&cmd_q->status_lock, flags);
++
++	if (cmd)
++		pt_do_cmd_complete(cmd);
+ }
+ 
+ static irqreturn_t pt_core_irq_handler(int irq, void *data)
+@@ -201,6 +213,7 @@ int pt_core_init(struct pt_device *pt)
+ 	cmd_q->pt = pt;
+ 	cmd_q->dma_pool = dma_pool;
+ 	spin_lock_init(&cmd_q->q_lock);
++	spin_lock_init(&cmd_q->status_lock);
+ 
+ 	/* Page alignment satisfies our needs for N <= 128 */
+ 	cmd_q->qsize = Q_SIZE(Q_DESC_SIZE);
+diff --git a/drivers/dma/amd/ptdma/ptdma.h b/drivers/dma/amd/ptdma/ptdma.h
+index ef3f556..d05c34f 100644
+--- a/drivers/dma/amd/ptdma/ptdma.h
++++ b/drivers/dma/amd/ptdma/ptdma.h
+@@ -200,6 +200,9 @@ struct pt_cmd_queue {
+ 	spinlock_t q_lock ____cacheline_aligned;
+ 	unsigned int qidx;
+ 
++	/* Serializes reading and acknowledging the interrupt status */
++	spinlock_t status_lock;
++
+ 	unsigned int qsize;
+ 	dma_addr_t qbase_dma;
+ 	dma_addr_t qdma_tail;

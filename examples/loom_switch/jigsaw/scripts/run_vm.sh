@@ -6,10 +6,11 @@
 #         qemu-system-x86_64 -device vfio-user-pci,socket=...
 #   run_vm.sh [mode]     mode = lspci | regs | dmatest (the guest's test, see mk_initrd.sh); default regs
 #   env: IMG (card image), SETUP=1 (set the cards up even if Loom's driver is loaded), RAM_MB (guest RAM; above 2048 the
-#        rest sits at guest physical 4 GiB up, vm_proto.hpp), DT_ITERS, DT_SIZE, DT_THREADS, DEV_EXTRA (rose agent, e.g. --ord-quiet 64)
+#        rest sits at guest physical 4 GiB up, vm_proto.hpp), DT_ITERS, DT_SIZE, DT_THREADS, DEV_EXTRA (rose agent, e.g. --ord-quiet 64),
+#        VMD (the guest initramfs's dir, default jigsaw/vm/out; vm/out/fix = patched ptdma, vm/mk_ptdma_fix.sh)
 set -u
 MODE=${1:-regs}
-C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/jigsaw; SW=$J/sw/build; VMD=$J/vm/out
+C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/jigsaw; SW=$J/sw/build; VMD=$(realpath ${VMD:-$J/vm/out})
 IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-w38/hw/bitstreams/cyt_top.bit}   # the standard image (c3 until 2026-12-09, f6m until 2026-12-05)
 ROSE_IP=131.159.102.21; BDF=${BDF:-0000:e9:00.2}; PORT=${PORT:-22400}; RAM_MB=${RAM_MB:-120}
 KERNEL=/nix/store/9a4c50ars2xirjdncnk198za96zf0wbh-linux-6.18.63/bzImage
