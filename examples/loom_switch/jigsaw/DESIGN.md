@@ -167,7 +167,7 @@ Measured on amy and rose (`~/loom-experiments/test_image/20261205_0231_loom-swit
 | C4 read-after-write | closed | rule 3 at both switches (26): 0 of 10,000 write-then-read pairs saw the old value |
 | C5 interrupts | closed | MSI-X through Loom as a masked write (rule 5): a VM's stock `ptdma` driver passes `dmatest` with 16 KiB and 1 MiB buffers, 1,000 tests each, 0 failures |
 | C6 address space | closed | image loom-switch-w38: 128 GiB of window per host (the upper half of a 256 GiB BAR4, `loom_switch/DESIGN.md` 30); VMs of 4 GiB and 16 GiB run with RAM above 4 GiB (section 7) |
-| C7 completion before data, copies in flight | closed: the stock driver, not Loom | section 7: a race in the stock `ptdma` driver completes a copy before PTDMA has run it; it fails natively on rose too; with `vm/ptdma-status-lock.patch` 0 of 328,000 copies fail |
+| C7 completion before data, copies in flight | open, in the stock driver, not Loom | section 7: the stock `ptdma` driver completes a copy twice, natively on rose too; `vm/ptdma-status-lock.patch` removes one race (0 of 328,000 copies of 1 MiB in the VM, 0 of 280,000 natively) but not all: natively with 16 KiB copies it still failed and crashed rose |
 
 ## 7. Large guests (2026-12-09, image loom-switch-w38)
 
@@ -192,7 +192,7 @@ Measured (`scripts/run_vm.sh dmatest`, RAM_MB, DT_THREADS; 1 MiB buffers, 1,000 
 Guests over 1 GiB exceed the reach of Coyote's huge-page TLB (2^9 entries of 2 MiB): amy's driver handles TLB page
 faults during these runs. They are not the cause of the failures (a 120 MiB guest, which fits the TLB, fails too).
 
-**C7, closed: a race in the stock ptdma driver, not Loom.** Every failure was a copy that dmatest saw complete
+**C7, open: races in the stock ptdma driver, not Loom.** Every failure was a copy that dmatest saw complete
 before all its data had landed ("not copied", or "was copied" when the previous copy's data landed late), and only
 with several dmatest threads. The same dmatest natively on rose, without Loom (rose's stock `ptdma` on e9:00.2, 8
 threads, 1 MiB, 1,000 copies each; `~/loom-experiments/jigsaw/20261209_223147_c7_native_rose`), failed 8 of 8,000
@@ -206,3 +206,11 @@ copied anything, and the descriptor is later completed twice (one stock guest: `
 `pt_cmd_callback` from the IRQ handler, kernel panic). `vm/ptdma-status-lock.patch` reads and acknowledges the status
 and takes its command under a lock (`vm/mk_ptdma_fix.sh`; `VMD=vm/out/fix run_vm.sh dmatest`). The stock guest
 remains the default.
+
+Natively on rose (`~/loom-experiments/jigsaw/c7_native.sh`, `PTDMA_KO`; crash logs from rose's ERST pstore in
+`~/loom-experiments/jigsaw/c7_pstore`): the stock driver's crash (2026-12-09 22:32) was the same `list_del corruption`
+in `pt_cmd_callback` from the IRQ handler. The patched driver passed 8 threads x 1,000 copies of 1 MiB (25 runs,
+200,000 copies) and 16 threads (5 runs, 80,000 copies) with 0 failures and no IOMMU faults, but with 8 threads x
+10,000 copies of 16 KiB one copy failed ("was copied") at its 6,560th test and the same `list_del` panic followed
+(23:41:52, rose rebooted). So the patch removes one race but another path still completes a descriptor twice; short
+copies expose it. Not found yet; never run the driver natively with several threads until it is (it crashes rose).
