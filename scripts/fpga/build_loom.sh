@@ -14,16 +14,20 @@ REPO=$(realpath "$(dirname "$0")/../..")
 WHAT=$1 NAME=$2; shift 2
 
 case $WHAT in
-    # Both U280 images link into the QDMA static of loom-switch-c3 (since
-    # 2026-12-05, f2f8eb28: a host write is done once written, C3; before it
-    # loom-switch-qdma64, since 2026-10-15; examples/loom_switch/hw/static is
-    # the older XDMA static). A static build: -DBUILD_STATIC=1 -DBUILD_SHELL=0
+    # Both U280 images link into the QDMA static of loom-switch-w38 (since
+    # 2026-12-09, 9eea0e10: BAR4 256 GiB, so a shell is built with the same
+    # BPSS_BAR_BITS 38, the uwin 128 GiB; before it loom-switch-c3 f2f8eb28 at
+    # 28 bits since 2026-12-05, loom-switch-qdma64 since 2026-10-15;
+    # examples/loom_switch/hw/static is the older XDMA static). A static
+    # build: -DBUILD_STATIC=1 -DBUILD_SHELL=0 (keeps BPSS_BAR_BITS 38)
     switch) DEV=u280; HW=examples/loom_switch/hw
             STD=(-DACK_GAP_CYCLES=16 -DBUILD_SHELL=1 -DBUILD_STATIC=0
-                 -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-switch-c3/static -DSTATIC_DMA=qdma) ;;
+                 -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-switch-w38/static -DSTATIC_DMA=qdma
+                 -DBPSS_BAR_BITS=38) ;;
     rdma)   DEV=u280; HW=examples/09_perf_rdma/hw
             STD=(-DACK_GAP_CYCLES=16 -DBUILD_SHELL=1 -DBUILD_STATIC=0
-                 -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-switch-c3/static -DSTATIC_DMA=qdma) ;;
+                 -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-switch-w38/static -DSTATIC_DMA=qdma
+                 -DBPSS_BAR_BITS=38) ;;
     ce)     DEV=v80;  HW=examples/loom_ce/hw
             STD=(-DBUILD_SHELL=1 -DBUILD_STATIC=0
                  -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-ce-static_ot16/static -DBUILD_OPT=1) ;;

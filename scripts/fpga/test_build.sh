@@ -8,7 +8,7 @@
 #   scripts/fpga/test_build.sh <switch|ce> <build_name> <stage_name> [baseline metrics.tsv]
 #
 # Standard images (override with U280_IMG / V80_IMG):
-U280_IMG=${U280_IMG:-$HOME/coyote-bitstreams/loom-switch-c3/hw/bitstreams/cyt_top.bit}
+U280_IMG=${U280_IMG:-$HOME/coyote-bitstreams/loom-switch-w38/hw/bitstreams/cyt_top.bit}
 V80_IMG=${V80_IMG:-none}   # owner 2026-10-22: the V80s are not used (was loom-ce-rawin); 'none' = U280-only regression
 # Results: ~/loom-experiments/regress/<date>_<stage_name>/ (metrics.tsv, logs,
 # ce_prog_<host>.log). ssh to the hosts needs a forwarded agent (VS Code's or

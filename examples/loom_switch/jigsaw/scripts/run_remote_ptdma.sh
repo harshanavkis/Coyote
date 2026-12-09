@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Jigsaw on Loom, bare metal: PTDMA on rose (0000:e8:00.2) driven from amy only through Loom windows (remote_ptdma).
 # Hosts: amy (driver) and rose (device) only. vfio-pci FLRs the function on open/close and an FLR breaks PTDMA's
-# DMA (11-17), so the function's resets are disabled (reset_method = '') before binding, restored after. Cards: the standard image (IMG=, loom-switch-c3) on both U280s, V80s untouched (setup V80 'none').
+# DMA (11-17), so the function's resets are disabled (reset_method = '') before binding, restored after. Cards: the standard image (IMG=, loom-switch-w38) on both U280s, V80s untouched (setup V80 'none').
 # Runs (one card setup):  r0 regs (gate: register reads/writes through Loom)
 #                         r1 rose read-ahead ON:  lat, order, bw
 #                         r2 rose read-ahead OFF: lat, bw
@@ -17,7 +17,7 @@
 #                                  DEV_EXTRA="--ord-quiet 64" / AMY_EXTRA="--ord-delay 200": ORD_CTL (jigsaw U4 / U2)
 set -u
 C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/jigsaw; SW=$J/sw/build
-IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-c3/hw/bitstreams/cyt_top.bit}   # the standard image (md5 d9c55ee7, f2f8eb28; was f6m until 2026-12-05)
+IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-w38/hw/bitstreams/cyt_top.bit}   # the standard image (md5 aeea6e1f, 9eea0e10; c3 until 2026-12-09, f6m until 2026-12-05)
 ROSE_IP=131.159.102.21; BDF=${BDF:-0000:e9:00.2};   # e8:00.2 on rose: DMA broken since vfio-pci FLRed it (11-17)
  PORT=${PORT:-22300}; MB=${MB:-32}
 ITERS=${ITERS:-1000}; SIZES=${SIZES:-64,256,4096,65536,1048576}; BW_ITERS=${BW_ITERS:-20}; PARTS=${PARTS:-"r0 r1 r2"}
