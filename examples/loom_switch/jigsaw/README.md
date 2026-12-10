@@ -133,7 +133,13 @@ cp -r examples/loom_switch/jigsaw/vm/{mk_gpu_guest.sh,gpu_guest} examples/loom_s
 ssh steve.dos.cit.tum.de bash ~/loom-experiments/gpu-guest-src/mk_gpu_guest.sh /tmp/hvub-gpu-guest /tmp/hvub-hf
 # run on that host: no GPU (check), or a GPU bound to vfio-pci (GPU_BDF), TRACE=1 logs the guest's config writes
 ssh steve.dos.cit.tum.de RAM_GB=16 bash ~/loom-experiments/gpu-guest-src/run_gpu_guest.sh check
+# with the GPU passed through: nobody may use it (bind refuses otherwise); 2:16 = BAR2 64 GiB (fits amy's uwin)
+cp examples/loom_switch/jigsaw/scripts/gpu_vfio.sh ~/loom-experiments/gpu-guest-src/
+ssh steve.dos.cit.tum.de bash ~/loom-experiments/gpu-guest-src/gpu_vfio.sh bind 0000:15:00.0 2:16
+ssh steve.dos.cit.tum.de sudo GPU_BDF=0000:15:00.0 RAM_GB=48 bash ~/loom-experiments/gpu-guest-src/run_gpu_guest.sh all
+ssh steve.dos.cit.tum.de bash ~/loom-experiments/gpu-guest-src/gpu_vfio.sh restore 0000:15:00.0 2:18
 ```
+`vm/gpu_guest/tools/`: the config mailbox and BAR0 mirror tests of DESIGN.md 11 (run as root on the GPU's host).
 
 2026-12-10 on steve: without a GPU it boots (initramfs -> root disk -> `/jig/init`) and imports torch 2.13.0+cu130 and
 vLLM 0.30.0; with the H200 passed through (`GPU_BDF=0000:15:00.0`, QEMU as root for `/dev/vfio`) every test passes,

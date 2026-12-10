@@ -283,7 +283,7 @@ Config space: on the host, CUDA and vLLM make no config write at all (kprobes on
 latency word and the ROM BAR at load and at each of 13 re-initializations (persistence off), values the device
 already holds, and uses a vendor-specific mailbox (capability at 0x9c): enable 0xac, data 0xa4, command 0xa0 (bit
 31 busy, polled), result 0xa8. It reads the GPU's UUID that way at load. The mailbox answers through real config
-space (`~/loom-experiments/gpu-guest-src/cfg_mailbox_test.py`: the same UUID) but not through BAR0's config mirror
+space (`vm/gpu_guest/tools/cfg_mailbox_test.py`: the same UUID) but not through BAR0's config mirror
 (GH100: BAR0 + 0x92000; reads match config space, mailbox writes have no effect). So `loom_vfu` must forward config
 accesses to 0x9c-0xaf, writes and reads, to rose's agent (vfio's config region); every other config access can stay
 in `loom_vfu`. Not done yet.
