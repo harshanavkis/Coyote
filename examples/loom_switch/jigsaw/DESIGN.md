@@ -251,7 +251,9 @@ T58's timed wire, the pieces of 1, 2, 4 or 8 open requests round-robin:
 Every byte is right in every case. Read-ahead follows one stream and a get is shared only by consecutive reads, so
 interleaved pieces get neither: a GPU's host-to-GPU copies through Loom would run at ~4.9 GB/s if rose's root complex
 delivers each request's pieces in order and ~1.2 GB/s if it interleaves them. Which one it does is measured with the
-GPU in rose (RD counters 199 reads from read-ahead, 201 streams started, 202 dropped by a read). If it interleaves,
-read-ahead would have to follow several streams (not designed). Mutation check: reads joining any open get of the
+GPU in rose (RD counters 199 reads from read-ahead, 201 streams started, 202 dropped by a read). Interleaving costs
+speed only, never bytes (each read that does not continue the last gets its own get). Owner 2026-12-10: no read-ahead
+for several streams; if a GPU needs faster reads, a PCIe switch below the GPU and the U280 delivers whole 4 KiB
+requests (32 open x 4 KiB / 7.5 us = ~17 GB/s, past the U280's link, without read-ahead). Mutation check: reads joining any open get of the
 window (MA) fail T61's bytes; reads starting streams without continuing the last read (MB) fail its rule that
 read-ahead is never slower than without it (0.89-1.06 GB/s, up to 350 gets).
