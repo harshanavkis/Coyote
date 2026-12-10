@@ -26,6 +26,7 @@
 
 #include <coyote/cThread.hpp>
 
+#include <cerrno>
 #include <chrono>
 #include <string>
 #include <random>
@@ -37,6 +38,7 @@
 #include <syslog.h>
 
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -1383,13 +1385,21 @@ void* cThread::initRDMA(uint64_t buffer_size, uint16_t port, const char* server_
             throw std::runtime_error("ERROR: Could not create a socket");
         }
 
-        struct sockaddr_in server; 
-        server.sin_family = AF_INET; 
-        server.sin_port = htons(port); 
-        server.sin_addr.s_addr = INADDR_ANY; 
+        // LOOM LOCAL CHANGE (2026-12-10): reuse the port while the previous run's connection is still in TIME_WAIT
+        // (a run started within a minute of the last one on the same port failed here, "Could not bind a socket")
+        int reuse = 1;
+        if (::setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
+            throw std::runtime_error("ERROR: Could not set SO_REUSEADDR on the socket");
+        }
+
+        struct sockaddr_in server;
+        server.sin_family = AF_INET;
+        server.sin_port = htons(port);
+        server.sin_addr.s_addr = INADDR_ANY;
 
         if (::bind(sockfd, (struct sockaddr*) &server, sizeof(server)) < 0) {
-            throw std::runtime_error("ERROR: Could not bind a socket");
+            throw std::runtime_error("ERROR: Could not bind a socket (port " + std::to_string(port) + ": " +
+                                     std::string(strerror(errno)) + ")");
         }
 
         if (sockfd < 0) {
