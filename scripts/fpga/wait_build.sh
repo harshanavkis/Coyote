@@ -22,7 +22,8 @@ case $WHAT in
 esac
 [ -d "$B" ] || { echo "no build directory $B" >&2; exit 2; }
 
-while tmux has-session -t "bit_$NAME" 2>/dev/null; do sleep 60; done
+# "=": the exact session (tmux takes a prefix otherwise: bit_x would match a running bit_x1g)
+while tmux has-session -t "=bit_$NAME" 2>/dev/null; do sleep 60; done
 
 echo "build $NAME ended $(date -Is)"
 grep -m1 '^commit' "$B/BUILD_INFO.txt"

@@ -56,7 +56,7 @@
 #      stores and a 16 MiB bulk write (across 2^28 when the window is larger) into rose's memory, GB/s top vs low
 #   H. a 64 GiB window (an H200's BAR2 resized to 64 GiB, jigsaw DESIGN.md 11): W with rose exporting 64 GiB of huge
 #      pages and amy mapping its window through its own fd at MMAP_UWIN_AT + offset, as loom_vfu and QEMU map a VM
-#      device's BAR (loom_bigwin --len 64G / --raw); points on both sides of every power of two from 2^28
+#      device's BAR (loom_bigwin --len 64G / --raw; H_LEN=<n>G another size); points on both sides of every power of two from 2^28
 #   G. CPU gets (get_bench), rose reads amy
 #   L. CPU-store latency host -> host (uwin_pingpong 0 / 64 / 4096 B, 4100 rounds, one-way p50)
 #   P. PTDMA puts host -> network -> peer host, acked (ce_remote --engine ptdma --ptq-user --ack; 4 KiB, 1 MiB, 16 MiB)
@@ -328,9 +328,9 @@ grep -q 'LOOM BIGWIN PASS' $OUT/bigwin_probe.log || hung "loom_bigwin"
 }
 
 [[ $STEPS == *H* ]] && {
-step "H. a 64 GiB window (loom_bigwin --len 64G --raw: rose's 64 GiB, amy's window mapped as loom_vfu maps a VM device's BAR)"
+step "H. a ${H_LEN:-64G} window (loom_bigwin --len ${H_LEN:-64G} --raw: rose's export, amy's window mapped as loom_vfu maps a VM device's BAR)"
 nextport; p=$PORT
-on rose "cd $SW && sudo stdbuf -oL timeout 600 $NUMA ./loom_bigwin --mem --len 64G --port $p" > $OUT/bigwin64_mem.log 2>&1 & sp=$!
+on rose "cd $SW && sudo stdbuf -oL timeout 600 $NUMA ./loom_bigwin --mem --len ${H_LEN:-64G} --port $p" > $OUT/bigwin64_mem.log 2>&1 & sp=$!
 sleep 3
 on amy "cd $SW && sudo stdbuf -oL timeout 590 $NUMA ./loom_bigwin --probe ${IP[rose]} --port $p --raw" > $OUT/bigwin64_probe.log 2>&1
 wait $sp
@@ -339,7 +339,7 @@ grep -hE '^(top|low)( \(uwin|: window mapped)' $OUT/bigwin64_probe.log | sed -E 
 grep -hE '^mem: ' $OUT/bigwin64_mem.log | sed -E 's/^/   rose /' | cut -c1-200
 metric bigwin64_window_mib "$(sed -nE 's/^bigwin: uwin [0-9]+ MiB, window ([0-9]+) MiB.*/\1/p' $OUT/bigwin64_probe.log)" 0
 metric bigwin64_bulk_top_gbs "$(sed -nE 's/^bigwin: .*bulk ([0-9.]+) GB\/s \(top\).*/\1/p' $OUT/bigwin64_probe.log)" 15
-grep -q 'LOOM BIGWIN PASS' $OUT/bigwin64_probe.log || hung "loom_bigwin 64 GiB"
+grep -q 'LOOM BIGWIN PASS' $OUT/bigwin64_probe.log || hung "loom_bigwin ${H_LEN:-64G}"
 }
 
 [[ $STEPS == *G* ]] && {

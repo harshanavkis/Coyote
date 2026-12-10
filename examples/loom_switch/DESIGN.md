@@ -1070,7 +1070,14 @@ limit, the round trip in front of every 32 reads is.
   queued too): all four cases pass (45, 45, 60, 2,000 requests and every beat right). Mutation: valid not gated by
   the queue (a request without its beat count) -> 39,942 requests for 45, caught. dest_req_card_arb has the mirror
   image (it would drop the beat count) but nothing instantiates it.
-- Not yet on hardware: a shell build with the fix, test_image, then step H again.
+- Hardware (image loom-switch-w38arb: Coyote 8eddad02, shell only on the w38 static, md5 bea33f86, post-route WNS
+  -1.157 ns, WHS 0): test_image (`test_image/20261210_2049_loom-switch-w38arb`, against w38 20261209_2112): 0 failure
+  lines; regress PASS, one metric to CHECK (pingpong 4096 B p50 6.5% faster); PTDMA, order, irq and VM steps pass
+  (the 4 GiB guest with 8 threads 8,000 copies, 0 failed). Step H at 4 GiB (`20261210_205812_steph_4G`) and at
+  64 GiB (`20261210_205845_steph_64G`, the run that lost 14 writes): LOOM BIGWIN PASS, every load, store and the bulk
+  right at both window positions; rose: loom_rx forwarded 483,671 writes and the MMU took 483,671 (none lost)
+  through 42 page faults; both hosts up, no kernel errors. Step H stays out of the default STEPS for its run time
+  (64 GiB of huge pages on rose); `H_LEN` sets its size.
 
 ## 32. 1 GiB huge pages: the MMU's TLB covers the whole uwin (2026-12-10)
 - Why: Coyote's huge-page TLB holds 1,024 entries (TLBL_S 9: 2^9 sets, TLBL_A 2 ways). With 2 MiB pages it covers
