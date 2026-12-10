@@ -23,9 +23,11 @@ on() { timeout ${T:-120} ssh -o ConnectTimeout=15 -n "$1.dos.cit.tum.de" "$2"; }
 source $C/scripts/fpga/hosthog_loom.sh
 hog_claim 60 amy rose || { echo "VM FAILED: hosthog"; exit 1; }
 release_ptdma() {
+    local rs=""; [ -s $OUT/devctl2.txt ] && rs="sudo setpci -s $BDF CAP_EXP+28.w=$(cat $OUT/devctl2.txt);"
     on rose "D=/sys/bus/pci/devices/$BDF; echo | sudo tee \$D/driver_override > /dev/null; \
              [ -e \$D/driver ] && [ \"\$(basename \$(readlink \$D/driver))\" = vfio-pci ] && echo $BDF | sudo tee \$D/driver/unbind > /dev/null; \
-             echo $BDF | sudo tee /sys/bus/pci/drivers_probe > /dev/null; echo default | sudo tee \$D/reset_method > /dev/null; echo \"rose $BDF -> \$(basename \$(readlink \$D/driver))\""
+             $rs \
+             echo $BDF | sudo tee /sys/bus/pci/drivers_probe > /dev/null; echo default | sudo tee \$D/reset_method > /dev/null; echo \"rose $BDF -> \$(basename \$(readlink \$D/driver)), DevCtl2 \$(sudo setpci -s $BDF CAP_EXP+28.w)\""
 }
 cleanup() {
     on amy "sudo pkill -x qemu-system-x86_64; sudo pkill -x loom_vfu" > /dev/null 2>&1
@@ -53,6 +55,9 @@ if [ "${SETUP:-0}" = 1 ] || ! on amy "lsmod | grep -q '^loom_coyote'" || ! on ro
     [ "$(grep -c '^SETUP OK' $OUT/setup.log)" = 2 ] || { echo "VM FAILED: setup"; exit 1; }
 fi
 echo "== $(date -u +%T) rose: PTDMA $BDF -> vfio-pci"
+# 10-bit tags off (DevCtl2 bit 12): the U280 cannot complete them (DESIGN.md 8); restored by release_ptdma
+on rose "sudo setpci -s $BDF CAP_EXP+28.w 2>/dev/null" > $OUT/devctl2.txt
+[ -s $OUT/devctl2.txt ] && on rose "sudo setpci -s $BDF CAP_EXP+28.w=0000:1000; echo rose $BDF DevCtl2 $(cat $OUT/devctl2.txt) -> \$(sudo setpci -s $BDF CAP_EXP+28.w)"
 on rose "sudo modprobe vfio-pci; D=/sys/bus/pci/devices/$BDF; echo | sudo tee \$D/reset_method > /dev/null; echo vfio-pci | sudo tee \$D/driver_override > /dev/null; \
          [ -e \$D/driver ] && echo $BDF | sudo tee \$D/driver/unbind > /dev/null; echo $BDF | sudo tee /sys/bus/pci/drivers_probe > /dev/null; \
          basename \$(readlink \$D/driver)" | tee $OUT/rose_vfio.txt

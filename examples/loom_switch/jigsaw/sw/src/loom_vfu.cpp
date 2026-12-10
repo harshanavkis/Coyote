@@ -5,8 +5,10 @@
  * setup and teardown neither this server nor rose's agent is on the data path:
  *   - config space: rose's snapshot of the device's (BAR addresses and enables cleared); QEMU places the BARs and
  *     emulates the MSI-X table itself, as for vfio-pci
- *   - BAR2: QEMU maps amy's Loom window 1 (an fd of Loom's driver at MMAP_UWIN), which is rose's export of the BAR:
- *     the guest's loads and stores of its registers go through Loom with no exit
+ *   - BARs: every memory BAR rose exports (vm_proto.hpp: exports 1..n) is one of amy's Loom windows 1..n, at the
+ *     uwin offset bar_layout gives it; QEMU maps it (an fd of Loom's driver at MMAP_UWIN_AT + that offset): the
+ *     guest's loads and stores of the device's BARs go through Loom with no exit. QEMU emulates the MSI-X table on
+ *     top of its BAR, as for vfio-pci; a BAR rose does not export reads as zeros
  *   - DMA: the guest's RAM is a hugetlbfs file this server creates and exports through Loom, as q35 lays it out
  *     (vm_proto.hpp): export 1 = the low RAM (guest physical [0, min(R, 2 GiB))), export 3 = the rest (guest
  *     physical 4 GiB up, file offset 2 GiB); QEMU maps the same file (memory-backend-file, share=on). rose maps
@@ -47,7 +49,7 @@ extern "C" {
 namespace {
 
 constexpr uint64_t STAGING_SIZE = 1ULL << 20;
-constexpr off_t MMAP_UWIN_OFF = 0x4 << 12;                // Loom driver: vm_pgoff 4 = the user data window
+constexpr off_t MMAP_UWIN_AT = off_t(0x100000000ULL << 12);   // Loom driver: + uwin offset = the uwin from there
 
 struct State {
     vm::DevHello dev{};
@@ -55,8 +57,9 @@ struct State {
     volatile uint8_t *ram = nullptr;                      // our mapping of the guest's RAM file
     uint64_t ram_len = 0;
     std::atomic<uint64_t> layout_ok{0}, layout_bad{0};
-    volatile uint8_t *bar2 = nullptr;                     // our own mapping of the window (accesses QEMU does not map)
-    std::atomic<uint64_t> cfg_rd{0}, cfg_wr{0}, bar_rd{0}, bar_wr{0}, bar5{0}, dma_maps{0}, resets{0};
+    volatile uint8_t *bar[vm::NBAR] = {};                 // our own mappings of the BARs' windows (accesses QEMU does not map)
+    uint64_t uoff[vm::NBAR] = {};                         // their uwin offsets (bar_layout)
+    std::atomic<uint64_t> cfg_rd{0}, cfg_wr{0}, bar_rd{0}, bar_wr{0}, bar_zero{0}, dma_maps{0}, resets{0};
 };
 State st;
 
@@ -88,23 +91,35 @@ ssize_t cfg_access(vfu_ctx_t *, char *buf, size_t count, loff_t off, bool is_wri
     else          { st.cfg_rd++; memcpy(buf, st.cfg + off, count); }
     return ssize_t(count);
 }
-// BAR2 accesses QEMU does not map (it maps the whole BAR; kept for a client that reads through the socket)
-ssize_t bar2_access(vfu_ctx_t *, char *buf, size_t count, loff_t off, bool is_write) {
-    if (off < 0 || size_t(off) + count > st.dev.bar2_size || (count != 4 && count != 8) || off % count) return -1;
-    volatile uint8_t *p = st.bar2 + off;
-    if (is_write) { st.bar_wr++; if (count == 4) *reinterpret_cast<volatile uint32_t *>(p) = *reinterpret_cast<uint32_t *>(buf);
-                                  else *reinterpret_cast<volatile uint64_t *>(p) = *reinterpret_cast<uint64_t *>(buf);
-                                  _mm_sfence(); }
-    else          { st.bar_rd++; if (count == 4) *reinterpret_cast<uint32_t *>(buf) = *reinterpret_cast<volatile uint32_t *>(p);
-                                  else *reinterpret_cast<uint64_t *>(buf) = *reinterpret_cast<volatile uint64_t *>(p); }
+// A BAR's accesses QEMU does not map (around the MSI-X table it emulates, or a client that reads through the socket):
+// through our mapping of its window, aligned 1, 2, 4 or 8 B; a BAR rose does not export reads as zeros
+template <int B> ssize_t bar_access(vfu_ctx_t *, char *buf, size_t count, loff_t off, bool is_write) {
+    if (off < 0 || size_t(off) + count > st.dev.bar[B].size) return -1;
+    volatile uint8_t *p = st.bar[B] ? st.bar[B] + off : nullptr;
+    if (!p) { st.bar_zero++; if (!is_write) memset(buf, 0, count); return ssize_t(count); }
+    if ((count != 1 && count != 2 && count != 4 && count != 8) || off % count) return -1;
+    if (is_write) {
+        st.bar_wr++;
+        switch (count) {
+        case 1: *p = uint8_t(buf[0]); break;
+        case 2: *reinterpret_cast<volatile uint16_t *>(p) = *reinterpret_cast<uint16_t *>(buf); break;
+        case 4: *reinterpret_cast<volatile uint32_t *>(p) = *reinterpret_cast<uint32_t *>(buf); break;
+        default: *reinterpret_cast<volatile uint64_t *>(p) = *reinterpret_cast<uint64_t *>(buf);
+        }
+        _mm_sfence();
+    } else {
+        st.bar_rd++;
+        switch (count) {
+        case 1: buf[0] = char(*p); break;
+        case 2: *reinterpret_cast<uint16_t *>(buf) = *reinterpret_cast<volatile uint16_t *>(p); break;
+        case 4: *reinterpret_cast<uint32_t *>(buf) = *reinterpret_cast<volatile uint32_t *>(p); break;
+        default: *reinterpret_cast<uint64_t *>(buf) = *reinterpret_cast<volatile uint64_t *>(p);
+        }
+    }
     return ssize_t(count);
 }
-// BAR5 holds only the MSI-X table and PBA, which QEMU emulates
-ssize_t bar5_access(vfu_ctx_t *, char *buf, size_t count, loff_t, bool is_write) {
-    st.bar5++;
-    if (!is_write) memset(buf, 0, count);
-    return ssize_t(count);
-}
+constexpr vfu_region_access_cb_t *BAR_CB[vm::NBAR] = {bar_access<0>, bar_access<1>, bar_access<2>,
+                                                      bar_access<3>, bar_access<4>, bar_access<5>};
 void dma_register(vfu_ctx_t *, vfu_dma_info_t *info) {
     st.dma_maps++;
     const uint64_t g = reinterpret_cast<uint64_t>(info->iova.iov_base), n = info->iova.iov_len;
@@ -207,34 +222,62 @@ int main(int argc, char **argv) {
     }
     memcpy(st.cfg, st.dev.cfg, sizeof(st.cfg));
     loom_switch::csr_write(t_qp, loom_switch::RDMA_STAGING_VA, st.dev.staging_va);
-    loom_switch::program_window(t_qp, 1, true, t_qp.getCtid(), reinterpret_cast<void *>(st.dev.r_ref), st.dev.bar2_size, 0, st.dev.ctid);
-    st.bar2 = static_cast<volatile uint8_t *>(t_qp.mapUwin(st.dev.bar2_size));
+    // the BARs: window k (1..n, in BAR order) onto rose's export k, at the uwin offset bar_layout gives it
+    const uint64_t need = vm::bar_layout(st.dev.bar, st.uoff), have = loom_switch::uwin_bytes();
+    if (!need || need > have) {
+        printf("FAIL: the device's exported BARs need %lu MiB of amy's uwin, which has %lu MiB (resize the largest BAR on "
+               "rose first: sysfs resourceN_resize)\n", (unsigned long) (need >> 20), (unsigned long) (have >> 20));
+        return 1;
+    }
+    const int dfd = ::open("/dev/loom_fpga_0_v0", O_RDWR | O_CLOEXEC);
+    if (dfd < 0) { printf("FAIL: open /dev/loom_fpga_0_v0: %s\n", strerror(errno)); return 1; }
+    uint32_t nwin = 0;
+    for (int b = 0; b < vm::NBAR; b++) {
+        if (!st.dev.bar[b].ref) continue;
+        loom_switch::program_window(t_qp, ++nwin, true, t_qp.getCtid(), reinterpret_cast<void *>(st.dev.bar[b].ref),
+                                    st.dev.bar[b].size, st.uoff[b], st.dev.ctid);
+        void *m = mmap(nullptr, st.dev.bar[b].size, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, MMAP_UWIN_AT + off_t(st.uoff[b]));
+        if (m == MAP_FAILED) { printf("FAIL: mmap BAR%d's window: %s\n", b, strerror(errno)); return 1; }
+        st.bar[b] = static_cast<volatile uint8_t *>(m);
+    }
     char go = 0;
     if (!read_full(fd, &go, 1) || go != 'R') { printf("FAIL: rose not ready\n"); return 1; }
     uint16_t vid, did; memcpy(&vid, st.cfg, 2); memcpy(&did, st.cfg + 2, 2);
-    printf("vfu: device %04x:%04x, BAR2 %lu B through window 1, BAR5 %lu B (MSI-X table), %u vectors; guest RAM %lu MiB "
-           "(%s): export 1 = guest physical [0, %#lx), export 3 = [%#lx, %#lx); interrupt line = export 2; rose's uwin "
-           "%lu MiB\n", vid, did, (unsigned long) st.dev.bar2_size, (unsigned long) st.dev.bar5_size, st.dev.nvec,
+    printf("vfu: device %04x:%04x, %u vectors; guest RAM %lu MiB (%s): export 1 = guest physical [0, %#lx), export 3 = "
+           "[%#lx, %#lx); interrupt line = export 2; rose's uwin %lu MiB\n", vid, did, st.dev.nvec,
            (unsigned long) ram_mb, ram_file.c_str(), (unsigned long) ram_lo, (unsigned long) (ram_hi ? vm::HIGH_GPA : 0),
            (unsigned long) (ram_hi ? vm::HIGH_GPA + ram_hi : 0), (unsigned long) (st.dev.uwin_len >> 20));
-    printf("vfu: BAR2 first registers through Loom: %#x %#x %#x\n", *reinterpret_cast<volatile uint32_t *>(st.bar2 + 0x1000),
-           *reinterpret_cast<volatile uint32_t *>(st.bar2 + 0x1008), *reinterpret_cast<volatile uint32_t *>(st.bar2 + 0x1100));
+    for (int b = 0, k = 0; b < vm::NBAR; b++) {
+        if (!st.dev.bar[b].size) continue;
+        const char *msix = (st.dev.bar[b].flags & vm::BAR_MSIX) ? ", MSI-X table (QEMU emulates it)" : "";
+        if (st.bar[b])
+            printf("vfu: BAR%d %lu B%s: window %d at uwin offset %#lx, first word through Loom %#x\n", b,
+                   (unsigned long) st.dev.bar[b].size, msix, ++k, (unsigned long) st.uoff[b],
+                   *reinterpret_cast<volatile uint32_t *>(st.bar[b]));
+        else
+            printf("vfu: BAR%d %lu B%s: not exported, reads as zeros\n", b, (unsigned long) st.dev.bar[b].size, msix);
+    }
     const loom_switch::IngressCounters i0 = loom_switch::IngressCounters::read(t_qp);
 
     // vfio-user
     unlink(sock.c_str());
     vfu_ctx_t *ctx = vfu_create_ctx(VFU_TRANS_SOCK, sock.c_str(), 0, &st, VFU_DEV_TYPE_PCI);
-    const int dfd = ::open("/dev/loom_fpga_0_v0", O_RDWR | O_CLOEXEC);
-    iovec bar2_area{nullptr, st.dev.bar2_size};
-    bool ok = ctx && dfd >= 0 &&
+    iovec area[vm::NBAR];
+    bool ok = ctx &&
         vfu_pci_init(ctx, VFU_PCI_TYPE_EXPRESS, PCI_HEADER_TYPE_NORMAL, 0) == 0 &&
         (vfu_pci_set_id(ctx, vid, did, *reinterpret_cast<uint16_t *>(st.cfg + 0x2c), *reinterpret_cast<uint16_t *>(st.cfg + 0x2e)), true) &&
         vfu_setup_region(ctx, VFU_PCI_DEV_CFG_REGION_IDX, sizeof(st.cfg), cfg_access,
-                         VFU_REGION_FLAG_RW | VFU_REGION_FLAG_ALWAYS_CB, nullptr, 0, -1, 0) == 0 &&
-        vfu_setup_region(ctx, VFU_PCI_DEV_BAR2_REGION_IDX, st.dev.bar2_size, bar2_access,
-                         VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM, &bar2_area, 1, dfd, uint64_t(MMAP_UWIN_OFF)) == 0 &&
-        vfu_setup_region(ctx, VFU_PCI_DEV_BAR5_REGION_IDX, st.dev.bar5_size, bar5_access,
-                         VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM, nullptr, 0, -1, 0) == 0 &&
+                         VFU_REGION_FLAG_RW | VFU_REGION_FLAG_ALWAYS_CB, nullptr, 0, -1, 0) == 0;
+    for (int b = 0; ok && b < vm::NBAR; b++) {
+        if (!st.dev.bar[b].size) continue;
+        area[b] = {nullptr, st.dev.bar[b].size};
+        ok = st.bar[b] ? vfu_setup_region(ctx, VFU_PCI_DEV_BAR0_REGION_IDX + b, st.dev.bar[b].size, BAR_CB[b],
+                                          VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM, &area[b], 1, dfd,
+                                          uint64_t(MMAP_UWIN_AT + off_t(st.uoff[b]))) == 0
+                       : vfu_setup_region(ctx, VFU_PCI_DEV_BAR0_REGION_IDX + b, st.dev.bar[b].size, BAR_CB[b],
+                                          VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM, nullptr, 0, -1, 0) == 0;
+    }
+    ok = ok &&
         vfu_setup_device_dma(ctx, LIBVFIO_USER_MAX_DMA_REGIONS, dma_register, dma_unregister) == 0 &&
         vfu_setup_device_reset_cb(ctx, reset) == 0 &&
         vfu_setup_device_nr_irqs(ctx, VFU_DEV_INTX_IRQ, 1) == 0 &&
@@ -259,10 +302,10 @@ int main(int argc, char **argv) {
     stop = true;
     w.join();
     const loom_switch::IngressCounters i1 = loom_switch::IngressCounters::read(t_qp);
-    printf("vfu: config reads %lu writes %lu | BAR2 through the socket: reads %lu writes %lu | BAR5 %lu | DMA maps %lu | "
+    printf("vfu: config reads %lu writes %lu | BAR accesses through the socket: reads %lu writes %lu, zero-filled %lu | DMA maps %lu | "
            "resets %lu | interrupts forwarded %lu, without an eventfd %lu\n", (unsigned long) st.cfg_rd.load(),
            (unsigned long) st.cfg_wr.load(), (unsigned long) st.bar_rd.load(), (unsigned long) st.bar_wr.load(),
-           (unsigned long) st.bar5.load(), (unsigned long) st.dma_maps.load(), (unsigned long) st.resets.load(),
+           (unsigned long) st.bar_zero.load(), (unsigned long) st.dma_maps.load(), (unsigned long) st.resets.load(),
            (unsigned long) fwd.load(), (unsigned long) nofd.load());
     printf("vfu: guest RAM regions checked against the layout: %lu ok, %lu MISMATCH\n", (unsigned long) st.layout_ok.load(),
            (unsigned long) st.layout_bad.load());
@@ -274,7 +317,8 @@ int main(int argc, char **argv) {
     write_full(fd, &go, 1);
     read_full(fd, &go, 1);
     ::close(fd);
-    loom_switch::release_window(t_qp, 1);
+    for (uint32_t k = 1; k <= nwin; k++) loom_switch::release_window(t_qp, k);
+    for (int b = 0; b < vm::NBAR; b++) if (st.bar[b]) munmap(const_cast<uint8_t *>(st.bar[b]), st.dev.bar[b].size);
     loom_switch::release_export(t_qp, 1);
     loom_switch::release_export(t_qp, 2);
     if (ram_hi) loom_switch::release_export(t_qp, 3);
@@ -282,7 +326,6 @@ int main(int argc, char **argv) {
     munmap(ram, ram_len);
     ::close(rfd);
     unlink(ram_file.c_str());
-    t_qp.unmapUwin();
     t_qp.connSync(true);
     printf("LOOM VFU DONE\n");
     return 0;

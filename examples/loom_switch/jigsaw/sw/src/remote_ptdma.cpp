@@ -189,6 +189,7 @@ void print_counters(const char *who, const Counters &a, const Counters &b) {
 struct Vfio {
     int container = -1, group = -1, dev = -1;
     uint64_t bar_off = 0, bar_size = 0, cfg_off = 0;
+    bool is_ptdma = false;                             // 1022:1498: PT_BAR holds PTDMA's registers
     std::vector<std::pair<uint64_t, uint64_t>> maps;   // {iova, len}
 
     uint32_t rd32(uint32_t off) const {
@@ -199,7 +200,7 @@ struct Vfio {
     void wr32(uint32_t off, uint32_t v) const {
         if (pwrite(dev, &v, 4, off_t(bar_off + off)) != 4) printf("vfio: BAR write at %#x failed\n", off);
     }
-    bool open(const std::string &bdf) {
+    bool open(const std::string &bdf, bool need_pt_bar = true) {   // need_pt_bar = false: any device (--vm)
         char buf[512];
         const ssize_t n = readlink(("/sys/bus/pci/devices/" + bdf + "/iommu_group").c_str(), buf, sizeof(buf) - 1);
         if (n <= 0) { printf("FAIL: no IOMMU group for %s\n", bdf.c_str()); return false; }
@@ -225,14 +226,15 @@ struct Vfio {
         vfio_region_info ci{}; ci.argsz = sizeof(ci); ci.index = VFIO_PCI_CONFIG_REGION_INDEX;
         if (ioctl(dev, VFIO_DEVICE_GET_REGION_INFO, &ci)) { printf("FAIL: config region info\n"); return false; }
         cfg_off = ci.offset;
-        uint16_t cmd = 0;
-        if (pread(dev, &cmd, 2, off_t(cfg_off + 4)) != 2) { printf("FAIL: config read\n"); return false; }
+        uint16_t cmd = 0, id[2] = {0, 0};
+        if (pread(dev, id, 4, off_t(cfg_off)) != 4 || pread(dev, &cmd, 2, off_t(cfg_off + 4)) != 2) { printf("FAIL: config read\n"); return false; }
+        is_ptdma = id[0] == 0x1022 && id[1] == 0x1498 && bar_size >= 0x7000;
         cmd |= 0x6;                                   // memory space + bus master
         if (pwrite(dev, &cmd, 2, off_t(cfg_off + 4)) != 2) { printf("FAIL: config write\n"); return false; }
         pread(dev, &cmd, 2, off_t(cfg_off + 4));
         printf("vfio: %s group %s, BAR%d %lu B, command %#x\n", bdf.c_str(), grp.c_str(), PT_BAR,
                (unsigned long) bar_size, cmd);
-        return bar_size >= 0x7000;
+        return !need_pt_bar || is_ptdma;
     }
     // PTDMA's global init (pt_core_init) and the queue's interrupt-status clear, 4 B each; queue stopped
     void init_ptdma() const {
@@ -265,7 +267,7 @@ struct Vfio {
     void close_all() {
         unmap_all();
         if (dev >= 0) {
-            wr32(Q_CONTROL, 0);
+            if (is_ptdma) wr32(Q_CONTROL, 0);
             uint16_t cmd = 0;
             pread(dev, &cmd, 2, off_t(cfg_off + 4)); cmd &= uint16_t(~0x4); pwrite(dev, &cmd, 2, off_t(cfg_off + 4));
             ::close(dev); dev = -1;
@@ -925,19 +927,37 @@ bool config_snapshot(const std::string &bdf, uint8_t *cfg) {
     return true;
 }
 
+// The MSI-X capability: the table's BAR and offset; false if the device has none
+bool msix_table(const uint8_t *cfg, int &bir, uint32_t &off) {
+    for (uint8_t p = cfg[0x34], k = 0; p && k < 48; p = cfg[p + 1], k++)
+        if (cfg[p] == 0x11) { uint32_t t; memcpy(&t, cfg + p + 4, 4); bir = int(t & 7); off = t & ~7u; return true; }
+    return false;
+}
+
 int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
     Vfio v;
-    if (!v.open(bdf)) { v.close_all(); return 1; }
+    if (!v.open(bdf, false)) { v.close_all(); return 1; }
     static vm::DevHello mine{};
     if (!config_snapshot(bdf, mine.cfg)) { printf("FAIL: config space of %s\n", bdf.c_str()); v.close_all(); return 1; }
-    uint64_t r5_off = 0, r5_size = 0; uint32_t r5_flags = 0; bool mappable = false;
-    if (!region_caps(v.dev, VFIO_PCI_BAR0_REGION_INDEX + MSIX_BAR, r5_off, r5_size, r5_flags, mappable) ||
-        !(r5_flags & VFIO_REGION_INFO_FLAG_MMAP)) { printf("FAIL: BAR%d (MSI-X table) not mappable\n", MSIX_BAR); v.close_all(); return 1; }
+    int tbir = -1; uint32_t toff = 0;
+    if (!msix_table(mine.cfg, tbir, toff)) { printf("FAIL: %s has no MSI-X capability\n", bdf.c_str()); v.close_all(); return 1; }
     vfio_irq_info ii{}; ii.argsz = sizeof(ii); ii.index = VFIO_PCI_MSIX_IRQ_INDEX;
     ioctl(v.dev, VFIO_DEVICE_GET_IRQ_INFO, &ii);
     const uint32_t nvec = std::min<uint32_t>(ii.count, vm::MAX_VEC);
-    printf("dev vm: %s BAR2 %lu B, BAR5 %lu B, MSI-X vectors %u (forwarded %u)\n", bdf.c_str(), (unsigned long) v.bar_size,
-           (unsigned long) r5_size, ii.count, nvec);
+    // the memory BARs: vfio's regions, their type from the config space
+    uint64_t r_off[vm::NBAR] = {}, r_size[vm::NBAR] = {};
+    uint32_t r_flags[vm::NBAR] = {};
+    for (int b = 0; b < vm::NBAR; b++) {
+        bool mappable = false;
+        uint32_t reg; memcpy(&reg, mine.cfg + 0x10 + 4 * b, 4);
+        if (!region_caps(v.dev, VFIO_PCI_BAR0_REGION_INDEX + b, r_off[b], r_size[b], r_flags[b], mappable) || (reg & 1)) r_size[b] = 0;
+        mine.bar[b].size = r_size[b];
+        mine.bar[b].flags = (((reg >> 1) & 3) == 2 ? vm::BAR_MEM64 : 0) | ((reg & 8) ? vm::BAR_PREFETCH : 0) |
+                            (b == tbir ? vm::BAR_MSIX : 0);
+    }
+    if (tbir < 0 || !r_size[tbir] || !(r_flags[tbir] & VFIO_REGION_INFO_FLAG_MMAP) || toff + 16 * nvec > r_size[tbir]) {
+        printf("FAIL: the MSI-X table (BAR%d at %#x) is not mappable through vfio\n", tbir, toff); v.close_all(); return 1;
+    }
 
     coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
     std::unique_ptr<coyote::cThread> t_data(new coyote::cThread(0, getpid(), 0, nullptr, "loom_fpga"));
@@ -946,47 +966,69 @@ int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
     if (!staging) { printf("FAIL: initRDMA\n"); v.close_all(); return 1; }
     const uint64_t uwin_len = loom_switch::uwin_bytes();
     if (!uwin_len) { printf("FAIL: no U280 bypass BAR in sysfs\n"); v.close_all(); return 1; }
-    int dbuf = -1;
-    try { dbuf = t_data->exportPciBar(bdf, PT_BAR, 0, v.bar_size); }
-    catch (const std::exception &e) { printf("FAIL: BAR%d dma-buf: %s\n", PT_BAR, e.what()); v.close_all(); return 1; }
-    void *bar_va = loom_switch::reserve_va(v.bar_size);
-    t_data->importDmabuf(dbuf, bar_va);
-    loom_switch::program_export(t_qp, 1, t_data->getCtid(), bar_va, v.bar_size);
+    // exports 1..n = the memory BARs vfio can map, at least a page (QEMU emulates the others' accesses as zeros)
+    std::vector<int> dbufs;
+    uint32_t nexp = 0;
+    for (int b = 0; b < vm::NBAR; b++) {
+        if (!r_size[b] || !(r_flags[b] & VFIO_REGION_INFO_FLAG_MMAP) || r_size[b] % 4096) continue;
+        int dbuf = -1;
+        try { dbuf = t_data->exportPciBar(bdf, uint32_t(b), 0, r_size[b]); }
+        catch (const std::exception &e) { printf("FAIL: BAR%d dma-buf: %s\n", b, e.what()); v.close_all(); return 1; }
+        void *va = loom_switch::reserve_va(r_size[b]);
+        t_data->importDmabuf(dbuf, va);
+        dbufs.push_back(dbuf);
+        nexp++;
+        loom_switch::program_export(t_qp, nexp, t_data->getCtid(), va, r_size[b]);
+        mine.bar[b].ref = loom_switch::export_ref(nexp);
+    }
+    for (int b = 0; b < vm::NBAR; b++)
+        if (r_size[b])
+            printf("dev vm: %s BAR%d %lu B%s%s%s: %s\n", bdf.c_str(), b, (unsigned long) r_size[b],
+                   (mine.bar[b].flags & vm::BAR_MEM64) ? ", 64-bit" : "", (mine.bar[b].flags & vm::BAR_PREFETCH) ? ", prefetchable" : "",
+                   (mine.bar[b].flags & vm::BAR_MSIX) ? ", MSI-X table" : "",
+                   mine.bar[b].ref ? ("export " + std::to_string(mine.bar[b].ref >> 40)).c_str() : "not exported");
+    printf("dev vm: MSI-X table in BAR%d at %#x, vectors %u (forwarded %u)\n", tbir, toff, ii.count, nvec);
     loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, ra_off, 0, 0) |
                                                           (g_ra_drain ? loom_switch::RD_CTL_RA_DRAIN : 0));
     loom_switch::csr_write(t_qp, loom_switch::ORD_CTL, g_ord);
     if (g_ord) printf("ORD_CTL %#lx (quiet %lu cycles, release delay %lu cycles)\n", (unsigned long) g_ord, (unsigned long) (g_ord & 0xffff), (unsigned long) (g_ord >> 16));
 
+    auto release = [&] {
+        for (uint32_t k = 1; k <= nexp; k++) loom_switch::release_export(t_qp, k);
+        t_data.reset();
+        for (int d : dbufs) ::close(d);
+    };
     const int fd = connect_or_accept("", uint16_t(port + 1));
-    mine.magic = vm::MAGIC; mine.ctid = uint32_t(t_data->getCtid()); mine.r_ref = loom_switch::export_ref(1);
-    mine.bar2_size = v.bar_size; mine.bar5_size = r5_size; mine.staging_va = reinterpret_cast<uint64_t>(staging);
+    mine.magic = vm::MAGIC; mine.ctid = uint32_t(t_data->getCtid());
+    mine.staging_va = reinterpret_cast<uint64_t>(staging);
     mine.nvec = nvec; mine.uwin_len = uwin_len;
     vm::DrvHello h{};
     if (fd < 0 || !read_full(fd, &h, sizeof(h)) || h.magic != vm::MAGIC) {
-        printf("FAIL: hello\n"); v.close_all(); return 1;
+        printf("FAIL: hello (amy's loom_vfu from the same build?)\n"); release(); v.close_all(); return 1;
     }
     if (vm::span(h.ram_len) > uwin_len) {
         printf("FAIL: a guest of %lu MiB spans %lu MiB of IOVA, more than the %lu MiB uwin\n", (unsigned long) (h.ram_len >> 20),
                (unsigned long) (vm::span(h.ram_len) >> 20), (unsigned long) (uwin_len >> 20));
-        v.close_all(); return 1;
+        release(); v.close_all(); return 1;
     }
-    if (!write_full(fd, &mine, sizeof(mine))) { printf("FAIL: hello\n"); v.close_all(); return 1; }
+    if (!write_full(fd, &mine, sizeof(mine))) { printf("FAIL: hello\n"); release(); v.close_all(); return 1; }
     // IOVA = guest physical = uwin offset: the low RAM, the high RAM, the interrupt window (nothing else is mapped)
     const uint64_t ram_lo = vm::ram_low(h.ram_len), ram_hi = vm::ram_high(h.ram_len);
     uint8_t *uwin = static_cast<uint8_t *>(t_qp.mapUwin(vm::span(h.ram_len)));
     if (!v.map_dma(uwin, 0, ram_lo) || (ram_hi && !v.map_dma(uwin + vm::HIGH_GPA, vm::HIGH_GPA, ram_hi)) ||
-        !v.map_dma(uwin + vm::IRQ_U, vm::IRQ_U, vm::IRQ_LEN)) { v.close_all(); return 1; }
+        !v.map_dma(uwin + vm::IRQ_U, vm::IRQ_U, vm::IRQ_LEN)) { release(); v.close_all(); return 1; }
     loom_switch::csr_write(t_qp, loom_switch::RDMA_STAGING_VA, h.staging_va);
     loom_switch::program_window(t_qp, 1, true, t_qp.getCtid(), reinterpret_cast<void *>(h.ram_ref), ram_lo, 0, h.ctid);
     if (ram_hi)
         loom_switch::program_window(t_qp, 3, true, t_qp.getCtid(), reinterpret_cast<void *>(h.ram_hi_ref), ram_hi, vm::HIGH_GPA, h.ctid);
     loom_switch::program_window(t_qp, 2, true, t_qp.getCtid(), reinterpret_cast<void *>(h.irq_ref), vm::IRQ_LEN, vm::IRQ_U, h.ctid);
 
-    // MSI-X: on through vfio (an eventfd nobody waits on), then entry v -> word v of amy's interrupt line
+    // MSI-X: on through vfio (an eventfd nobody waits on), then entry v -> word v of amy's interrupt line, written
+    // through vfio's mapping of the table's BAR
     const int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    void *tm = mmap(nullptr, r5_size, PROT_READ | PROT_WRITE, MAP_SHARED, v.dev, off_t(r5_off));
-    if (tm == MAP_FAILED || !set_msix(v.dev, efd, nvec)) { printf("FAIL: MSI-X setup\n"); v.close_all(); return 1; }
-    volatile uint32_t *tab = static_cast<volatile uint32_t *>(tm);
+    void *tm = mmap(nullptr, r_size[tbir], PROT_READ | PROT_WRITE, MAP_SHARED, v.dev, off_t(r_off[tbir]));
+    if (tm == MAP_FAILED || !set_msix(v.dev, efd, nvec)) { printf("FAIL: MSI-X setup\n"); release(); v.close_all(); return 1; }
+    volatile uint32_t *tab = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(tm) + toff);
     std::vector<MsixEntry> kern;
     for (uint32_t k = 0; k < nvec; k++) {
         kern.push_back(rd_entry(tab + 4 * k));
@@ -995,10 +1037,10 @@ int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
         print_entry(what, rd_entry(tab + 4 * k));
     }
     printf("dev vm: guest RAM %lu MiB; IOVA = uwin offset (uwin %lu MiB): window 1 [0, %#lx) -> amy's low RAM, window 3 "
-           "[%#lx, %#lx) -> amy's high RAM, window 2 [%#lx, +2 MiB) -> amy's interrupt line; BAR2 = export 1; read-ahead %s\n",
+           "[%#lx, %#lx) -> amy's high RAM, window 2 [%#lx, +2 MiB) -> amy's interrupt line; %u BAR(s) exported; read-ahead %s\n",
            (unsigned long) (h.ram_len >> 20), (unsigned long) (uwin_len >> 20), (unsigned long) ram_lo,
            (unsigned long) (ram_hi ? vm::HIGH_GPA : 0), (unsigned long) (ram_hi ? vm::HIGH_GPA + ram_hi : 0),
-           (unsigned long) vm::IRQ_U, ra_off ? "off" : "on");
+           (unsigned long) vm::IRQ_U, nexp, ra_off ? "off" : "on");
     const Counters c0 = Counters::read(t_qp);
     char go = 'R';
     write_full(fd, &go, 1);
@@ -1006,21 +1048,21 @@ int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
     bool ended = read_full(fd, &go, 1) && go == 'D';
     const Counters c1 = Counters::read(t_qp);
     printf("dev vm: VM %s; host interrupts (should be 0) %lu\n", ended ? "done" : "gone", (unsigned long) eventfd_count(efd, 0));
-    printf("dev vm: PTDMA at the end (local, vfio):");
-    for (int i = 0; i < 7; i++) printf(" %s %#x", REG_NAMES[i], v.rd32(REG_OFFS[i]));
-    printf("\n");
+    if (v.is_ptdma) {
+        printf("dev vm: PTDMA at the end (local, vfio):");
+        for (int i = 0; i < 7; i++) printf(" %s %#x", REG_NAMES[i], v.rd32(REG_OFFS[i]));
+        printf("\n");
+    }
     print_counters("dev vm (rose)", c0, c1);
     for (uint32_t k = 0; k < nvec; k++) wr_entry(tab + 4 * k, kern[k].lo, kern[k].hi, kern[k].data);
     set_msix(v.dev, -1);
-    munmap(tm, r5_size);
+    munmap(tm, r_size[tbir]);
     ::close(efd);
     loom_switch::release_window(t_qp, 1);
     loom_switch::release_window(t_qp, 2);
     if (ram_hi) loom_switch::release_window(t_qp, 3);
-    loom_switch::release_export(t_qp, 1);
     v.unmap_all();
-    t_data.reset();
-    ::close(dbuf);
+    release();
     v.close_all();
     write_full(fd, &go, 1);
     ::close(fd);

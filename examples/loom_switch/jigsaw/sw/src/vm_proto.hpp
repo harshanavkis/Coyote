@@ -10,30 +10,56 @@
 //         window 1: uwin [0, L)                 -> amy's export 1 = the low RAM
 //         window 3: uwin [4 GiB, 4 GiB + H)     -> amy's export 3 = the high RAM
 //         window 2: uwin [IRQ_U, IRQ_U + 2 MiB) -> amy's export 2 = the interrupt line
-//         export 1 = the device's BAR2
+//         exports 1..n = the device's memory BARs vfio can map (in BAR order; the MSI-X table's BAR too)
 //         MSI-X entry v -> IOVA IRQ_U + 4 v, data IRQ_DATA0 + v: the message lands in word v of amy's interrupt line
-//   amy:  window 1: uwin [0, bar2_size) -> rose's export 1 (the BAR); QEMU maps this as the guest's BAR2
+//   amy:  windows 1..n: one per exported BAR (bar_layout: largest first, each at a uwin offset aligned to its size and
+//         at least 2 MiB), onto rose's exports 1..n; QEMU maps window k as the guest's BAR. amy's uwin must hold them
+//         all: a larger BAR (an H200's 256 GiB BAR2) is resized on rose first (sysfs resourceN_resize).
 // rose's uwin (128 GiB on the 256 GiB BAR, loom_switch DESIGN.md 30) bounds the guest: span(R) <= uwin.
 #pragma once
 #include <algorithm>
 #include <cstdint>
 
 namespace vm {
-constexpr uint32_t MAGIC = 0x4a49474e;                  // "JIGN" (the address plan with high RAM)
+constexpr uint32_t MAGIC = 0x4a49474f;                  // "JIGO" (several BARs; "JIGN": BAR2 and BAR5 only)
 constexpr uint64_t LOW_MAX = 2ULL << 30;                // q35 max-ram-below-4g (run_vm.sh)
 constexpr uint64_t HIGH_GPA = 4ULL << 30;               // where q35 puts the RAM above LOW_MAX
 constexpr uint64_t IRQ_U = 0xF0000000ULL, IRQ_LEN = 2ULL << 20;   // in the gap [LOW_MAX, 4 GiB): no RAM there
 constexpr uint32_t IRQ_DATA0 = 0x1a5e0001;              // MSI-X data of vector v: IRQ_DATA0 + v (never 0)
 constexpr uint32_t MAX_VEC = 16;                        // one 64 B interrupt line: 16 words of 4 B
 
+constexpr int NBAR = 6;
+constexpr uint32_t BAR_MEM64 = 1, BAR_PREFETCH = 2, BAR_MSIX = 4;   // BAR_MSIX: the MSI-X table is in this BAR
+struct Bar {
+    uint64_t size;                                       // 0: no memory BAR (none, an I/O BAR, a 64-bit BAR's upper half)
+    uint64_t ref;                                        // rose's export of it (export_ref), 0: not exported (QEMU emulates)
+    uint32_t flags, rsvd;
+};
+
 inline uint64_t ram_low(uint64_t ram)  { return std::min(ram, LOW_MAX); }
 inline uint64_t ram_high(uint64_t ram) { return ram - ram_low(ram); }
 // the uwin span rose maps for the device: to the end of the high RAM, at least past the interrupt window
 inline uint64_t span(uint64_t ram) { return std::max<uint64_t>(IRQ_U + IRQ_LEN, ram_high(ram) ? HIGH_GPA + ram_high(ram) : 0); }
+// amy's uwin offsets of the exported BARs (uoff[i], ~0 if not exported), largest first, each aligned to its size (at
+// least 2 MiB); returns the uwin bytes they need
+inline uint64_t bar_layout(const Bar *bar, uint64_t *uoff) {
+    uint64_t end = 0;
+    bool done[NBAR] = {};
+    for (int n = 0; n < NBAR; n++) uoff[n] = ~0ULL;
+    for (;;) {
+        int b = -1;
+        for (int i = 0; i < NBAR; i++)
+            if (bar[i].ref && !done[i] && (b < 0 || bar[i].size > bar[b].size)) b = i;
+        if (b < 0) return end;
+        const uint64_t a = std::max<uint64_t>(bar[b].size, 2ULL << 20);
+        uoff[b] = (end + a - 1) / a * a; end = uoff[b] + a; done[b] = true;
+    }
+}
 
 struct DevHello {                                        // rose -> amy
     uint32_t magic, ctid;
-    uint64_t r_ref, bar2_size, bar5_size, staging_va;
+    uint64_t staging_va;
+    Bar bar[NBAR];
     uint64_t uwin_len;                                   // rose's uwin: the guest must fit, span(ram) <= uwin_len
     uint32_t nvec, rsvd;
     uint8_t cfg[4096];                                   // the device's config space, BAR addresses and enables cleared

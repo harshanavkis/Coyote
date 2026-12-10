@@ -97,8 +97,14 @@ An unmodified QEMU 10.2 on amy (`-device vfio-user-pci`) talks vfio-user to `loo
 
 - config space: rose's snapshot of the device's (BAR addresses, INTx pin and interrupt enables cleared); QEMU places
   the BARs and emulates the MSI-X table, as for vfio-pci
-- BAR2: QEMU maps amy's Loom window 1 (an fd of Loom's driver at `MMAP_UWIN`), which is rose's export of the BAR;
-  the guest's register accesses go through Loom without an exit
+- BARs: rose exports every memory BAR vfio can map (exports 1..n, in BAR order; the MSI-X table's BAR too) and amy
+  gives each one of its windows 1..n, largest first at uwin offsets aligned to their size (`vm_proto.hpp`
+  `bar_layout`); QEMU maps window k (an fd of Loom's driver at `MMAP_UWIN_AT` + its offset) as the guest's BAR and
+  emulates the MSI-X table on top of its BAR, so the guest's accesses go through Loom without an exit. PTDMA: BAR2
+  through window 1, BAR5 (the MSI-X table) through window 2. The BARs must fit amy's uwin (128 GiB on w38):
+  `loom_vfu` refuses more and names the BAR to resize on rose first (sysfs `resourceN_resize`, not scripted)
+- PCIe: `run_vm.sh` clears the device's 10-bit tag requester enable (DevCtl2 bit 12) before binding vfio-pci, as
+  the U280 cannot complete 10-bit tags (DESIGN.md 8), and restores it after
 - DMA: the guest's RAM is a hugetlbfs file `loom_vfu` creates and exports as q35 lays it out (`max-ram-below-4g=2G`:
   export 1 = guest physical [0, 2 GiB), export 3 = the rest, from guest physical 4 GiB); QEMU maps the same file
   (`memory-backend-file,share=on`); rose maps IOVA = guest physical address onto its windows 1 and 3 (any guest that

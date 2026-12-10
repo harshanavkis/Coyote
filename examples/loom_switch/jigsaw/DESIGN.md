@@ -257,3 +257,15 @@ for several streams; if a GPU needs faster reads, a PCIe switch below the GPU an
 requests (32 open x 4 KiB / 7.5 us = ~17 GB/s, past the U280's link, without read-ahead). Mutation check: reads joining any open get of the
 window (MA) fail T61's bytes; reads starting streams without continuing the last read (MB) fail its rule that
 read-ahead is never slower than without it (0.89-1.06 GB/s, up to 350 gets).
+
+## 10. Devices with several BARs (2026-12-10)
+
+A GPU has several memory BARs (H200 NVL: BAR0 16 MiB of registers, BAR2 up to 256 GiB of memory, BAR4 32 MiB) and its
+MSI-X table inside one of them. rose now exports every memory BAR vfio can map and amy maps each through its own window
+(README, VM; `vm_proto.hpp` `bar_layout`); `run_vm.sh` turns the device's 10-bit tags off (section 8). PTDMA runs this
+way, BAR2 through window 1 and BAR5 (its MSI-X table) through window 2 (`~/loom-experiments/jigsaw/20261210_0835*`,
+`_0836*`, `_0837*`): `regs` reads the queue registers and, through window 2, the table entry rose wrote; `dmatest`
+passes with the stock guest (1 thread, 1,000 copies of 1 MiB) and the patched one (8 threads, 8,000 copies; a 4 GiB
+guest the same), every interrupt forwarded and no BAR access through the socket: QEMU emulates the MSI-X table on top
+of its exported BAR, and the guest never overwrites rose's entries. Not done: the guest's config writes stay in
+`loom_vfu` (none reaches the device), a BAR larger than amy's uwin is refused (resizing it on rose is not scripted).
