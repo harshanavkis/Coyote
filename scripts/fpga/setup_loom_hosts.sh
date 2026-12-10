@@ -150,6 +150,22 @@ if [ "${1:-}" = --here ]; then
     [ "$IP" = "${U280_IP[$H]}" ] || [ -n "${NO_U280_IDENTITY:-}" ] || fail "U280 identity ${IP:-none}, want ${U280_IP[$H]}"
     [ "$(cat $D/current_link_width)" = 16 ] || fail "U280 link $(link $D), want x16"
     pkill -u "$(id -u)" -x hw_server && sleep 1
+    # The shell's huge page (examples/loom_switch/DESIGN.md 32): a 1 GiB-page image (TLBL_BITS 30) maps only 1 GiB
+    # huge pages (the driver refuses others), so the host gets a pool of them (HUGE1G_PAGES, default 192 = 192 GiB,
+    # from free memory; the 2 MiB pool stays) and a hugetlbfs of them at /dev/hugepages1G
+    HP=$(sudo cat /sys/kernel/loom_sysfs_0/cyt_attr_cnfg 2>/dev/null | sed -n 's/^tlb hugepage page size: *\([0-9]*\).*/\1/p')
+    if [ "$HP" = 1073741824 ]; then
+        P1G=/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+        want=${HUGE1G_PAGES:-192}
+        [ "$(cat $P1G)" -ge "$want" ] || echo "$want" | sudo tee $P1G > /dev/null
+        sudo mkdir -p /dev/hugepages1G
+        mount | grep -q ' /dev/hugepages1G type hugetlbfs' || sudo mount -t hugetlbfs -o pagesize=1G none /dev/hugepages1G
+        echo "   huge pages: the shell's are 1 GiB: $(cat $P1G) x 1 GiB (want $want), hugetlbfs at /dev/hugepages1G: $(mount | grep -c ' /dev/hugepages1G type hugetlbfs')"
+        { [ "$(cat $P1G)" -ge "$want" ] && mount | grep -q ' /dev/hugepages1G type hugetlbfs'; } \
+            || fail "1 GiB huge pages: $(cat $P1G) of $want, or no hugetlbfs at /dev/hugepages1G"
+    else
+        echo "   huge pages: the shell's are ${HP:-?} B"
+    fi
 
     # 4. V80
     if [ -n "${V80_BDF[$H]:-}" ] && [ "$PDI" = - ]; then   # programmed already: the driver only

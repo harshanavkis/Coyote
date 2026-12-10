@@ -26,6 +26,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/sysmacros.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -208,7 +209,10 @@ __attribute__((target("mwaitx"))) void waiter(vfu_ctx_t *ctx, volatile uint32_t 
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    std::string rose, sock = "/tmp/loom_vfu.sock", ram_file = "/dev/hugepages/loom_vm_ram";
+    // the guest's RAM file: on the hugetlbfs of the shell's huge page (DESIGN.md 32: 2 MiB, or 1 GiB on a 1 GiB-page
+    // image), whole pages of it
+    const uint64_t page = loom_switch::huge_page_bytes();
+    std::string rose, sock = "/tmp/loom_vfu.sock", ram_file = loom_switch::huge_dir(page) + "/loom_vm_ram";
     uint16_t port = 22400;
     uint64_t ram_mb = 120;
     for (int i = 1; i < argc; i++) {
@@ -221,11 +225,22 @@ int main(int argc, char **argv) {
         else if (a == "--ram-mb") ram_mb = strtoull(next(), nullptr, 0);
         else { rose.clear(); break; }
     }
-    const uint64_t ram_len = ram_mb << 20;
-    if (rose.empty() || !ram_mb || ram_mb % 2) {
-        printf("usage: %s --rose <ip> [--port P] [--sock PATH] [--ram-file PATH (hugetlbfs)] [--ram-mb N (even; the guest "
-               "must fit rose's uwin, vm_proto.hpp)]\n", argv[0]);
+    const uint64_t ram_len = ram_mb << 20, page_mb = page ? page >> 20 : 2;
+    if (rose.empty() || !ram_mb || ram_mb % page_mb) {
+        printf("usage: %s --rose <ip> [--port P] [--sock PATH] [--ram-file PATH (hugetlbfs)] [--ram-mb N (a multiple of "
+               "the shell's huge page, %lu MiB; the guest must fit rose's uwin, vm_proto.hpp)]\n", argv[0],
+               (unsigned long) page_mb);
         return 2;
+    }
+    {   // the file system's page must be the shell's (the driver refuses others, vfpga_gup.c)
+        struct statfs sf{};
+        const std::string dir = ram_file.substr(0, ram_file.find_last_of('/'));
+        if (statfs(dir.c_str(), &sf) || uint64_t(sf.f_bsize) != (page ? page : (2ULL << 20))) {
+            printf("FAIL: guest RAM file %s: its file system's page is %lu B, the shell's huge page %lu B (mount a "
+                   "hugetlbfs of that page size; setup_loom_hosts.sh does for 1 GiB)\n", ram_file.c_str(),
+                   (unsigned long) sf.f_bsize, (unsigned long) page);
+            return 1;
+        }
     }
     const uint64_t ram_lo = vm::ram_low(ram_len), ram_hi = vm::ram_high(ram_len);
 

@@ -45,7 +45,7 @@
  *
  * Several ranks on one host (ptdma ranks; a host's ranks share its U280; 2026-10-22, QP sharing): ranks with the same
  * --hosts entry are on one host; a rank's slot = its index among them, R = its peers on other hosts. Slot s uses export
- * 1 + s, windows 1 + s R + ridx and the uwin from s R BLK (ridx = the peer's index among the remote peers). Its region is a 2 MiB hugetlbfs file (/dev/hugepages/loomcolln_<port>_<rank>,
+ * 1 + s, windows 1 + s R + ridx and the uwin from s R BLK (ridx = the peer's index among the remote peers). Its region is a hugetlbfs file of the shell's huge page (loom_switch::huge_dir()/loomcolln_<port>_<rank>,
  * mapped shared), so a peer on the same host writes into it with the CPU: copy, sfence, the last 8 B, sfence, the flag
  * (no QP, no window). Remote peers as above, through the PTDMA engine of the rank (--ptq: one engine per rank).
  *   default     one QP per pair of ranks on different hosts (QP-owner cThread in each of the two processes)
@@ -96,8 +96,12 @@ constexpr int MAXR = 8;
 struct Hello { uint32_t magic, rank, dst_ctid, bcmode; uint64_t size, iters, coll; int64_t runs;
                uint32_t exp, share, qp_ctid[MAXR]; };   // export index, --share-qp, ctid of the QP to each rank (NO_QP = none)
 constexpr uint32_t NO_QP = 0xFFFFFFFFu;   // ctid 0 is a real cThread
-constexpr uint64_t HUGE2M = 2ULL << 20;
-std::string region_file(uint16_t port, int rank) { return "/dev/hugepages/loomcolln_" + std::to_string(port) + "_" + std::to_string(rank); }
+// the shell's huge page (2 MiB, or 1 GiB on a 1 GiB-page image, loom_switch DESIGN.md 32): the region file's pages
+// must be of that size (the driver refuses others), on the hugetlbfs that has them
+const uint64_t HUGE_PG = loom_switch::huge_page_bytes() ? loom_switch::huge_page_bytes() : (2ULL << 20);
+std::string region_file(uint16_t port, int rank) {
+    return loom_switch::huge_dir(HUGE_PG) + "/loomcolln_" + std::to_string(port) + "_" + std::to_string(rank);
+}
 
 bool write_full(int fd, const void *p, size_t n) {
     const char *c = static_cast<const char *>(p);
@@ -365,7 +369,7 @@ int main(int argc, char **argv) {
     std::unique_ptr<land_v80::Landing> L;
     uint8_t *hbuf = nullptr;
     const uint32_t EXP = 1 + uint32_t(slot);
-    const uint64_t VTH = (VT + HUGE2M - 1) & ~(HUGE2M - 1);   // the region file, whole 2 MiB pages
+    const uint64_t VTH = (VT + HUGE_PG - 1) & ~(HUGE_PG - 1);   // the region file, whole huge pages
     void *ebase = nullptr;                                     // what export EXP lands in
     if (!cpu) {
         L = std::make_unique<land_v80::Landing>(*v80, VT);

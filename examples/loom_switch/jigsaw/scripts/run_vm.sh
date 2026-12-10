@@ -68,6 +68,13 @@ if [ "${SETUP:-0}" = 1 ] || ! on amy "lsmod | grep -q '^loom_coyote'" || ! on ro
     grep -E '^SETUP|FAILED' $OUT/setup.log
     [ "$(grep -c '^SETUP OK' $OUT/setup.log)" = 2 ] || { echo "VM FAILED: setup"; exit 1; }
 fi
+# The shell's huge page (DESIGN.md 32: 2 MiB, or 1 GiB on a 1 GiB-page image): the guest's RAM file goes on the
+# hugetlbfs of that size (the driver refuses others), in whole pages (RAM_MB rounded up)
+HP=$(on amy "sudo cat /sys/kernel/loom_sysfs_0/cyt_attr_cnfg" | sed -n 's/^tlb hugepage page size: *\([0-9]*\).*/\1/p')
+case "$HP" in 1073741824) HDIR=/dev/hugepages1G; PMB=1024 ;; *) HDIR=/dev/hugepages; PMB=2 ;; esac
+RAM_MB=$(( (RAM_MB + PMB - 1) / PMB * PMB ))
+on amy "mount | grep -q ' $HDIR type hugetlbfs'" || { echo "VM FAILED: no hugetlbfs at amy:$HDIR (the shell's huge page: ${HP:-?} B)"; exit 1; }
+echo "amy: the shell's huge page ${HP:-?} B: guest RAM $RAM_MB MiB in $HDIR" | tee -a $OUT/provenance.txt
 echo "== $(date -u +%T) rose: PTDMA $BDF -> vfio-pci"
 # 10-bit tags off (DevCtl2 bit 12): the U280 cannot complete them (DESIGN.md 8); restored by release_ptdma
 on rose "sudo setpci -s $BDF CAP_EXP+28.w 2>/dev/null" > $OUT/devctl2.txt
@@ -82,7 +89,7 @@ echo "== $(date -u +%T) rose agent, amy server, QEMU (guest mode $MODE)"
 AT=$((VMT + 300))   # the agents outlive QEMU
 T=$((AT + 100)) on rose "cd $SW && sudo timeout $AT ./remote_ptdma --dev --vm --pci $BDF --port $PORT --ra on ${DEV_EXTRA:-}" > $OUT/rose.log 2>&1 & RP=$!
 sleep 3
-T=$((AT + 100)) on amy "cd $SW && sudo LD_LIBRARY_PATH=$SW/vmlib timeout $AT ./loom_vfu --rose $ROSE_IP --port $PORT --sock /tmp/loom_vfu.sock --ram-mb $RAM_MB" > $OUT/amy_vfu.log 2>&1 & AP=$!
+T=$((AT + 100)) on amy "cd $SW && sudo LD_LIBRARY_PATH=$SW/vmlib timeout $AT ./loom_vfu --rose $ROSE_IP --port $PORT --sock /tmp/loom_vfu.sock --ram-file $HDIR/loom_vm_ram --ram-mb $RAM_MB" > $OUT/amy_vfu.log 2>&1 & AP=$!
 for i in $(seq 1 300); do   # until loom_vfu listens, fails, or either side has exited (a port still held: bind fails)
     grep -q 'vfu: listening' $OUT/amy_vfu.log && break; grep -q FAIL $OUT/amy_vfu.log && break
     { kill -0 $AP && kill -0 $RP; } 2> /dev/null || break; sleep 1; done
@@ -97,7 +104,7 @@ fi
 cat > $OUT/qemu.sh <<EOF
 exec timeout $VMT qemu-system-x86_64 -name loomvm -nodefaults -display none -no-reboot \\
   -machine q35,accel=kvm,memory-backend=mem,max-ram-below-4g=2G -cpu $CPU -smp $CPUS -m ${RAM_MB}M \\
-  -object memory-backend-file,id=mem,size=${RAM_MB}M,mem-path=/dev/hugepages/loom_vm_ram,share=on \\
+  -object memory-backend-file,id=mem,size=${RAM_MB}M,mem-path=$HDIR/loom_vm_ram,share=on \\
   -device '{"driver":"vfio-user-pci","rombar":0,"socket":{"type":"unix","path":"/tmp/loom_vfu.sock"}}' \\
   -kernel $KERNEL -initrd $INITRD $EXTRA -serial stdio \\
   -append "$APPEND"

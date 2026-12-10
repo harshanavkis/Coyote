@@ -1071,3 +1071,29 @@ limit, the round trip in front of every 32 reads is.
   the queue (a request without its beat count) -> 39,942 requests for 45, caught. dest_req_card_arb has the mirror
   image (it would drop the beat count) but nothing instantiates it.
 - Not yet on hardware: a shell build with the fix, test_image, then step H again.
+
+## 32. 1 GiB huge pages: the MMU's TLB covers the whole uwin (2026-12-10)
+- Why: Coyote's huge-page TLB holds 1,024 entries (TLBL_S 9: 2^9 sets, TLBL_A 2 ways). With 2 MiB pages it covers
+  2 GiB, and the driver preloads only a mapping's first 256 huge pages (MAX_N_MAP_HUGE_PAGES, 512 MiB). The GPU's
+  exports are far larger: the H200's BAR2 at 64 GiB on rose, the guest's RAM at 48 GiB on amy (the GPU's DMA). Past
+  the reach every new 2 MiB page faults; on rose in step H 26 faults took 209 us on average from the interrupt to
+  handled (125-603 us), and that vFPGA's writes (or reads) waited meanwhile (section 31). Pages 1 GiB apart share a
+  set, so three busy ones evict each other.
+- Change: the shell built with TLBL_BITS 30 (Coyote's CMake option; build dec10_arb1g, image loom-switch-w38arb1g,
+  the w38 static unchanged: the page size lives in the shell's MMU and its config register, shell_slave). 1,024 x
+  1 GiB = 1 TiB, more than the 128 GiB uwin: any export that fits a window stays mapped, preloaded up to 256 GiB per
+  mapping. The driver reads the page size from the shell (sysfs cyt_attr_cnfg "tlb hugepage page size").
+- Every huge-page buffer the switch maps must have the shell's page size: the driver maps hugetlb memory one large-TLB
+  entry per large page, with the physical address of its first 4 KiB page, so 2 MiB pages under a 1 GiB-page shell
+  would be mapped as 1 GiB physically contiguous (wrong translations, no error). The driver now refuses a hugetlb
+  mapping whose page size is not the shell's (driver/src/vfpga/vfpga_gup.c, owner OK 2026-12-10). getMem(HPF) takes
+  the shell's size already; loom_vfu and ce_colln put their files on the hugetlbfs of that size
+  (loom_switch::huge_dir: /dev/hugepages for 2 MiB, /dev/hugepages1G for 1 GiB), in whole pages, and loom_vfu checks
+  the file system's page; run_vm.sh rounds the guest's RAM up to whole pages (120 MiB -> 1 GiB); BAR imports are
+  reserved 1 GiB-aligned (reserve_va), so the driver can coalesce a BAR's pages into 1 GiB entries;
+  setup_loom_hosts.sh gives the hosts of a 1 GiB-page image a pool (HUGE1G_PAGES, default 192 = 192 GiB, from free
+  memory; the 2 MiB pool stays) and /dev/hugepages1G. Buffers mapped only through vfio (remote_ptdma's raw
+  MAP_HUGETLB ones) are not the switch's and keep 2 MiB pages.
+- Trade-off: BARs under 1 GiB (the H200's BAR0 16 MiB and BAR4 32 MiB; PTDMA's) take 4 KiB entries in the small TLB
+  (4,096 entries, 16 MiB); only the pages in use need entries.
+- Status: images building (dec10_arb: section 31's fix with 2 MiB pages; dec10_arb1g: the same with 1 GiB pages).

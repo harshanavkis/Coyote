@@ -22,6 +22,7 @@
 #include "vfpga_gup.h"
 
 #include <linux/sched/mm.h>
+#include <linux/hugetlb.h>
 
 // LOOM LOCAL CHANGE (2026-12-03): mmap_lock API before 5.8
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
@@ -57,11 +58,23 @@ int mmu_handler_gup(struct vfpga_dev *device, uint64_t vaddr, uint64_t len, int3
     if (vma_area_init && vaddr < vma_area_init->vm_start)
         vma_area_init = NULL;   // find_vma: the first VMA ending above vaddr, which may start above it
     int hugepages = vma_area_init ? is_vm_hugetlb_page(vma_area_init) : 0;
+    unsigned long hp_size = hugepages ? vma_kernel_pagesize(vma_area_init) : 0;
     mmap_read_unlock(curr_mm);
     if (!vma_area_init) {
         pr_err("no mapping at 0x%llx for hpid %d, vFPGA %d\n", vaddr, hpid, device->id);
         mmput(curr_mm);
         return -EFAULT;
+    }
+    // LOOM LOCAL CHANGE (2026-12-10): huge pages are mapped as the large TLB's pages (one entry per page_size, its
+    // physical address taken from the first 4 KiB page), so their size must be the shell's large page size
+    // (TLBL_BITS). 2 MiB pages under a 1 GiB-page shell would be mapped as 1 GiB physically contiguous: wrong
+    // translations and no error. Refuse such a mapping (examples/loom_switch/DESIGN.md 32).
+    if (hugepages && hp_size != bd_data->ltlb_meta->page_size) {
+        pr_err("huge pages of %lu KiB at 0x%llx (hpid %d) are not the shell's large TLB page (%llu KiB): mapping "
+               "refused, vFPGA %d\n", hp_size >> 10, vaddr, hpid,
+               (unsigned long long) (bd_data->ltlb_meta->page_size >> 10), device->id);
+        mmput(curr_mm);
+        return -EINVAL;
     }
     struct tlb_metadata *tlb_meta = hugepages ? bd_data->ltlb_meta : bd_data->stlb_meta;
 

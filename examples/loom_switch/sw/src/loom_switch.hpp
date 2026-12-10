@@ -103,11 +103,11 @@ inline const char *const ING_NAMES[N_ING] = {
     "drop: no window", "drop: past end",
     "bursts 1 beat", "bursts 2-4", "bursts >4", "misaligned"};
 
-// An address range to import a peer's dma-buf at: 2 MiB-aligned, so the
-// driver can map the peer's contiguous BAR pages as huge TLB entries
-// (vfpga_gup.c coalesces 4 KiB pages only at 2 MiB-aligned VAs). At a
-// 4 KiB-aligned VA every page takes a small-TLB entry, and a window larger
-// than the small TLB is served through page faults.
+// reserve_va: an address range to import a peer's dma-buf at, aligned to the
+// largest huge page, so the driver can map the peer's contiguous BAR pages as
+// huge TLB entries (vfpga_gup.c coalesces 4 KiB pages only at VAs aligned to
+// the shell's huge page). At a 4 KiB-aligned VA every page takes a small-TLB
+// entry, and a window larger than the small TLB is served through page faults.
 // The user data window's size: the upper half of the U280's bypass BAR (BAR4 of the QDMA static 913f, or of the
 // XDMA static 903f), as the driver and cr_ctrl.tcl place it (BPSS_BAR_BITS; 256 MB BAR: 128 MiB). 0 if none found.
 inline uint64_t uwin_bytes() {
@@ -130,8 +130,27 @@ inline uint64_t uwin_bytes() {
     return len;
 }
 
+// The shell's huge page (TLBL_BITS: 2 MiB, or 1 GiB on the 1 GiB-page images, DESIGN.md 32), as the driver reports
+// it (sysfs cyt_attr_cnfg "tlb hugepage page size"); 0 if not readable (no card, or not root). Every huge-page buffer
+// the switch's MMU maps must have this page size: the driver refuses others (vfpga_gup.c).
+inline uint64_t huge_page_bytes() {
+    FILE *f = fopen("/sys/kernel/loom_sysfs_0/cyt_attr_cnfg", "r");
+    if (!f) return 0;
+    char line[256];
+    unsigned long long v = 0;
+    while (fgets(line, sizeof(line), f)) if (sscanf(line, "tlb hugepage page size: %llu", &v) == 1) break;
+    fclose(f);
+    return v;
+}
+// The hugetlbfs mount for that page size: /dev/hugepages (the hosts' default, 2 MiB) or /dev/hugepages1G
+// (setup_loom_hosts.sh mounts it for a 1 GiB-page image)
+inline std::string huge_dir(uint64_t page = huge_page_bytes()) {
+    return page == (1ULL << 30) ? "/dev/hugepages1G" : "/dev/hugepages";
+}
+
+// 1 GiB-aligned (the largest huge page a shell may use; 2 MiB-aligned for a 2 MiB-page shell, as before)
 inline void *reserve_va(uint64_t len) {
-    constexpr uint64_t HUGE = 2ULL << 20;
+    constexpr uint64_t HUGE = 1ULL << 30;
     void *p = mmap(nullptr, len + HUGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) throw std::runtime_error("mmap for a reserved address failed");
     const uint64_t a = (reinterpret_cast<uint64_t>(p) + HUGE - 1) & ~(HUGE - 1);
