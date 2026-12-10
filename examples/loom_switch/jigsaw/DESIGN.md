@@ -218,10 +218,18 @@ copies expose it. Not found yet; never run the driver natively with several thre
 ## 8. Wishlist (later)
 
 - **10-bit tags on the V80 (owner 2026-12-10).** A PCIe read carries a tag that its completions echo; 10-bit tags let a
-  device keep up to 1,024 reads in flight instead of 256. An H200 NVL (steve, 2026-12-09) has its 10-bit tag
+  device keep up to 768 reads in flight instead of 256. An H200 NVL (steve, 2026-12-09) has its 10-bit tag
   requester enabled, because its root port completes 10-bit tags. Through Loom its reads of host memory would target
   the U280's window, and the U280 cannot complete 10-bit tags: its PCIe hard block (Vivado `pcie4_uscale_plus` v1.3
   under QDMA 5.0) offers 8-bit ("extended") tags only. So a GPU on rose runs with 10-bit tags off, which still keeps
   256 reads of 4 KiB (1 MiB) in flight, more than a Gen3 x16 link needs. Wish: a Versal switch card (V80) that
   completes 10-bit tags (PCIe 4.0 requires 10-bit tag completer support from functions at 16 GT/s and above; not yet
   checked on the V80's PCIe configuration), for links that 8-bit tags cannot fill.
+  Measured on steve (2026-12-10, `~/loom-experiments/gpu-vllm/20261210_071854_tag10`, `tag10_steve.sh`): with the
+  H200's 10-bit tags off (DevCtl2 bit 12) the stock stack behaves the same (CUDA tests, vLLM offline, a vLLM server's
+  chat, streaming and JSON output, a 100-request benchmark: all pass, 0 Xid) and as fast (pinned host-to-GPU copies
+  55.1 vs 55.5 GB/s, benchmark 1,959 vs 1,997 output tokens/s, single runs); the driver leaves the bit off.
+  When it matters: at Loom's ~7.5 us read round trip, 200 Gb/s needs 46 reads of 4 KiB in flight but 732 of 256 B,
+  and AMD root complexes split peer-to-peer reads into 256 B pieces (`../DESIGN.md` 3, 4, 17). So past ~70 Gb/s of
+  reads through an AMD host, 8-bit tags (256 x 256 B) are the limit; today the U280 bridge's 32 open reads (~1 GB/s)
+  limit first.
