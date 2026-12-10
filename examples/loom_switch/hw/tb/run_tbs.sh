@@ -22,7 +22,7 @@ if [ ! -f "$LYNX_PKG" ]; then
     exit 1
 fi
 
-TBS="${TBS:-tb_stamp_rec tb_loom_ingress tb_loom_switch_top tb_qdma_wr_done}"
+TBS="${TBS:-tb_stamp_rec tb_loom_ingress tb_loom_switch_top tb_qdma_wr_done tb_shell_cred_wr}"
 # BAR_BITS=<n>: the bypass BAR's width (BPSS_BAR_BITS; the uwin its upper half), default the package's (28):
 # runs in work_b<n> with a copy of the package that has AXI_BPSS_BAR_BITS = n
 BAR_BITS=${BAR_BITS:-28}
@@ -40,6 +40,13 @@ SRCS="$LYNX_PKG $COYOTE_ROOT/hw/hdl/pkg/axi_intf.sv $COYOTE_ROOT/hw/hdl/pkg/lynx
       $LOOM_TB/sim_axisr_register_slice_512.sv $LOOM_TB/sim_axis_data_fifo_512.sv sim_axis_data_fifo_rx4096.sv \
       $COYOTE_ROOT/hw/hdl/common/regs/axisr_reg.sv $USER_LOGIC \
       $COYOTE_ROOT/hw/hdl/static/qdma_wr_wrapper.sv sim_qdma_ecc.sv"
+# tb_shell_cred_wr: the shell's host write path (user_wrapper's local_credits_host_wr) as built for the U280, the
+# register-slice IPs (meta_reg, axis_reg) as behavioural stand-ins here
+C_HDL=$COYOTE_ROOT/hw/hdl
+SRCS="$SRCS $C_HDL/common/queues/fifo.sv $C_HDL/common/queues/queue_meta.sv $C_HDL/common/queues/queue_stream.sv \
+      sim_meta_reg.sv sim_axis_register_slice_512.sv $C_HDL/common/regs/axis_reg.sv \
+      $C_HDL/user/req/req_parser.sv $C_HDL/user/credits/req_credits_wr.sv $C_HDL/user/dest/dest_req_mux.sv \
+      $C_HDL/user/dest/dest_req_arb.sv $C_HDL/user/axis_mux/axis_mux_user_wr.sv $C_HDL/user/credits/local_credits_host_wr.sv"
 
 mkdir -p $WORK && cd $WORK
 
@@ -50,7 +57,7 @@ GLBL=/share/xilinx/Vivado/2023.2/data/verilog/src/glbl.v
 echo "== xvlog =="
 xvlog $GLBL > xvlog_glbl.log 2>&1 || { tail -5 xvlog_glbl.log; echo "COMPILE FAILED (glbl)"; exit 1; }
 xvlog -sv $(for f in $SRCS; do echo ../$f; done) -i ../../src -i ../$COYOTE_ROOT/hw/hdl/pkg \
-    ../tb_stamp_rec.sv ../tb_loom_ingress.sv ../tb_loom_switch_top.sv ../tb_qdma_wr_done.sv \
+    ../tb_stamp_rec.sv ../tb_loom_ingress.sv ../tb_loom_switch_top.sv ../tb_qdma_wr_done.sv ../tb_shell_cred_wr.sv \
     > xvlog.log 2>&1 || { tail -30 xvlog.log; echo "COMPILE FAILED"; exit 1; }
 
 fail=0

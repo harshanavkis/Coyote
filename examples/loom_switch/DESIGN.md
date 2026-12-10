@@ -1041,7 +1041,7 @@ limit, the round trip in front of every 32 reads is.
   above its low-memory split at a file offset other than the guest physical address); Coyote's TLB capacity for large
   exports (huge-page TLB 2^9 sets, 2 ways).
 
-## 31. A 64 GiB window: rose's writes stop after TLB set conflicts, amy went down (step H, 2026-12-10)
+## 31. A 64 GiB window: the shell drops write requests behind a stalled data path (step H, 2026-12-10)
 - Why: an H200's BAR2, resized to 64 GiB (jigsaw/DESIGN.md 11), is one window of half of amy's 128 GiB uwin; the
   largest window tested before was 512 MiB (step W). regress.sh step H (not in the default STEPS): loom_bigwin with
   rose exporting 64 GiB of huge pages (`--len 64G`) and amy mapping the window through its own fd at MMAP_UWIN_AT +
@@ -1051,10 +1051,23 @@ limit, the round trip in front of every 32 reads is.
   of the 4 B stores the first 12 landed, the 13th (window offset 2^31 + 0x44) and every write after it did not (the
   16 MiB bulk too), and at offset 0 every load returned all ones. amy then went down (hard reset, no pstore record,
   its journal ends at the probe's start; its U280 came back off the bus). rose: 0 PSN drops, 0 retransmissions.
-- rose's kernel log (`rose_faults_by_offset.txt`): every miss of rose's huge-page TLB raises a page fault the driver
-  handles. The export's pages at offsets 0, 2^30 and 2^31 fall into one set of the 2-way TLB (2^9 sets); the 4 B
-  stores at 0x44, 2^30 + 4 and 2^31 + 4 faulted in turn, the last was handled and its bytes landed, and then the vFPGA
-  raised no fault again, though the store at 2^32 + 4 must miss. So rose's write path stopped after the third page
-  of one set, in Coyote's MMU/TLB or its fault restart, not in Loom's window offsets (loads and lines are right to
-  64 GiB). Not yet known: why, and whether amy's reset follows from it (CPU stores stalled behind a stuck rose).
-  Not reproduced in simulation (Loom's TBs do not model Coyote's TLB).
+- Cause: rose's counters, read in the wedged state before its re-setup (`rose_csrs_*_wedged.txt`): loom_rx had
+  landed 362,759 writes (36 = 112 + 113, each request taken by sq_wr before its beat), the MMU had taken 362,745
+  (124 = 122 = 135); in a healthy step W the two move together (498,679 each, `20261210_123327_stepw_counters`). So
+  14 masked writes left Loom but never reached the MMU, and nothing waited at the MMU's input (123's longest run
+  9,066 cycles) or in the credit stage (129, 130: 0). The shell's dest_req_arb (user_wrapper, local_credits_host_wr
+  with EN_CRED_LOCAL) passes a request on only while the data mux's queue of beat counts (N_OUTSTANDING_REGION, 32)
+  has room, but gave the credit stage ready regardless: with 32 writes waiting behind a stalled host data path the
+  next one was taken and dropped, and its beat stayed in the dest FIFO to go out as a later request's data. On rose
+  the 64 GiB export (far past the huge-page TLB's reach) page-faulted on nearly every point; during a fault the MMU
+  keeps taking requests but their data waits, so after 19 line writes and 12 stores the queue was full. The pages
+  in one TLB set (offsets 0, 2^30, 2^31) were a coincidence. amy's reset is not explained (its stores stalled once
+  rose stopped acknowledging; amy crashed without a record).
+- Simulation: hw/tb `tb_shell_cred_wr` (local_credits_host_wr from the shell's RTL, stand-ins for the register-slice
+  IPs, loom_rx's traffic, an MMU that takes requests while m_axis is held). Unchanged RTL: step H's 45 writes with
+  the data side held, 33 reach the MMU; 60 on both dests, 33 and later requests carry earlier writes' beats; 2,000
+  random writes with random stalls, 519. Fix (`hw/hdl/user/dest/dest_req_arb.sv`: ready only when the beat count is
+  queued too): all four cases pass (45, 45, 60, 2,000 requests and every beat right). Mutation: valid not gated by
+  the queue (a request without its beat count) -> 39,942 requests for 45, caught. dest_req_card_arb has the mirror
+  image (it would drop the beat count) but nothing instantiates it.
+- Not yet on hardware: a shell build with the fix, test_image, then step H again.

@@ -118,7 +118,10 @@ always_comb begin
         end
     end
 
-    ready_snk[dest] = ready_src;
+    // Taken only when it is passed on: the request goes out (valid_src) only while the data mux's queue can take its
+    // beat count too, so the source must not see ready otherwise - it would drop the request, and its beats would
+    // later go out as the next request's (examples/loom_switch/DESIGN.md 31, hw/tb tb_shell_cred_wr)
+    ready_snk[dest] = ready_src && user_seq_in.ready;
     request_src = request_snk[dest];
 end
 
