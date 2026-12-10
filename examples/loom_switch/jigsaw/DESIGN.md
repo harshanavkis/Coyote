@@ -233,3 +233,25 @@ copies expose it. Not found yet; never run the driver natively with several thre
   and AMD root complexes split peer-to-peer reads into 256 B pieces (`../DESIGN.md` 3, 4, 17). So past ~70 Gb/s of
   reads through an AMD host, 8-bit tags (256 x 256 B) are the limit; today the U280 bridge's 32 open reads (~1 GB/s)
   limit first.
+
+## 9. A GPU's reads through Loom (simulation, 2026-12-10)
+
+A GPU reads host memory with requests of up to 4 KiB (H200: MaxReadReq 4096). Behind a U280 on amy or rose they do
+not arrive as 4 KiB: AMD root complexes split peer-to-peer reads into 256 B pieces (`../DESIGN.md` 3), at most 32
+open at the U280's bridge (`../DESIGN.md` 5). Whole 4 KiB bursts, which a PCIe switch below the root complex would
+deliver, are covered by T32 and T33 (`hw/tb/tb_loom_switch_top.sv`). A GPU keeps several requests open, so the pieces
+of different requests may arrive interleaved. T61 copies 64 KiB as 16 requests (256 pieces) through window 7 over
+T58's timed wire, the pieces of 1, 2, 4 or 8 open requests round-robin:
+
+| Pieces | Read-ahead off | Read-ahead on |
+|---|---|---|
+| one request at a time (one stream) | 1.02 GB/s (20 gets) | 4.88 GB/s (240 of 256 reads from read-ahead) |
+| 2, 4 or 8 requests interleaved | 1.19-1.20 GB/s (256 gets) | 1.19-1.20 GB/s (no stream starts) |
+
+Every byte is right in every case. Read-ahead follows one stream and a get is shared only by consecutive reads, so
+interleaved pieces get neither: a GPU's host-to-GPU copies through Loom would run at ~4.9 GB/s if rose's root complex
+delivers each request's pieces in order and ~1.2 GB/s if it interleaves them. Which one it does is measured with the
+GPU in rose (RD counters 199 reads from read-ahead, 201 streams started, 202 dropped by a read). If it interleaves,
+read-ahead would have to follow several streams (not designed). Mutation check: reads joining any open get of the
+window (MA) fail T61's bytes; reads starting streams without continuing the last read (MB) fail its rule that
+read-ahead is never slower than without it (0.89-1.06 GB/s, up to 350 gets).

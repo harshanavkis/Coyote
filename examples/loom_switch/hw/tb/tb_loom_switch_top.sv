@@ -3261,6 +3261,73 @@ initial begin
     $display("%s T60 a %0d-bit uwin: windows high in it and longer than 2^28 B, writes, a masked store, reads (UWIN_BITS %0d)",
              (errors == e0) ? "ok  " : "FAIL", UWIN_BITS, UWIN_BITS);
 
+    // --- T61 (owner 2026-12-10, a GPU through Loom, jigsaw DESIGN.md 8): a GPU's 4 KiB reads of host memory reach
+    //     the U280's window as 256 B reads (an AMD root complex splits peer-to-peer reads, DESIGN.md 3), at most 32
+    //     open (the bridge, DESIGN.md 5), and a GPU keeps several 4 KiB requests open, so the 256 B pieces of Q
+    //     requests may arrive interleaved. 64 KiB (16 requests of 4 KiB, 256 reads) through window 7 over the timed
+    //     wire (T58): the pieces of Q = 1 (one stream), 2, 4 and 8 open requests, round-robin over the open ones,
+    //     with read-ahead off and on (as on hardware). Every byte is checked and no read fails; read-ahead must not
+    //     make any order slower than without it (2% + 64 cycles); the copy times, gets and read-ahead counts are
+    //     reported (T32/T33 cover whole 4 KiB bursts, which a switch below the root complex would deliver) ---
+    e0 = errors;
+    begin
+        int     qs [4] = '{1, 2, 4, 8};
+        longint tc [2][4];
+        logic [63:0] y0 [16], y1 [16];
+        csr_wr(66, 64'd0);
+        wire_on = 1;
+        for (int ra = 0; ra < 2; ra++) begin
+            csr_wr(184, 64'd5 | (64'd16 << 24) | ((ra == 0) ? 64'h100 : 64'h0));   // RD_CTL[8]: read-ahead off
+            for (int qi = 0; qi < 4; qi++) begin
+                longint ord [$];
+                longint off, t0, done0, inflight, g0;
+                int     issued, q;
+                q   = qs[qi];
+                off = 64'h1_0000 * (qi + 4 * ra);                // fresh bytes for every run
+                ord.delete();
+                for (int g = 0; g < 16 / q; g++)
+                    for (int p = 0; p < 16; p++)
+                        for (int r = 0; r < q; r++) ord.push_back(off + 4096 * (g * q + r) + 256 * p);
+                wire_drain();
+                ra_settle();
+                wire_drain();
+                clear();
+                for (int i = 0; i < 16; i++) csr_rd(192 + i, y0[i]);
+                done0 = n_rlast; issued = 0; g0 = n_get; t0 = lc_cyc;
+                while (issued < 256) begin
+                    inflight = longint'(issued) - (n_rlast - done0);
+                    while (inflight >= 32) begin
+                        @(posedge aclk);
+                        inflight = longint'(issued) - (n_rlast - done0);
+                    end
+                    uread(U7 + ord[issued], 3, 6, 1, issued % 64);
+                    issued++;
+                end
+                while (n_rlast - done0 < 256) @(posedge aclk);
+                tc[ra][qi] = lc_cyc - t0;
+                for (int k = 0; k < 256; k++)
+                    exp_read($sformatf("T61 read-ahead %0d, %0d open, read %0d", ra, q, k), ord[k], 3, 6, 1, k % 64, 0, X7);
+                for (int i = 0; i < 16; i++) csr_rd(192 + i, y1[i]);
+                `CHECK(y1[2] == y0[2] && y1[5] == y0[5], $sformatf("T61 read-ahead %0d, %0d open: %0d reads failed, %0d stray completions",
+                                                                   ra, q, y1[2] - y0[2], y1[5] - y0[5]))
+                $display("     T61 read-ahead %s, %0d request(s) open: 64 KiB in %5d cycles = %5.2f GB/s; gets %3d, from read-ahead %3d, streams started %0d, dropped by a read %0d",
+                         ra ? "on " : "off", q, tc[ra][qi], 16384.0 / real'(tc[ra][qi]), n_get - g0, y1[7] - y0[7], y1[9] - y0[9], y1[10] - y0[10]);
+                wire_drain();
+                clear();
+            end
+        end
+        for (int qi = 0; qi < 4; qi++)
+            `CHECK(tc[1][qi] <= tc[0][qi] + tc[0][qi] / 50 + 64,
+                   $sformatf("T61: %0d request(s) open: read-ahead on %0d cycles, off %0d", qs[qi], tc[1][qi], tc[0][qi]))
+        wire_drain();
+        wire_on = 0;
+        csr_wr(66, 64'd16);
+        csr_wr(184, 64'd5);
+        ra_settle();
+    end
+    $display("%s T61 a GPU's reads: 4 KiB requests as 256 B pieces, 1-8 open and interleaved, every byte right, read-ahead never slower",
+             (errors == e0) ? "ok  " : "FAIL");
+
     if (errors == 0) $display("TB PASS (tb_loom_switch_top)");
     else             $display("TB FAIL (tb_loom_switch_top): %0d errors", errors);
     $finish;
