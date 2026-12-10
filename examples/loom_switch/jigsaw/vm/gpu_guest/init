@@ -1,0 +1,50 @@
+#!/bin/bash
+# The GPU guest's PID 1 (after the initramfs's switch_root): an unmodified NVIDIA stack (driver 595.71.05, open kernel
+# modules for the hosts' kernel 6.18.63) and vLLM (the official vllm/vllm-openai image's root file system) on
+# whatever NVIDIA GPU the VM has: passed through (vfio-pci, steve) or remote through Loom (vfio-user-pci, amy). Picks
+# its tests from the kernel command line, prints results to the serial console and powers off:
+#   jig=check    devices, driver load, nvidia-smi
+#   jig=hello    check + the CUDA probe (/jig/hello.bin: kernels, copies, zero-copy, managed memory, host atomics)
+#   jig=offline  check + vLLM offline generation (jig_model, default Qwen/Qwen2.5-0.5B-Instruct)
+#   jig=serve    check + a vLLM server (jig_model, default Qwen/Qwen2.5-7B-Instruct): chat, streaming, JSON output,
+#                a 100-request benchmark
+#   jig=all      hello, offline, serve (default)
+#   jig_mem=F    vLLM gpu_memory_utilization (default 0.85: the GPU is the guest's own)
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root HF_HUB_OFFLINE=1
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /dev/shm; mount -t devpts devpts /dev/pts; mount -t tmpfs shm /dev/shm
+mount -t tmpfs tmp /tmp; mount -t tmpfs run /run
+[ -f /jig/env ] && { set -a; . /jig/env; set +a; }        # the image's ENV (docker export drops it)
+export HOME=/root HF_HUB_OFFLINE=1
+/jig/busybox ip link set lo up
+arg() { sed -n "s/.*\b$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+mode=$(arg jig); mode=${mode:-all}; mem=$(arg jig_mem); mem=${mem:-0.85}
+off() { echo "guest: done"; sync; /jig/busybox poweroff -f; }
+echo "guest: kernel $(uname -r), mode $mode, $(nproc) CPUs, $(awk '/MemTotal/ {printf "%d MiB", $2 / 1024}' /proc/meminfo)"
+gpu=
+for d in /sys/bus/pci/devices/*; do
+    v=$(cat $d/vendor); i=$(cat $d/device)
+    echo "guest: pci $(basename $d) $v:$i class $(cat $d/class)"
+    [ "$v" = 0x10de ] && [ "$(cut -c1-6 $d/class)" = 0x0302 -o "$(cut -c1-6 $d/class)" = 0x0300 ] && gpu=$d
+done
+[ -n "$gpu" ] || { echo "guest: no NVIDIA GPU"; python3 -c 'import torch, vllm; print("guest: python", torch.__version__, "vllm", vllm.__version__)' 2>&1 | grep guest:; off; }
+for b in 0 1 2 3 4 5; do
+    r=$(sed -n "$((b + 1))p" $gpu/resource); s=$(( $(echo $r | cut -d' ' -f2) - $(echo $r | cut -d' ' -f1) + 1 ))
+    [ $s -gt 1 ] && echo "guest: GPU BAR$b $(( s >> 20 )) MiB at $(echo $r | cut -d' ' -f1)"
+done
+M=/lib/modules/$(uname -r)/extra
+insmod $M/ecc.ko; insmod $M/nvidia.ko || { echo "guest: insmod nvidia failed"; dmesg | tail -20; off; }
+insmod $M/nvidia-uvm.ko || echo "guest: insmod nvidia-uvm failed"
+mknod -m 666 /dev/nvidiactl c 195 255; mknod -m 666 /dev/nvidia0 c 195 0
+u=$(awk '$2 == "nvidia-uvm" {print $1}' /proc/devices)
+[ -n "$u" ] && { mknod -m 666 /dev/nvidia-uvm c $u 0; mknod -m 666 /dev/nvidia-uvm-tools c $u 1; }
+dmesg | grep -iE 'nvrm|nvidia' | sed 's/^/guest: dmesg /' | tail -8
+nvidia-smi --query-gpu=name,driver_version,pci.bus_id,memory.total,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader \
+    | sed 's/^/guest: nvidia-smi /'
+nvidia-smi -q | grep -A3 'BAR1 Memory Usage' | tr -s ' ' | tr '\n' ' ' | sed 's/^/guest: /'; echo
+case $mode in hello|all) echo "guest: == CUDA probe"; /jig/hello.bin 2>&1 | sed 's/^/guest: /' ;; esac
+case $mode in offline|all) echo "guest: == vLLM offline"; JIG_MEM=$mem python3 /jig/offline.py $(arg jig_model) 2>&1 | grep -E '^(PROMPT|OUTPUT|OFFLINE)|Error|error' | sed 's/^/guest: /' ;; esac
+case $mode in serve|all) echo "guest: == vLLM server"; JIG_MEM=$mem bash /jig/serve.sh $(arg jig_model) 2>&1 | sed 's/^/guest: /' ;; esac
+echo "guest: kernel messages: $(dmesg | grep -ciE 'xid|nvrm.*(error|fail)') Xid/NVRM errors"
+dmesg | grep -iE 'xid|nvrm.*(error|fail)' | tail -5 | sed 's/^/guest: /'
+off

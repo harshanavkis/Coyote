@@ -118,6 +118,26 @@ MSI-X messages are 4 B, so `dmatest` needs masked writes: since exord it passes 
 tests each, 0 failures); on c3 also with the driver's completion reads ordered behind the data (DESIGN.md 6).
 Throughput varies by about 20% between runs: compare several runs, never single ones.
 
+## GPU guest (2026-12-10)
+
+One guest image for a GPU passed through (vfio-pci, e.g. steve's H200) and for a GPU on rose through Loom
+(vfio-user-pci, amy): the hosts' kernel (6.18.63, the bzImage `run_vm.sh` boots), an initramfs that mounts the root
+disk, and a root disk = the official `vllm/vllm-openai:v0.30.0` image's file system + NVIDIA's driver 595.71.05
+(userspace from NVIDIA's installer, GSP firmware, the open kernel modules built for 6.18.63) + `vm/gpu_guest/` (the
+init and the tests: CUDA probe, vLLM offline, a vLLM server with chat, streaming, JSON output and a benchmark) +
+the Qwen2.5 0.5B and 7B models. The guest picks its test from `jig=` and powers off.
+
+```
+# build on a host with docker, that image and the 6.18.63 NVIDIA modules (steve); the sources via the shared home
+cp -r examples/loom_switch/jigsaw/vm/{mk_gpu_guest.sh,gpu_guest} examples/loom_switch/jigsaw/scripts/run_gpu_guest.sh ~/loom-experiments/gpu-guest-src/
+ssh steve.dos.cit.tum.de bash ~/loom-experiments/gpu-guest-src/mk_gpu_guest.sh /tmp/hvub-gpu-guest /tmp/hvub-hf
+# run on that host: no GPU (check), or a GPU bound to vfio-pci (GPU_BDF), TRACE=1 logs the guest's config writes
+ssh steve.dos.cit.tum.de RAM_GB=16 bash ~/loom-experiments/gpu-guest-src/run_gpu_guest.sh check
+```
+
+2026-12-10 on steve without a GPU: boots (initramfs -> root disk -> `/jig/init`), torch 2.13.0+cu130 and vLLM 0.30.0
+import, powers off. Not yet run with a GPU (passthrough needs steve's H200 off its host driver).
+
 ## Build (on clara)
 
 `examples/loom_switch/build_sw.sh` builds all of it for the hosts' kernel (6.18.63, its gcc 15.3): Loom's tools, the
