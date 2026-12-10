@@ -214,3 +214,14 @@ in `pt_cmd_callback` from the IRQ handler. The patched driver passed 8 threads x
 10,000 copies of 16 KiB one copy failed ("was copied") at its 6,560th test and the same `list_del` panic followed
 (23:41:52, rose rebooted). So the patch removes one race but another path still completes a descriptor twice; short
 copies expose it. Not found yet; never run the driver natively with several threads until it is (it crashes rose).
+
+## 8. Wishlist (later)
+
+- **10-bit tags on the V80 (owner 2026-12-10).** A PCIe read carries a tag that its completions echo; 10-bit tags let a
+  device keep up to 1,024 reads in flight instead of 256. An H200 NVL (steve, 2026-12-09) has its 10-bit tag
+  requester enabled, because its root port completes 10-bit tags. Through Loom its reads of host memory would target
+  the U280's window, and the U280 cannot complete 10-bit tags: its PCIe hard block (Vivado `pcie4_uscale_plus` v1.3
+  under QDMA 5.0) offers 8-bit ("extended") tags only. So a GPU on rose runs with 10-bit tags off, which still keeps
+  256 reads of 4 KiB (1 MiB) in flight, more than a Gen3 x16 link needs. Wish: a Versal switch card (V80) that
+  completes 10-bit tags (PCIe 4.0 requires 10-bit tag completer support from functions at 16 GT/s and above; not yet
+  checked on the V80's PCIe configuration), for links that 8-bit tags cannot fill.
