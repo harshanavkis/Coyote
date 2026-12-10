@@ -269,3 +269,21 @@ passes with the stock guest (1 thread, 1,000 copies of 1 MiB) and the patched on
 guest the same), every interrupt forwarded and no BAR access through the socket: QEMU emulates the MSI-X table on top
 of its exported BAR, and the guest never overwrites rose's entries. Not done: the guest's config writes stay in
 `loom_vfu` (none reaches the device), a BAR larger than amy's uwin is refused (resizing it on rose is not scripted).
+
+## 11. The GPU guest on an H200, passed through (steve, 2026-12-10)
+
+The GPU guest (README, GPU guest) ran on steve with the H200 passed through (vfio-pci, the machine `run_vm.sh` gives
+the Loom guest): the CUDA probe passes (pinned copies 55.5 / 57.2 GB/s, as on the host), vLLM offline 12,925
+tokens/s, a vLLM server answers chat, streaming and JSON requests, its benchmark 100 of 100 at 1,945 output
+tokens/s (1,997 on the host), 0 Xid. With BAR2 resized to 64 GiB on the host (sysfs `resource2_resize` 16) the same
+(1,928 tokens/s; BAR1 64 GiB): the H200's BARs then fit amy's 128 GiB uwin.
+
+Config space: on the host, CUDA and vLLM make no config write at all (kprobes on `pci_bus_write_config_*`, 0 writes,
+12 reads of link registers). In the guest the driver writes Command, MSI-X control, Device Control, the cache line /
+latency word and the ROM BAR at load and at each of 13 re-initializations (persistence off), values the device
+already holds, and uses a vendor-specific mailbox (capability at 0x9c): enable 0xac, data 0xa4, command 0xa0 (bit
+31 busy, polled), result 0xa8. It reads the GPU's UUID that way at load. The mailbox answers through real config
+space (`~/loom-experiments/gpu-guest-src/cfg_mailbox_test.py`: the same UUID) but not through BAR0's config mirror
+(GH100: BAR0 + 0x92000; reads match config space, mailbox writes have no effect). So `loom_vfu` must forward config
+accesses to 0x9c-0xaf, writes and reads, to rose's agent (vfio's config region); every other config access can stay
+in `loom_vfu`. Not done yet.

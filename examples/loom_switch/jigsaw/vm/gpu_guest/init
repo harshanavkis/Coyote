@@ -33,8 +33,8 @@ for b in 0 1 2 3 4 5; do
     [ $s -gt 1 ] && echo "guest: GPU BAR$b $(( s >> 20 )) MiB at $(echo $r | cut -d' ' -f1)"
 done
 M=/lib/modules/$(uname -r)/extra
-insmod $M/ecc.ko; insmod $M/nvidia.ko || { echo "guest: insmod nvidia failed"; dmesg | tail -20; off; }
-insmod $M/nvidia-uvm.ko || echo "guest: insmod nvidia-uvm failed"
+/jig/busybox insmod $M/ecc.ko; /jig/busybox insmod $M/nvidia.ko || { echo "guest: insmod nvidia failed"; dmesg | tail -20; off; }
+/jig/busybox insmod $M/nvidia-uvm.ko || echo "guest: insmod nvidia-uvm failed"
 mknod -m 666 /dev/nvidiactl c 195 255; mknod -m 666 /dev/nvidia0 c 195 0
 u=$(awk '$2 == "nvidia-uvm" {print $1}' /proc/devices)
 [ -n "$u" ] && { mknod -m 666 /dev/nvidia-uvm c $u 0; mknod -m 666 /dev/nvidia-uvm-tools c $u 1; }

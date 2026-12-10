@@ -135,8 +135,9 @@ ssh steve.dos.cit.tum.de bash ~/loom-experiments/gpu-guest-src/mk_gpu_guest.sh /
 ssh steve.dos.cit.tum.de RAM_GB=16 bash ~/loom-experiments/gpu-guest-src/run_gpu_guest.sh check
 ```
 
-2026-12-10 on steve without a GPU: boots (initramfs -> root disk -> `/jig/init`), torch 2.13.0+cu130 and vLLM 0.30.0
-import, powers off. Not yet run with a GPU (passthrough needs steve's H200 off its host driver).
+2026-12-10 on steve: without a GPU it boots (initramfs -> root disk -> `/jig/init`) and imports torch 2.13.0+cu130 and
+vLLM 0.30.0; with the H200 passed through (`GPU_BDF=0000:15:00.0`, QEMU as root for `/dev/vfio`) every test passes,
+with BAR2 at 256 GiB and at 64 GiB (DESIGN.md 11).
 
 ## Build (on clara)
 
