@@ -1,5 +1,7 @@
 // Jigsaw on Loom, VM: what rose's agent (remote_ptdma --dev --vm) and amy's vfio-user server (loom_vfu) exchange
-// over TCP at setup. Nothing crosses this connection between setup and teardown.
+// over TCP: at setup the hellos; then only the guest's config accesses to the device's vendor-specific capabilities
+// (the device's own registers: an NVIDIA GPU reads its UUID through a mailbox there at load, DESIGN.md 11), which
+// rose's agent does on the device through vfio's config region; 'D' ends the VM. The data path never crosses it.
 //
 // Address plan (no vIOMMU: the guest's DMA addresses are guest physical addresses, GPA). QEMU runs q35 with
 // max-ram-below-4g=2G (run_vm.sh), so the guest's RAM of R bytes is
@@ -19,9 +21,10 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 
 namespace vm {
-constexpr uint32_t MAGIC = 0x4a49474f;                  // "JIGO" (several BARs; "JIGN": BAR2 and BAR5 only)
+constexpr uint32_t MAGIC = 0x4a494750;                  // "JIGP" (config forwarding; "JIGO" several BARs; "JIGN" BAR2+BAR5)
 constexpr uint64_t LOW_MAX = 2ULL << 30;                // q35 max-ram-below-4g (run_vm.sh)
 constexpr uint64_t HIGH_GPA = 4ULL << 30;               // where q35 puts the RAM above LOW_MAX
 constexpr uint64_t IRQ_U = 0xF0000000ULL, IRQ_LEN = 2ULL << 20;   // in the gap [LOW_MAX, 4 GiB): no RAM there
@@ -64,6 +67,22 @@ struct DevHello {                                        // rose -> amy
     uint32_t nvec, rsvd;
     uint8_t cfg[4096];                                   // the device's config space, BAR addresses and enables cleared
 };
+// After rose's 'R': amy -> rose CfgReq ('C' an access, answered by a CfgRsp; 'D' the VM is done)
+struct CfgReq { uint8_t tag, write, len, rsvd; uint32_t off, val; };
+struct CfgRsp { uint32_t val; int32_t err; };
+// Config bytes [off, off + len) lie inside one vendor-specific capability (ID 0x09, its length at +2; extended ID
+// 0x000b, its length in the VSEC header's bits 31:20): those accesses are forwarded, and rose serves no others
+inline bool vendor_range(const uint8_t *cfg, uint32_t off, uint32_t len) {
+    for (uint32_t p = cfg[0x34] & ~3u, k = 0; p >= 0x40 && p < 0x100 && k < 48; p = cfg[p + 1] & ~3u, k++)
+        if (cfg[p] == 0x09 && off >= p && off + len <= p + cfg[p + 2]) return true;
+    for (uint32_t p = 0x100, k = 0; p >= 0x100 && p + 8 <= 4096 && k < 64; k++) {
+        uint32_t h, v; memcpy(&h, cfg + p, 4); memcpy(&v, cfg + p + 4, 4);
+        if (!h || h == 0xffffffffu) break;
+        if ((h & 0xffff) == 0x000b && off >= p && off + len <= p + (v >> 20)) return true;
+        p = h >> 20;
+    }
+    return false;
+}
 struct DrvHello {                                        // amy -> rose
     uint32_t magic, ctid;
     uint64_t ram_ref, ram_len, irq_ref, staging_va;     // ram_ref: export 1 = the low RAM, ram_low(ram_len) bytes

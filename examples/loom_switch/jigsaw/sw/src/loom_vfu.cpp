@@ -60,6 +60,8 @@ struct State {
     volatile uint8_t *bar[vm::NBAR] = {};                 // our own mappings of the BARs' windows (accesses QEMU does not map)
     uint64_t uoff[vm::NBAR] = {};                         // their uwin offsets (bar_layout)
     std::atomic<uint64_t> cfg_rd{0}, cfg_wr{0}, bar_rd{0}, bar_wr{0}, bar_zero{0}, dma_maps{0}, resets{0};
+    int fd = -1;                                          // rose's agent: forwarded config accesses (vm::CfgReq)
+    uint64_t fwd_rd = 0, fwd_wr = 0, fwd_err = 0;         // (vfu_run_ctx's thread only)
 };
 State st;
 
@@ -85,8 +87,22 @@ int connect_to(const std::string &ip, uint16_t port) {
 }
 
 // ---- vfio-user callbacks
+// An access to a vendor-specific capability: done on the device by rose's agent (vm_proto.hpp)
+ssize_t cfg_forward(char *buf, size_t count, uint32_t off, bool is_write) {
+    vm::CfgReq q{'C', uint8_t(is_write), uint8_t(count), 0, off, 0};
+    if (is_write) memcpy(&q.val, buf, count);
+    vm::CfgRsp r{};
+    if (st.fd < 0 || !write_full(st.fd, &q, sizeof(q)) || !read_full(st.fd, &r, sizeof(r)) || r.err) {
+        st.fwd_err++; errno = EIO; return -1;
+    }
+    if (!is_write) memcpy(buf, &r.val, count);
+    (is_write ? st.fwd_wr : st.fwd_rd)++;
+    return ssize_t(count);
+}
 ssize_t cfg_access(vfu_ctx_t *, char *buf, size_t count, loff_t off, bool is_write) {
     if (off < 0 || size_t(off) + count > sizeof(st.cfg)) return -1;
+    if ((count == 1 || count == 2 || count == 4) && vm::vendor_range(st.dev.cfg, uint32_t(off), uint32_t(count)))
+        return cfg_forward(buf, count, uint32_t(off), is_write);
     if (is_write) { st.cfg_wr++; memcpy(st.cfg + off, buf, count); }   // QEMU emulates BARs and MSI-X itself
     else          { st.cfg_rd++; memcpy(buf, st.cfg + off, count); }
     return ssize_t(count);
@@ -221,6 +237,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     memcpy(st.cfg, st.dev.cfg, sizeof(st.cfg));
+    st.fd = fd;
     loom_switch::csr_write(t_qp, loom_switch::RDMA_STAGING_VA, st.dev.staging_va);
     // the BARs: window k (1..n, in BAR order) onto rose's export k, at the uwin offset bar_layout gives it
     const uint64_t need = vm::bar_layout(st.dev.bar, st.uoff), have = loom_switch::uwin_bytes();
@@ -307,14 +324,16 @@ int main(int argc, char **argv) {
            (unsigned long) st.cfg_wr.load(), (unsigned long) st.bar_rd.load(), (unsigned long) st.bar_wr.load(),
            (unsigned long) st.bar_zero.load(), (unsigned long) st.dma_maps.load(), (unsigned long) st.resets.load(),
            (unsigned long) fwd.load(), (unsigned long) nofd.load());
+    printf("vfu: config accesses forwarded to rose (vendor-specific capabilities): %lu reads, %lu writes, %lu failed\n",
+           (unsigned long) st.fwd_rd, (unsigned long) st.fwd_wr, (unsigned long) st.fwd_err);
     printf("vfu: guest RAM regions checked against the layout: %lu ok, %lu MISMATCH\n", (unsigned long) st.layout_ok.load(),
            (unsigned long) st.layout_bad.load());
     printf("vfu (amy) Loom ingress counters (deltas):\n");
     loom_switch::print_ingress_delta(i0, i1);
     vfu_destroy_ctx(ctx);
     ::close(dfd);
-    go = 'D';
-    write_full(fd, &go, 1);
+    const vm::CfgReq done{'D', 0, 0, 0, 0, 0};
+    write_full(fd, &done, sizeof(done));
     read_full(fd, &go, 1);
     ::close(fd);
     for (uint32_t k = 1; k <= nwin; k++) loom_switch::release_window(t_qp, k);

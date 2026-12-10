@@ -286,4 +286,8 @@ already holds, and uses a vendor-specific mailbox (capability at 0x9c): enable 0
 space (`vm/gpu_guest/tools/cfg_mailbox_test.py`: the same UUID) but not through BAR0's config mirror
 (GH100: BAR0 + 0x92000; reads match config space, mailbox writes have no effect). So `loom_vfu` must forward config
 accesses to 0x9c-0xaf, writes and reads, to rose's agent (vfio's config region); every other config access can stay
-in `loom_vfu`. Not done yet.
+in `loom_vfu`. Done since: `loom_vfu` forwards every access that lies inside a vendor-specific capability (ID 0x09 or
+extended 0x000b, `vm_proto.hpp` `vendor_range`; the H200: 0x9c-0xaf and 0x2a4-0x2b7) over the setup connection, rose's
+agent does it through vfio's config region and refuses any other offset. PTDMA (0x48-0x4f, 0x100-0x10f): the guest
+reads rose's bytes, 15 reads forwarded and counted at both ends, `dmatest` unchanged (2026-12-10 10:53); writes go the
+same way but only the GPU will issue them.

@@ -1044,8 +1044,23 @@ int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
     const Counters c0 = Counters::read(t_qp);
     char go = 'R';
     write_full(fd, &go, 1);
-    printf("dev vm: ready; idle until the VM is done\n");
-    bool ended = read_full(fd, &go, 1) && go == 'D';
+    printf("dev vm: ready; serving the guest's config accesses to vendor-specific capabilities until the VM is done\n");
+    bool ended = false;
+    uint64_t c_rd = 0, c_wr = 0, c_bad = 0;
+    for (vm::CfgReq q; read_full(fd, &q, sizeof(q));) {
+        if (q.tag == 'D') { ended = true; break; }
+        vm::CfgRsp r{0, 0};
+        if (q.tag != 'C' || (q.len != 1 && q.len != 2 && q.len != 4) || !vm::vendor_range(mine.cfg, q.off, q.len)) {
+            r.err = -EINVAL; c_bad++;
+        } else if (q.write) {
+            r.err = pwrite(v.dev, &q.val, q.len, off_t(v.cfg_off + q.off)) == ssize_t(q.len) ? 0 : -EIO; c_wr++;
+        } else {
+            r.err = pread(v.dev, &r.val, q.len, off_t(v.cfg_off + q.off)) == ssize_t(q.len) ? 0 : -EIO; c_rd++;
+        }
+        if (!write_full(fd, &r, sizeof(r))) break;
+    }
+    printf("dev vm: the guest's config accesses forwarded to the device: %lu reads, %lu writes, %lu refused\n",
+           (unsigned long) c_rd, (unsigned long) c_wr, (unsigned long) c_bad);
     const Counters c1 = Counters::read(t_qp);
     printf("dev vm: VM %s; host interrupts (should be 0) %lu\n", ended ? "done" : "gone", (unsigned long) eventfd_count(efd, 0));
     if (v.is_ptdma) {

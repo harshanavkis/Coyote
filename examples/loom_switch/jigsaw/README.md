@@ -103,6 +103,8 @@ An unmodified QEMU 10.2 on amy (`-device vfio-user-pci`) talks vfio-user to `loo
   emulates the MSI-X table on top of its BAR, so the guest's accesses go through Loom without an exit. PTDMA: BAR2
   through window 1, BAR5 (the MSI-X table) through window 2. The BARs must fit amy's uwin (128 GiB on w38):
   `loom_vfu` refuses more and names the BAR to resize on rose first (sysfs `resourceN_resize`, not scripted)
+- config space: rose's snapshot, kept in `loom_vfu`, except accesses inside a vendor-specific capability (an NVIDIA
+  GPU's mailbox, DESIGN.md 11): forwarded to rose's agent, which does them on the device through vfio
 - PCIe: `run_vm.sh` clears the device's 10-bit tag requester enable (DevCtl2 bit 12) before binding vfio-pci, as
   the U280 cannot complete 10-bit tags (DESIGN.md 8), and restores it after
 - DMA: the guest's RAM is a hugetlbfs file `loom_vfu` creates and exports as q35 lays it out (`max-ram-below-4g=2G`:

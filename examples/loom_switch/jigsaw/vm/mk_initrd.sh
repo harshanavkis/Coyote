@@ -15,7 +15,7 @@ R=$(mktemp -d)
 trap 'rm -rf $R' EXIT
 mkdir -p $R/{bin,dev,proc,sys,lib/modules} $OUT
 cp $BB $R/bin/busybox
-for a in sh mount cat echo ls sleep dmesg grep sed awk insmod poweroff devmem printf seq head tail cut tr md5sum; do ln -s busybox $R/bin/$a; done
+for a in sh mount cat echo ls sleep dmesg grep sed awk insmod poweroff devmem printf seq head tail cut tr md5sum od; do ln -s busybox $R/bin/$a; done
 for m in virt-dma.ko.xz amd/ptdma/ptdma.ko.xz dmatest.ko.xz; do xz -dc $MODS/$m > $R/lib/modules/$(basename $m .xz); done
 [ -n "${PTDMA_KO:-}" ] && cp -f "$PTDMA_KO" $R/lib/modules/ptdma.ko
 cat > $R/init <<'EOF'
@@ -37,7 +37,11 @@ regs)
     echo "guest: PTDMA $(basename $pt) BAR2 at $b2"
     for o in 0x1000 0x1004 0x1008 0x100c 0x1010 0x1100 0x1104; do
         echo "guest: BAR2+$o = $(devmem $(printf 0x%x $((b2 + o))) 32)"
-    done ;;
+    done
+    # PTDMA's vendor-specific capabilities (0x48, 8 B; extended 0x100, 16 B): read through loom_vfu, which forwards
+    # them to the device on rose (vm_proto.hpp vendor_range)
+    echo "guest: config 0x48: $(od -A n -t x1 -j 72 -N 8 $pt/config | tr -s ' ')"
+    echo "guest: config 0x100: $(od -A n -t x1 -j 256 -N 16 $pt/config | tr -s ' ')" ;;
 dmatest)
     echo "guest: ptdma.ko md5 $(md5sum /lib/modules/ptdma.ko | cut -c1-8)"
     insmod /lib/modules/virt-dma.ko && insmod /lib/modules/ptdma.ko || { echo "guest: insmod failed"; poweroff -f; }
