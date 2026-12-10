@@ -1040,3 +1040,21 @@ limit, the round trip in front of every 32 reads is.
 - Open: the jigsaw VM (vm_proto.hpp maps 128 MiB of rose's uwin, guest RAM at most 126 MiB, and QEMU places guest RAM
   above its low-memory split at a file offset other than the guest physical address); Coyote's TLB capacity for large
   exports (huge-page TLB 2^9 sets, 2 ways).
+
+## 31. A 64 GiB window: rose's writes stop after TLB set conflicts, amy went down (step H, 2026-12-10)
+- Why: an H200's BAR2, resized to 64 GiB (jigsaw/DESIGN.md 11), is one window of half of amy's 128 GiB uwin; the
+  largest window tested before was 512 MiB (step W). regress.sh step H (not in the default STEPS): loom_bigwin with
+  rose exporting 64 GiB of huge pages (`--len 64G`) and amy mapping the window through its own fd at MMAP_UWIN_AT +
+  offset as loom_vfu does (`--raw`), points on both sides of every power of two from 2^28 to 2^35.
+- Run (`~/loom-experiments/jigsaw/20261210_114318_bigwin64`, image w38): rose's export 64 GiB in 4.8 s, amy's mapping
+  of the 64 GiB window 0.37 s. Window at the uwin's top: loads at all 27 points right, all 64 B line stores landed;
+  of the 4 B stores the first 12 landed, the 13th (window offset 2^31 + 0x44) and every write after it did not (the
+  16 MiB bulk too), and at offset 0 every load returned all ones. amy then went down (hard reset, no pstore record,
+  its journal ends at the probe's start; its U280 came back off the bus). rose: 0 PSN drops, 0 retransmissions.
+- rose's kernel log (`rose_faults_by_offset.txt`): every miss of rose's huge-page TLB raises a page fault the driver
+  handles. The export's pages at offsets 0, 2^30 and 2^31 fall into one set of the 2-way TLB (2^9 sets); the 4 B
+  stores at 0x44, 2^30 + 4 and 2^31 + 4 faulted in turn, the last was handled and its bytes landed, and then the vFPGA
+  raised no fault again, though the store at 2^32 + 4 must miss. So rose's write path stopped after the third page
+  of one set, in Coyote's MMU/TLB or its fault restart, not in Loom's window offsets (loads and lines are right to
+  64 GiB). Not yet known: why, and whether amy's reset follows from it (CPU stores stalled behind a stuck rose).
+  Not reproduced in simulation (Loom's TBs do not model Coyote's TLB).

@@ -2,17 +2,21 @@
  * loom_bigwin - a window anywhere in a large uwin (jigsaw DESIGN.md C6, loom_switch DESIGN.md 30)
  *
  * The uwin is the upper half of the U280's bypass BAR (BPSS_BAR_BITS): 128 MiB on the 256 MB BAR, 128 GiB on the
- * 256 GiB BAR. rose (--mem) exports a 512 MiB buffer of a known pattern (export 1). amy (--probe <rose ip>) puts
- * window 1 (rdma, onto export 1; length L = min(512 MiB, uwin / 2)) at the top of its uwin (or at --ustart) and
- * maps only that part (cThread::mapUwinAt). At points P (the window's first lines, around 2^28 = 256 MiB - the old
- * limit of a window's offsets - when L is larger, and its last line):
+ * 256 GiB BAR. rose (--mem) exports a buffer of a known pattern (export 1; 512 MiB, or --len: 64G = the H200's
+ * BAR2 resized to 64 GiB, jigsaw DESIGN.md 11). amy (--probe <rose ip>) puts window 1 (rdma, onto export 1; length
+ * L = min(rose's length, uwin / 2)) at the top of its uwin (or at --ustart) and maps only that part
+ * (cThread::mapUwinAt; --raw: its own fd of /dev/loom_fpga_0_v0 at MMAP_UWIN_AT + the offset, as loom_vfu and
+ * QEMU map a VM device's BAR). At points P (the window's first lines, both sides of every power of two from 2^28 =
+ * 256 MiB - the old limit of a window's offsets - below L, its middle and its last line):
  *   loads   8 B loads at every P, against the pattern
  *   stores  a 64 B line and a 4 B store at every P; rose sends the bytes around P back: the stored bytes must
  *           have landed, every other byte must still hold the pattern
  *   bulk    16 MiB written with 64 B lines across the middle of the window (across 2^28 when L > 2^28), read
  *           back from rose and compared; GB/s with the window at the top, and again at uwin offset 0
- *   rose: loom_bigwin --mem [--port P]        amy: loom_bigwin --probe <rose ip> [--port P] [--ustart B]
+ *   rose: loom_bigwin --mem [--port P] [--len N[MG]]     amy: loom_bigwin --probe <rose ip> [--port P] [--ustart B] [--raw]
  */
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -22,11 +26,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <coyote/cThread.hpp>
@@ -37,6 +43,7 @@ namespace {
 constexpr uint32_t MAGIC = 0x4a494757;                  // "JIGW"
 constexpr uint64_t STAGING_SIZE = 1ULL << 20, BIG = 512ULL << 20, BULK = 16ULL << 20;
 constexpr uint64_t OLD_LIMIT = 1ULL << 28;              // LEN_BITS: window offsets were 28 bits
+constexpr off_t MMAP_UWIN_AT = off_t(0x100000000ULL << 12);   // Loom driver: + uwin offset = the uwin from there (loom_vfu)
 using clk = std::chrono::steady_clock;
 
 uint64_t pw(uint64_t word) { return (word * 0x9E3779B97F4A7C15ULL) ^ 0x5bd1e9955bd1e995ULL; }   // the pattern
@@ -76,24 +83,35 @@ int sock(const std::string &ip, uint16_t port) {
     return -1;
 }
 
-int run_mem(uint16_t port) {
+int run_mem(uint16_t port, uint64_t len) {
     coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
     coyote::cThread t_data(0, getpid(), 0, nullptr, "loom_fpga");
     void *staging = t_qp.initRDMA(STAGING_SIZE, port);
     if (!staging) { printf("FAIL: initRDMA\n"); return 1; }
-    uint64_t *b = static_cast<uint64_t *>(t_data.getMem({coyote::CoyoteAllocType::HPF, BIG}));
-    for (uint64_t i = 0; i < BIG / 8; i++) b[i] = pw(i);
-    loom_switch::program_export(t_qp, 1, t_data.getCtid(), b, BIG);
+    const auto a0 = clk::now();
+    uint64_t *b = static_cast<uint64_t *>(t_data.getMem({coyote::CoyoteAllocType::HPF, len}));
+    const auto a1 = clk::now();
+    {   // the pattern, 16 threads (64 GiB takes a while on one)
+        std::vector<std::thread> th;
+        const uint64_t words = len / 8, per = (words + 15) / 16;
+        for (uint64_t k = 0; k < 16; k++)
+            th.emplace_back([=] { for (uint64_t i = k * per; i < std::min(words, (k + 1) * per); i++) b[i] = pw(i); });
+        for (auto &t : th) t.join();
+    }
+    printf("mem: %lu MiB of huge pages allocated and mapped in %.1f s, the pattern written in %.1f s\n",
+           (unsigned long) (len >> 20), std::chrono::duration<double>(a1 - a0).count(),
+           std::chrono::duration<double>(clk::now() - a1).count());
+    loom_switch::program_export(t_qp, 1, t_data.getCtid(), b, len);
     const int fd = sock("", uint16_t(port + 1));
-    Hello mine{MAGIC, uint32_t(t_data.getCtid()), loom_switch::export_ref(1), reinterpret_cast<uint64_t>(staging), BIG}, h{};
+    Hello mine{MAGIC, uint32_t(t_data.getCtid()), loom_switch::export_ref(1), reinterpret_cast<uint64_t>(staging), len}, h{};
     if (fd < 0 || !write_full(fd, &mine, sizeof(mine)) || !read_full(fd, &h, sizeof(h)) || h.magic != MAGIC) {
         printf("FAIL: hello\n"); return 1;
     }
     loom_switch::csr_write(t_qp, loom_switch::RDMA_STAGING_VA, h.staging_va);
     const uint64_t d0 = loom_switch::csr_read(t_qp, loom_switch::RX_DROP);
-    printf("mem: export 1 = %lu MiB at %p\n", (unsigned long) (BIG >> 20), (void *) b);
+    printf("mem: export 1 = %lu MiB at %p\n", (unsigned long) (len >> 20), (void *) b);
     Get g{};
-    while (read_full(fd, &g, sizeof(g)) && g.op == 'G' && g.off + g.len <= BIG) {
+    while (read_full(fd, &g, sizeof(g)) && g.op == 'G' && g.off + g.len <= len) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         write_full(fd, reinterpret_cast<uint8_t *>(b) + g.off, g.len);
     }
@@ -132,7 +150,7 @@ void put_lines(volatile uint8_t *dst, const uint64_t *src, uint64_t len) {
     _mm_sfence();
 }
 
-int run_probe(const std::string &ip, uint16_t port, int64_t ustart_arg) {
+int run_probe(const std::string &ip, uint16_t port, int64_t ustart_arg, bool raw) {
     coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
     void *staging = t_qp.initRDMA(STAGING_SIZE, port, ip.c_str());
     if (!staging) { printf("FAIL: initRDMA\n"); return 1; }
@@ -153,7 +171,10 @@ int run_probe(const std::string &ip, uint16_t port, int64_t ustart_arg) {
     loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, true, 0, 0));
 
     std::vector<uint64_t> pts = {0, 4096 + 64, L / 2 - 64, L - 64};   // whole lines (put_lines: aligned streaming stores)
-    if (L > OLD_LIMIT) for (uint64_t p : {OLD_LIMIT - 64, OLD_LIMIT, OLD_LIMIT + 0x1238}) pts.push_back(p & ~63ULL);
+    for (uint64_t e = OLD_LIMIT; e < L; e <<= 1)                       // both sides of 2^28, 2^29, ... below L
+        for (uint64_t p : {e - 64, e, e + 0x1238}) pts.push_back(p & ~63ULL);
+    const int dfd = raw ? ::open("/dev/loom_fpga_0_v0", O_RDWR | O_CLOEXEC) : -1;
+    if (raw && dfd < 0) { printf("FAIL: open /dev/loom_fpga_0_v0: %s\n", strerror(errno)); return 1; }
     std::sort(pts.begin(), pts.end());                  // distinct points (L / 2 - 64 is 2^28 - 64 at L = 512 MiB)
     pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
     bool ok = true;
@@ -177,7 +198,13 @@ int run_probe(const std::string &ip, uint16_t port, int64_t ustart_arg) {
         const uint64_t us = pass == 0 ? top : 0;
         const char *where = pass == 0 ? "top" : "low";
         loom_switch::program_window(t_qp, 1, true, t_qp.getCtid(), reinterpret_cast<void *>(h.ref1), L, us, h.ctid);
-        volatile uint8_t *u = static_cast<volatile uint8_t *>(t_qp.mapUwinAt(us, L));
+        const auto m0 = clk::now();
+        void *mp = raw ? mmap(nullptr, L, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, MMAP_UWIN_AT + off_t(us))
+                       : t_qp.mapUwinAt(us, L);
+        if (mp == MAP_FAILED) { printf("FAIL: mmap of the window at uwin %#lx: %s\n", (unsigned long) us, strerror(errno)); return 1; }
+        printf("%s: window mapped (%s) in %.3f s\n", where, raw ? "own fd at MMAP_UWIN_AT + offset, as loom_vfu" : "cThread::mapUwinAt",
+               std::chrono::duration<double>(clk::now() - m0).count());
+        volatile uint8_t *u = static_cast<volatile uint8_t *>(mp);
 
         // loads, then stores, at every point (pass 1 restores the pattern it finds from pass 0 first)
         unsigned bad_ld = 0, bad_st = 0;
@@ -244,8 +271,9 @@ int run_probe(const std::string &ip, uint16_t port, int64_t ustart_arg) {
         if (wrong) ok = false;
         if (pass == 0) { b0_lo = bo; b0_hi = bo + BULK; }
         loom_switch::release_window(t_qp, 1);
-        t_qp.unmapUwin();
+        if (raw) munmap(mp, L); else t_qp.unmapUwin();
     }
+    if (dfd >= 0) ::close(dfd);
     Get g{'D', 0, 0};
     char c = 0;
     write_full(fd, &g, sizeof(g));
@@ -262,7 +290,7 @@ int run_probe(const std::string &ip, uint16_t port, int64_t ustart_arg) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    std::string ip; bool mem = false; uint16_t port = 22600; int64_t ustart = -1;
+    std::string ip; bool mem = false, raw = false, bad = false; uint16_t port = 22600; int64_t ustart = -1; uint64_t len = BIG;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--mem") mem = true;
@@ -270,11 +298,18 @@ int main(int argc, char **argv) {
         else if (a == "--port" && i + 1 < argc) port = uint16_t(atoi(argv[++i]));
         else if (a == "--ustart" && i + 1 < argc) ustart = int64_t(strtoull(argv[++i], nullptr, 0));
         else if (a == "--u64") g_u64 = true;
-        else { mem = false; ip.clear(); break; }
+        else if (a == "--raw") raw = true;
+        else if (a == "--len" && i + 1 < argc) {
+            char *e = nullptr;
+            len = strtoull(argv[++i], &e, 0);
+            if (*e == 'G' || *e == 'g') len <<= 30; else if (*e == 'M' || *e == 'm') len <<= 20;
+        }
+        else { bad = true; break; }
     }
-    if (mem == !ip.empty()) {
-        printf("usage: %s --mem [--port P] | --probe <mem host ip> [--port P] [--ustart B] [--u64]\n", argv[0]);
+    // the export: huge pages, whole 2 MiB pages, at least the bulk's 16 MiB
+    if (bad || mem == !ip.empty() || len < 2 * BULK || len % (2ULL << 20)) {
+        printf("usage: %s --mem [--port P] [--len N[M|G]] | --probe <mem host ip> [--port P] [--ustart B] [--u64] [--raw]\n", argv[0]);
         return 2;
     }
-    return mem ? run_mem(port) : run_probe(ip, port, ustart);
+    return mem ? run_mem(port, len) : run_probe(ip, port, ustart, raw);
 }
