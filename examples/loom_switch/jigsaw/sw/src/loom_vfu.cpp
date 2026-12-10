@@ -25,6 +25,8 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <unistd.h>
@@ -56,7 +58,8 @@ struct State {
     uint8_t cfg[4096];
     volatile uint8_t *ram = nullptr;                      // our mapping of the guest's RAM file
     uint64_t ram_len = 0;
-    std::atomic<uint64_t> layout_ok{0}, layout_bad{0};
+    dev_t ram_dev = 0; ino_t ram_ino = 0;                 // the RAM file, to recognize it behind QEMU's regions
+    std::atomic<uint64_t> layout_ok{0}, layout_bad{0}, high_ok{0};
     volatile uint8_t *bar[vm::NBAR] = {};                 // our own mappings of the BARs' windows (accesses QEMU does not map)
     uint64_t uoff[vm::NBAR] = {};                         // their uwin offsets (bar_layout)
     std::atomic<uint64_t> cfg_rd{0}, cfg_wr{0}, bar_rd{0}, bar_wr{0}, bar_zero{0}, dma_maps{0}, resets{0};
@@ -136,6 +139,21 @@ template <int B> ssize_t bar_access(vfu_ctx_t *, char *buf, size_t count, loff_t
 }
 constexpr vfu_region_access_cb_t *BAR_CB[vm::NBAR] = {bar_access<0>, bar_access<1>, bar_access<2>,
                                                       bar_access<3>, bar_access<4>, bar_access<5>};
+// The offset in the guest's RAM file that va (libvfio-user's mapping of a region QEMU sent) maps, from
+// /proc/self/maps; -1 if va is not a mapping of that file
+int64_t ram_file_offset(const void *va) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return -1;
+    const unsigned long a = reinterpret_cast<unsigned long>(va);
+    unsigned long s, e, off, ino; unsigned maj, mnr; char line[512];
+    int64_t r = -1;
+    while (r < 0 && fgets(line, sizeof(line), f))
+        if (sscanf(line, "%lx-%lx %*s %lx %x:%x %lu", &s, &e, &off, &maj, &mnr, &ino) == 6 && a >= s && a < e &&
+            ino == st.ram_ino && maj == major(st.ram_dev) && mnr == minor(st.ram_dev))
+            r = int64_t(off + (a - s));
+    fclose(f);
+    return r;
+}
 void dma_register(vfu_ctx_t *, vfu_dma_info_t *info) {
     st.dma_maps++;
     const uint64_t g = reinterpret_cast<uint64_t>(info->iova.iov_base), n = info->iova.iov_len;
@@ -154,8 +172,14 @@ void dma_register(vfu_ctx_t *, vfu_dma_info_t *info) {
         *ours = old;
         verdict = same ? "layout ok" : "LAYOUT MISMATCH";
         (same ? st.layout_ok : st.layout_bad)++;
+        if (same && g >= vm::HIGH_GPA) st.high_ok++;
     } else if (fo >= 0) {
         verdict = "RAM, not mapped here (unchecked)";
+    } else if (info->vaddr && (fo = ram_file_offset(info->vaddr)) >= 0) {
+        // the guest's RAM where the plan has none (2026-12-10: QEMU on an AMD host moves the RAM above 4 GiB to
+        // 1 TiB when RAM + pci-hole64 reach its HyperTransport hole at 1012 GiB): rose maps no IOVA there
+        verdict = "GUEST RAM AT AN ADDRESS THE LAYOUT DOES NOT PLAN: LAYOUT MISMATCH (vm_proto.hpp; QEMU moved it?)";
+        st.layout_bad++;
     }
     printf("vfu: DMA map guest [%#lx, %#lx) -> file offset %s%#lx: %s\n", (unsigned long) g, (unsigned long) (g + n),
            fo < 0 ? "- " : "", (unsigned long) (fo < 0 ? 0 : fo), verdict);
@@ -217,6 +241,9 @@ int main(int argc, char **argv) {
     if (rfd < 0 || ftruncate(rfd, off_t(ram_len))) { printf("FAIL: guest RAM file %s: %s\n", ram_file.c_str(), strerror(errno)); return 1; }
     void *ram = mmap(nullptr, ram_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, rfd, 0);
     if (ram == MAP_FAILED) { printf("FAIL: mmap guest RAM: %s\n", strerror(errno)); return 1; }
+    struct stat rs{};
+    if (fstat(rfd, &rs)) { printf("FAIL: fstat guest RAM file: %s\n", strerror(errno)); return 1; }
+    st.ram_dev = rs.st_dev; st.ram_ino = rs.st_ino;
     memset(ram, 0, ram_len);
     st.ram = static_cast<volatile uint8_t *>(ram); st.ram_len = ram_len;
     t_data.userMap(ram, ram_len);
@@ -326,6 +353,10 @@ int main(int argc, char **argv) {
            (unsigned long) fwd.load(), (unsigned long) nofd.load());
     printf("vfu: config accesses forwarded to rose (vendor-specific capabilities): %lu reads, %lu writes, %lu failed\n",
            (unsigned long) st.fwd_rd, (unsigned long) st.fwd_wr, (unsigned long) st.fwd_err);
+    if (ram_hi && st.dma_maps && !st.high_ok) {   // a guest with RAM above 2 GiB must have shown it at 4 GiB
+        printf("vfu: the guest's RAM above 2 GiB never appeared at guest physical 4 GiB: LAYOUT MISMATCH\n");
+        st.layout_bad++;
+    }
     printf("vfu: guest RAM regions checked against the layout: %lu ok, %lu MISMATCH\n", (unsigned long) st.layout_ok.load(),
            (unsigned long) st.layout_bad.load());
     printf("vfu (amy) Loom ingress counters (deltas):\n");

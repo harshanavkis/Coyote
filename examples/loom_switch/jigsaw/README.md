@@ -140,12 +140,16 @@ cp examples/loom_switch/jigsaw/scripts/gpu_vfio.sh ~/loom-experiments/gpu-guest-
 ssh steve.dos.cit.tum.de bash ~/loom-experiments/gpu-guest-src/gpu_vfio.sh bind 0000:15:00.0 2:16
 ssh steve.dos.cit.tum.de sudo GPU_BDF=0000:15:00.0 RAM_GB=48 bash ~/loom-experiments/gpu-guest-src/run_gpu_guest.sh all
 ssh steve.dos.cit.tum.de bash ~/loom-experiments/gpu-guest-src/gpu_vfio.sh restore 0000:15:00.0 2:18
+# through Loom: copy the image to amy once (sparse, ~27 GB; md5s for run_vm.sh), then run_vm.sh's GPU modes
+ssh amy.dos.cit.tum.de "bash -c 'mkdir -p /tmp/hvub-gpu-guest && ssh -n steve.dos.cit.tum.de \"tar -C /tmp -cSf - hvub-gpu-guest\" | tar -C /tmp -xSf - && cd /tmp/hvub-gpu-guest && md5sum root.img initrd.cpio.gz > root.img.md5'"
+LOOM_HOG="off (no hosthog for dev runs)" examples/loom_switch/jigsaw/scripts/run_vm.sh check   # hello | offline | serve | all; BDF = the device on rose
 ```
 `vm/gpu_guest/tools/`: the config mailbox and BAR0 mirror tests of DESIGN.md 11 (run as root on the GPU's host).
 
 2026-12-10 on steve: without a GPU it boots (initramfs -> root disk -> `/jig/init`) and imports torch 2.13.0+cu130 and
 vLLM 0.30.0; with the H200 passed through (`GPU_BDF=0000:15:00.0`, QEMU as root for `/dev/vfio`) every test passes,
-with BAR2 at 256 GiB and at 64 GiB (DESIGN.md 11).
+with BAR2 at 256 GiB and at 64 GiB (DESIGN.md 11). On amy through Loom, PTDMA standing in for the GPU: a 48 GiB guest
+boots and imports both, its RAM where Loom's layout puts it (DESIGN.md 12).
 
 ## Build (on clara)
 

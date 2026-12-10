@@ -291,3 +291,21 @@ extended 0x000b, `vm_proto.hpp` `vendor_range`; the H200: 0x9c-0xaf and 0x2a4-0x
 agent does it through vfio's config region and refuses any other offset. PTDMA (0x48-0x4f, 0x100-0x10f): the guest
 reads rose's bytes, 15 reads forwarded and counted at both ends, `dmatest` unchanged (2026-12-10 10:53); writes go the
 same way but only the GPU will issue them.
+
+## 12. The GPU guest through Loom, PTDMA standing in (amy, 2026-12-10)
+
+`run_vm.sh check | hello | offline | serve | all` boots the GPU guest (README, GPU guest) on amy with rose's device
+through Loom: run_gpu_guest.sh's machine (host-phys-bits), 48 GiB of RAM and 16 CPUs by default, the root disk from
+amy's `/tmp/hvub-gpu-guest` (copied from steve, md5 checked). With PTDMA as the device
+(`~/loom-experiments/jigsaw/20261210_113350_vm_check`) the guest boots from its root disk, finds no NVIDIA GPU,
+imports torch 2.13.0+cu130 and vLLM 0.30.0 and powers off, 40 s in all; loom_vfu checks 14 RAM regions against the
+layout, rose serves 10 forwarded config reads. A 48 GiB guest with the PTDMA initramfs passes `dmatest` (1,000
+copies of 1 MiB, 0 failed, 1,000 interrupts forwarded, no IOMMU faults; `20261210_114027_vm_dmatest`).
+
+The first run used run_gpu_guest.sh's 1 TiB 64-bit PCI hole, and the guest's RAM above 2 GiB sat at guest physical
+1 TiB instead of 4 GiB (`20261210_112752_vm_check`): on an AMD host QEMU 10.2 moves it past the HyperTransport hole
+(1012 GiB to 1 TiB) when RAM plus the 64-bit hole would reach that hole. rose maps no IOVA there, so a device's DMA
+into that RAM would have faulted; loom_vfu had reported the region as "not RAM". Now `run_vm.sh` gives the GPU guest
+a 256 GiB hole (`HOLE64`; every BAR amy's 128 GiB uwin can carry fits), and loom_vfu recognizes guest RAM by the
+file behind a region (`/proc/self/maps`): RAM at an address the layout does not plan, or RAM above 2 GiB never seen
+at 4 GiB, counts as a MISMATCH and fails the run (`HOLE64=1T`: 2 MISMATCH, `20261210_113259_vm_check`).

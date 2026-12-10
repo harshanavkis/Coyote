@@ -5,14 +5,24 @@
 #   amy:  loom_vfu                   (vfio-user server: config space, BAR2 = Loom window, guest RAM export, irqfds)
 #         qemu-system-x86_64 -device vfio-user-pci,socket=...
 #   run_vm.sh [mode]     mode = lspci | regs | dmatest (the guest's test, see mk_initrd.sh); default regs
+#                        GPU guest (vm/mk_gpu_guest.sh, README): mode = check | hello | offline | serve | all (its jig=)
 #   env: IMG (card image), SETUP=1 (set the cards up even if Loom's driver is loaded), RAM_MB (guest RAM; above 2048 the
 #        rest sits at guest physical 4 GiB up, vm_proto.hpp), DT_ITERS, DT_SIZE, DT_THREADS, DEV_EXTRA (rose agent, e.g. --ord-quiet 64),
 #        VMD (the guest initramfs's dir, default jigsaw/vm/out; vm/out/fix = patched ptdma, vm/mk_ptdma_fix.sh)
+#        GPU guest: GIMG (its root.img + initrd.cpio.gz on amy, default /tmp/hvub-gpu-guest, copied from the host that
+#        built it, README), RAM_MB (default 49152), CPUS (16), JIG_MEM (vLLM gpu_memory_utilization), VMT (QEMU's time
+#        limit in s, 3600), HOLE64 (the 64-bit PCI hole, 256G); run_gpu_guest.sh's machine (host-phys-bits) except
+#        the hole: not 1T, as on an AMD host QEMU then moves the RAM above 4 GiB to 1 TiB (past the HyperTransport
+#        hole at 1012 GiB), where Loom's layout has none (vm_proto.hpp; run 20261210_112752_vm_check); 256 GiB
+#        holds every BAR amy's 128 GiB uwin can carry
 set -u
 MODE=${1:-regs}
+case $MODE in check|hello|offline|serve|all) GPU=1 ;; *) GPU=0 ;; esac
 C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/jigsaw; SW=$J/sw/build; VMD=$(realpath ${VMD:-$J/vm/out})
 IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-w38/hw/bitstreams/cyt_top.bit}   # the standard image (c3 until 2026-12-09, f6m until 2026-12-05)
-ROSE_IP=131.159.102.21; BDF=${BDF:-0000:e9:00.2}; PORT=${PORT:-22400}; RAM_MB=${RAM_MB:-120}
+ROSE_IP=131.159.102.21; BDF=${BDF:-0000:e9:00.2}; PORT=${PORT:-22400}
+GIMG=${GIMG:-/tmp/hvub-gpu-guest}
+if [ $GPU = 1 ]; then RAM_MB=${RAM_MB:-49152}; CPUS=${CPUS:-16}; VMT=${VMT:-3600}; else RAM_MB=${RAM_MB:-120}; CPUS=${CPUS:-2}; VMT=${VMT:-900}; fi
 KERNEL=/nix/store/9a4c50ars2xirjdncnk198za96zf0wbh-linux-6.18.63/bzImage
 JSONC=/nix/store/nj21c2s3hvxnbdz9855vfbd4q9dhz8ld-json-c-0.18/lib/libjson-c.so.5
 OUT=/home/harshanavkis/loom-experiments/jigsaw/$(date -u +%Y%m%d_%H%M%S)_vm_$MODE; mkdir -p $OUT
@@ -47,6 +57,10 @@ done
 md5sum $SW/remote_ptdma $SW/loom_vfu $SW/coyote/libcoyote.so $VMD/initrd.cpio.gz $IMG | tee $OUT/binaries.md5
 (cd $C && git log -1 --format='HEAD %h %s') | tee $OUT/provenance.txt
 on amy "ls $KERNEL > /dev/null && mount | grep -q ' /dev/hugepages type hugetlbfs' && echo amy: kernel + hugetlbfs ok" || { echo "VM FAILED: amy kernel/hugetlbfs"; exit 1; }
+if [ $GPU = 1 ]; then   # the image's md5s were taken when it was copied (root.img.md5); a 47 GB md5 per run is too slow
+    on amy "ls -ls $GIMG/root.img $GIMG/initrd.cpio.gz && cat $GIMG/root.img.md5" | tee $OUT/gpu_guest.txt
+    grep -q initrd.cpio.gz $OUT/gpu_guest.txt || { echo "VM FAILED: no GPU guest image in amy:$GIMG (README, GPU guest)"; exit 1; }
+fi
 
 if [ "${SETUP:-0}" = 1 ] || ! on amy "lsmod | grep -q '^loom_coyote'" || ! on rose "lsmod | grep -q '^loom_coyote'"; then
     echo "== $(date -u +%T) cards: $IMG on amy + rose"
@@ -65,23 +79,34 @@ grep -qx vfio-pci $OUT/rose_vfio.txt || { echo "VM FAILED: vfio-pci bind"; exit 
 for h in amy rose; do on $h "sudo dmesg | tail -1" > $OUT/dmesg_mark_$h.txt; done
 
 echo "== $(date -u +%T) rose agent, amy server, QEMU (guest mode $MODE)"
-T=1300 on rose "cd $SW && sudo timeout 1200 ./remote_ptdma --dev --vm --pci $BDF --port $PORT --ra on ${DEV_EXTRA:-}" > $OUT/rose.log 2>&1 & RP=$!
+AT=$((VMT + 300))   # the agents outlive QEMU
+T=$((AT + 100)) on rose "cd $SW && sudo timeout $AT ./remote_ptdma --dev --vm --pci $BDF --port $PORT --ra on ${DEV_EXTRA:-}" > $OUT/rose.log 2>&1 & RP=$!
 sleep 3
-T=1300 on amy "cd $SW && sudo LD_LIBRARY_PATH=$SW/vmlib timeout 1200 ./loom_vfu --rose $ROSE_IP --port $PORT --sock /tmp/loom_vfu.sock --ram-mb $RAM_MB" > $OUT/amy_vfu.log 2>&1 & AP=$!
-for i in $(seq 1 120); do grep -q 'vfu: listening' $OUT/amy_vfu.log && break; grep -q FAIL $OUT/amy_vfu.log && break; sleep 1; done
+T=$((AT + 100)) on amy "cd $SW && sudo LD_LIBRARY_PATH=$SW/vmlib timeout $AT ./loom_vfu --rose $ROSE_IP --port $PORT --sock /tmp/loom_vfu.sock --ram-mb $RAM_MB" > $OUT/amy_vfu.log 2>&1 & AP=$!
+for i in $(seq 1 300); do   # until loom_vfu listens, fails, or either side has exited (a port still held: bind fails)
+    grep -q 'vfu: listening' $OUT/amy_vfu.log && break; grep -q FAIL $OUT/amy_vfu.log && break
+    { kill -0 $AP && kill -0 $RP; } 2> /dev/null || break; sleep 1; done
 grep -q 'vfu: listening' $OUT/amy_vfu.log || { echo "VM FAILED: loom_vfu"; cat $OUT/amy_vfu.log $OUT/rose.log; exit 1; }
+if [ $GPU = 1 ]; then   # the GPU guest: run_gpu_guest.sh's machine, the guest's RAM and device through Loom as above
+    CPU="host,host-phys-bits=on"; EXTRA="-global q35-pcihost.pci-hole64-size=${HOLE64:-256G} -drive file=$GIMG/root.img,if=virtio,format=raw,snapshot=on"
+    INITRD=$GIMG/initrd.cpio.gz; APPEND="console=ttyS0 panic=-1 jig=$MODE${JIG_MEM:+ jig_mem=$JIG_MEM}"
+else
+    CPU=host; EXTRA=""; INITRD=$VMD/initrd.cpio.gz
+    APPEND="console=ttyS0 panic=-1 jig=$MODE dt_iters=${DT_ITERS:-1000} dt_size=${DT_SIZE:-16384} dt_threads=${DT_THREADS:-1}"
+fi
 cat > $OUT/qemu.sh <<EOF
-exec timeout 900 qemu-system-x86_64 -name loomvm -nodefaults -display none -no-reboot \\
-  -machine q35,accel=kvm,memory-backend=mem,max-ram-below-4g=2G -cpu host -smp 2 -m ${RAM_MB}M \\
+exec timeout $VMT qemu-system-x86_64 -name loomvm -nodefaults -display none -no-reboot \\
+  -machine q35,accel=kvm,memory-backend=mem,max-ram-below-4g=2G -cpu $CPU -smp $CPUS -m ${RAM_MB}M \\
   -object memory-backend-file,id=mem,size=${RAM_MB}M,mem-path=/dev/hugepages/loom_vm_ram,share=on \\
   -device '{"driver":"vfio-user-pci","rombar":0,"socket":{"type":"unix","path":"/tmp/loom_vfu.sock"}}' \\
-  -kernel $KERNEL -initrd $VMD/initrd.cpio.gz -serial stdio \\
-  -append "console=ttyS0 panic=-1 jig=$MODE dt_iters=${DT_ITERS:-1000} dt_size=${DT_SIZE:-16384} dt_threads=${DT_THREADS:-1}"
+  -kernel $KERNEL -initrd $INITRD $EXTRA -serial stdio \\
+  -append "$APPEND"
 EOF
-T=1000 on amy "sudo bash $OUT/qemu.sh" > $OUT/guest.log 2>&1; QRC=$?
+T=$((VMT + 100)) on amy "sudo bash $OUT/qemu.sh" > $OUT/guest.log 2>&1; QRC=$?
 wait $AP; wait $RP
-echo "-- guest (QEMU rc $QRC):"; grep -v '^\s*$' $OUT/guest.log | grep -E 'guest:|dmatest|ptdma|pt_|error|Error|BUG|vfio|Kernel panic' | head -60
+echo "-- guest (QEMU rc $QRC):"; grep -v '^\s*$' $OUT/guest.log | grep -E 'guest:|dmatest|ptdma|pt_|error|Error|BUG|vfio|Kernel panic|NVRM|Xid' | head -80
 echo "-- amy loom_vfu:"; cat $OUT/amy_vfu.log
+grep -qE '[1-9][0-9]* MISMATCH' $OUT/amy_vfu.log && echo "VM FAILED: the guest's RAM is not where Loom's layout puts it (amy_vfu.log)"
 echo "-- rose agent:"; cat $OUT/rose.log
 for h in amy rose; do
     echo "-- dmesg $h since the start:"
