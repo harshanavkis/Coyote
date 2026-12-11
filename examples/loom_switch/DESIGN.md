@@ -1117,3 +1117,5 @@ limit, the round trip in front of every 32 reads is.
   (`20261211_065208`, `_065311`, `_065340_vm_dmatest`): 0 failed each, 597, 590 and 634 MB/s (one run with 2 MiB
   pages on w38: 676 MB/s, `20261210_114027_vm_dmatest`; the 1 GiB guest's 1 MiB dmatest in test_image ran 894 MB/s
   here and 595 on w38arb, so single runs vary more than these differ). 0 page faults on amy and rose in all of it.
+- loom-switch-w38arb1g is the standard U280 image since 2026-12-11 (owner; `~/loom-experiments/images.sh`, the
+  default IMG of the jigsaw scripts and of scripts/fpga/test_build.sh; w38 before).

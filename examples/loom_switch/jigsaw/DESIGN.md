@@ -296,7 +296,8 @@ same way but only the GPU will issue them.
 
 `run_vm.sh check | hello | offline | serve | all` boots the GPU guest (README, GPU guest) on amy with rose's device
 through Loom: run_gpu_guest.sh's machine (host-phys-bits), 48 GiB of RAM and 16 CPUs by default, the root disk from
-amy's `/tmp/hvub-gpu-guest` (copied from steve, md5 checked). With PTDMA as the device
+amy's `/scratch/harshanavkis/hvub-gpu-guest` (until 2026-12-11 `/tmp/hvub-gpu-guest`, which amy's reboot emptied;
+copied from the master copy on clara's `/scratch/harshanavkis/hvub-gpu-guest` when missing, md5 checked). With PTDMA as the device
 (`~/loom-experiments/jigsaw/20261210_113350_vm_check`) the guest boots from its root disk, finds no NVIDIA GPU,
 imports torch 2.13.0+cu130 and vLLM 0.30.0 and powers off, 40 s in all; loom_vfu checks 14 RAM regions against the
 layout, rose serves 10 forwarded config reads. A 48 GiB guest with the PTDMA initramfs passes `dmatest` (1,000

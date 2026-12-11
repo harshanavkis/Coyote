@@ -9,8 +9,11 @@
 #   env: IMG (card image), SETUP=1 (set the cards up even if Loom's driver is loaded), RAM_MB (guest RAM; above 2048 the
 #        rest sits at guest physical 4 GiB up, vm_proto.hpp), DT_ITERS, DT_SIZE, DT_THREADS, DEV_EXTRA (rose agent, e.g. --ord-quiet 64),
 #        VMD (the guest initramfs's dir, default jigsaw/vm/out; vm/out/fix = patched ptdma, vm/mk_ptdma_fix.sh)
-#        GPU guest: GIMG (its root.img + initrd.cpio.gz on amy, default /tmp/hvub-gpu-guest, copied from the host that
-#        built it, README), RAM_MB (default 49152), CPUS (16), JIG_MEM (vLLM gpu_memory_utilization), VMT (QEMU's time
+#        GPU guest: GSRC (the image's master copy on clara: root.img, initrd.cpio.gz, root.img.md5; default
+#        /scratch/harshanavkis/hvub-gpu-guest, copied once from the host that built it, README), GIMG (its copy on amy,
+#        default /scratch/harshanavkis/hvub-gpu-guest, as amy's /tmp is cleaned at boot; copied from GSRC and md5-checked
+#        when amy has none or its md5s differ from GSRC's, ~27 GB sparse),
+#        RAM_MB (default 49152), CPUS (16), JIG_MEM (vLLM gpu_memory_utilization), VMT (QEMU's time
 #        limit in s, 3600), HOLE64 (the 64-bit PCI hole, 256G); run_gpu_guest.sh's machine (host-phys-bits) except
 #        the hole: not 1T, as on an AMD host QEMU then moves the RAM above 4 GiB to 1 TiB (past the HyperTransport
 #        hole at 1012 GiB), where Loom's layout has none (vm_proto.hpp; run 20261210_112752_vm_check); 256 GiB
@@ -19,9 +22,9 @@ set -u
 MODE=${1:-regs}
 case $MODE in check|hello|offline|serve|all) GPU=1 ;; *) GPU=0 ;; esac
 C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/jigsaw; SW=$J/sw/build; VMD=$(realpath ${VMD:-$J/vm/out})
-IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-w38/hw/bitstreams/cyt_top.bit}   # the standard image (c3 until 2026-12-09, f6m until 2026-12-05)
+IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-w38arb1g/hw/bitstreams/cyt_top.bit}   # the standard image (md5 10e22e59, 8eddad02, 1 GiB pages; w38 until 2026-12-11, c3 until 2026-12-09, f6m until 2026-12-05)
 ROSE_IP=131.159.102.21; BDF=${BDF:-0000:e9:00.2}; PORT=${PORT:-22400}
-GIMG=${GIMG:-/tmp/hvub-gpu-guest}
+GIMG=${GIMG:-/scratch/harshanavkis/hvub-gpu-guest}; GSRC=${GSRC:-/scratch/harshanavkis/hvub-gpu-guest}
 if [ $GPU = 1 ]; then RAM_MB=${RAM_MB:-49152}; CPUS=${CPUS:-16}; VMT=${VMT:-3600}; else RAM_MB=${RAM_MB:-120}; CPUS=${CPUS:-2}; VMT=${VMT:-900}; fi
 KERNEL=/nix/store/9a4c50ars2xirjdncnk198za96zf0wbh-linux-6.18.63/bzImage
 JSONC=/nix/store/nj21c2s3hvxnbdz9855vfbd4q9dhz8ld-json-c-0.18/lib/libjson-c.so.5
@@ -58,6 +61,17 @@ md5sum $SW/remote_ptdma $SW/loom_vfu $SW/coyote/libcoyote.so $VMD/initrd.cpio.gz
 (cd $C && git log -1 --format='HEAD %h %s') | tee $OUT/provenance.txt
 on amy "ls $KERNEL > /dev/null && mount | grep -q ' /dev/hugepages type hugetlbfs' && echo amy: kernel + hugetlbfs ok" || { echo "VM FAILED: amy kernel/hugetlbfs"; exit 1; }
 if [ $GPU = 1 ]; then   # the image's md5s were taken when it was copied (root.img.md5); a 47 GB md5 per run is too slow
+    [ -s $GSRC/root.img.md5 ] || { echo "VM FAILED: no GPU guest master copy at clara:$GSRC (README, GPU guest)"; exit 1; }
+    if ! on amy "cat $GIMG/root.img.md5 2>/dev/null" | cmp -s - $GSRC/root.img.md5; then
+        case $GIMG in /scratch/?*/?*|/tmp/?*) ;; *) echo "VM FAILED: GIMG $GIMG not under /scratch/<user>/ or /tmp/"; exit 1 ;; esac
+        echo "== $(date -u +%T) GPU guest image: clara:$GSRC -> amy:$GIMG (amy has none or another; sparse, ~27 GB)"
+        P=$GIMG.part
+        on amy "rm -rf $P && mkdir -p $P" \
+            && tar -C $GSRC -cSf - root.img initrd.cpio.gz | timeout 3600 ssh -o ConnectTimeout=15 amy.dos.cit.tum.de "tar -C $P -xSf -" \
+            && T=900 on amy "cd $P && md5sum root.img initrd.cpio.gz > root.img.md5" \
+            && on amy "cat $P/root.img.md5" | cmp -s - $GSRC/root.img.md5 \
+            && on amy "rm -rf $GIMG && mv $P $GIMG" || { echo "VM FAILED: GPU guest image copy to amy:$GIMG"; exit 1; }
+    fi
     on amy "ls -ls $GIMG/root.img $GIMG/initrd.cpio.gz && cat $GIMG/root.img.md5" | tee $OUT/gpu_guest.txt
     grep -q initrd.cpio.gz $OUT/gpu_guest.txt || { echo "VM FAILED: no GPU guest image in amy:$GIMG (README, GPU guest)"; exit 1; }
 fi
@@ -67,6 +81,9 @@ if [ "${SETUP:-0}" = 1 ] || ! on amy "lsmod | grep -q '^loom_coyote'" || ! on ro
     $C/scripts/fpga/setup_loom_hosts.sh $IMG none amy rose > $OUT/setup.log 2>&1
     grep -E '^SETUP|FAILED' $OUT/setup.log
     [ "$(grep -c '^SETUP OK' $OUT/setup.log)" = 2 ] || { echo "VM FAILED: setup"; exit 1; }
+else   # the cards are up already: binaries.md5's IMG is only the default, so record what the last setup loaded
+    L=$(ls -td $HOME/.cache/loom-setup/*/ 2>/dev/null | head -1)
+    echo "cards: up already; last setup (${L:-none}): $(grep -h '^== \(amy\|rose\) .*: U280 ' ${L:-/dev/null}*.log 2>/dev/null | sed 's/^== //' | tr '\n' ';')" | tee -a $OUT/provenance.txt
 fi
 # The shell's huge page (DESIGN.md 32: 2 MiB, or 1 GiB on a 1 GiB-page image): the guest's RAM file goes on the
 # hugetlbfs of that size (the driver refuses others), in whole pages (RAM_MB rounded up)

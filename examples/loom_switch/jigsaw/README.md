@@ -140,9 +140,10 @@ cp examples/loom_switch/jigsaw/scripts/gpu_vfio.sh ~/loom-experiments/gpu-guest-
 ssh steve.dos.cit.tum.de bash ~/loom-experiments/gpu-guest-src/gpu_vfio.sh bind 0000:15:00.0 2:16
 ssh steve.dos.cit.tum.de sudo GPU_BDF=0000:15:00.0 RAM_GB=48 bash ~/loom-experiments/gpu-guest-src/run_gpu_guest.sh all
 ssh steve.dos.cit.tum.de bash ~/loom-experiments/gpu-guest-src/gpu_vfio.sh restore 0000:15:00.0 2:18
-# through Loom: copy the image to amy (sparse, ~27 GB; md5s for run_vm.sh; again after amy reboots: its /tmp
-# is cleaned at boot), then run_vm.sh's GPU modes
-ssh amy.dos.cit.tum.de "bash -c 'mkdir -p /tmp/hvub-gpu-guest && ssh -n steve.dos.cit.tum.de \"tar -C /tmp -cSf - hvub-gpu-guest\" | tar -C /tmp -xSf - && cd /tmp/hvub-gpu-guest && md5sum root.img initrd.cpio.gz > root.img.md5'"
+# through Loom: copy the new image once to its master copy on clara (sparse, ~27 GB; md5s for run_vm.sh); run_vm.sh's
+# GPU modes copy it on to amy's /scratch/harshanavkis/hvub-gpu-guest when amy has none or another (amy's /tmp is
+# cleaned at boot)
+ssh -n steve.dos.cit.tum.de "tar -C /tmp -cSf - hvub-gpu-guest" | tar -C /scratch/harshanavkis -xSf - && (cd /scratch/harshanavkis/hvub-gpu-guest && md5sum root.img initrd.cpio.gz > root.img.md5)
 LOOM_HOG="off (no hosthog for dev runs)" examples/loom_switch/jigsaw/scripts/run_vm.sh check   # hello | offline | serve | all; BDF = the device on rose
 ```
 `vm/gpu_guest/tools/`: the config mailbox and BAR0 mirror tests of DESIGN.md 11 (run as root on the GPU's host).
