@@ -1103,4 +1103,17 @@ limit, the round trip in front of every 32 reads is.
   MAP_HUGETLB ones) are not the switch's and keep 2 MiB pages.
 - Trade-off: BARs under 1 GiB (the H200's BAR0 16 MiB and BAR4 32 MiB; PTDMA's) take 4 KiB entries in the small TLB
   (4,096 entries, 16 MiB); only the pages in use need entries.
-- Status: images building (dec10_arb: section 31's fix with 2 MiB pages; dec10_arb1g: the same with 1 GiB pages).
+- Hardware (image loom-switch-w38arb1g: Coyote 8eddad02 with TLBL_BITS 30, shell only on the w38 static, md5
+  10e22e59, post-route WNS -1.671 ns (w38arb -1.157), WHS 0). setup_loom_hosts.sh gave amy and rose 192 x 1 GiB pages
+  and /dev/hugepages1G. test_image (`test_image/20261210_2303_loom-switch-w38arb1g`, against w38arb 20261210_2049):
+  0 failure lines; regress PASS, no metric to CHECK; PTDMA, order, irq and VM steps pass (the VMs' RAM in
+  /dev/hugepages1G; the 4 GiB guest with 8 threads 8,000 copies, 0 failed); no tool's mapping refused (dmesg).
+  Step H at 64 GiB (`jigsaw/20261210_231554_steph_64G`): LOOM BIGWIN PASS, every load, store and the bulk right at
+  both window positions; rose: loom_rx forwarded 466,729 writes and the MMU took 466,729; 0 page faults (42 with
+  2 MiB pages, `20261210_205845_steph_64G`); cycles a write waited at the MMU's input (word 123) 339 (57,840). Word
+  126 counts every MMU interrupt: its 2 here (44 with 2 MiB pages) are the invalidations of the unmap at the end.
+  GPU guest of 48 GiB through Loom with PTDMA (jigsaw/DESIGN.md 12): `jigsaw/20261211_065115_vm_check` 14 RAM
+  regions ok, 0 MISMATCH, torch and vLLM import; dmatest (1,000 copies of 1 MiB) three times
+  (`20261211_065208`, `_065311`, `_065340_vm_dmatest`): 0 failed each, 597, 590 and 634 MB/s (one run with 2 MiB
+  pages on w38: 676 MB/s, `20261210_114027_vm_dmatest`; the 1 GiB guest's 1 MiB dmatest in test_image ran 894 MB/s
+  here and 595 on w38arb, so single runs vary more than these differ). 0 page faults on amy and rose in all of it.
