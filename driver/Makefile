@@ -55,7 +55,7 @@ coyote_driver-objs += src/vfpga/vfpga_uisr.o
 # Location of the Linux kernel header files, we will be building within the context of the kernel's Makefile (the flag -C sets the context)
 # This gives us access to all the Linux kernel functionality, typically implemented in <linux/*.h> and <asm/*.h>
 #KERNELDIR ?= /nix/store/83wasx6wh3idjgkdjmk7b1w2w1v620gb-linux-6.9-dev/lib/modules/6.9.0-rc7/build
-KERNELDIR ?= /home/harshanavkis/doctor-cluster-config/result-dev/lib/modules/$(shell uname -r)/build
+KERNELDIR ?= /lib/modules/$(shell uname -r)/build
 
 BUILD_DIR := $(shell pwd)/build
 ccflags-y += -std=gnu11 -Wno-declaration-after-statement -I$(src)/include -I$(src)/include/reconfig -I$(src)/include/vfpga -I$(src)/include/platform
