@@ -100,8 +100,8 @@ extern bool en_hmm;
  */
 
 // Driver constants
-#define COYOTE_DRIVER_NAME "coyote_driver"
-#define DEV_FPGA_NAME "coyote_fpga"
+#define COYOTE_DRIVER_NAME "jigsaw_coyote"
+#define DEV_FPGA_NAME "jigsaw_fpga"
 
 // Debug prints
 #define COYOTE_DEBUG 1

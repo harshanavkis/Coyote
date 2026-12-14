@@ -23,34 +23,36 @@
 TARGET_PLATFORM ?= ultrascale_plus
 
 # Target output name
-obj-m := coyote_driver.o
+# Jigsaw names its driver jigsaw_coyote (module, PCI driver, /dev and sysfs names; coyote_defs.h):
+# another user's stock coyote_driver on the same host (e.g. for a second FPGA) never collides with ours.
+obj-m := jigsaw_coyote.o
 
 # Pre-requisites that need to be compiled for the Coyote driver
-coyote_driver-objs := src/coyote_driver.o 
-coyote_driver-objs += src/coyote_setup.o 
-coyote_driver-objs += src/coyote_sysfs.o 
+jigsaw_coyote-objs := src/coyote_driver.o 
+jigsaw_coyote-objs += src/coyote_setup.o 
+jigsaw_coyote-objs += src/coyote_sysfs.o 
 
 ifeq ($(TARGET_PLATFORM), versal)
-coyote_driver-objs += src/platform/pci_qdma.o
+jigsaw_coyote-objs += src/platform/pci_qdma.o
 ccflags-y += -DPLATFORM_VERSAL
 else ifeq ($(TARGET_PLATFORM), ultrascale_plus)
-coyote_driver-objs += src/platform/pci_xdma.o
+jigsaw_coyote-objs += src/platform/pci_xdma.o
 ccflags-y += -DPLATFORM_ULTRASCALE_PLUS
 else
 $(error "Unsupported TARGET_PLATFORM specified. Supported options are: ultrascale_plus, versal")
 endif
-coyote_driver-objs += src/platform/pci_util.o
+jigsaw_coyote-objs += src/platform/pci_util.o
 
-coyote_driver-objs += src/reconfig/reconfig_hw.o 
-coyote_driver-objs += src/reconfig/reconfig_isr.o
-coyote_driver-objs += src/reconfig/reconfig_mem.o
-coyote_driver-objs += src/reconfig/reconfig_ops.o
+jigsaw_coyote-objs += src/reconfig/reconfig_hw.o 
+jigsaw_coyote-objs += src/reconfig/reconfig_isr.o
+jigsaw_coyote-objs += src/reconfig/reconfig_mem.o
+jigsaw_coyote-objs += src/reconfig/reconfig_ops.o
 
-coyote_driver-objs += src/vfpga/vfpga_gup.o 
-coyote_driver-objs += src/vfpga/vfpga_hw.o 
-coyote_driver-objs += src/vfpga/vfpga_isr.o 
-coyote_driver-objs += src/vfpga/vfpga_ops.o 
-coyote_driver-objs += src/vfpga/vfpga_uisr.o 
+jigsaw_coyote-objs += src/vfpga/vfpga_gup.o 
+jigsaw_coyote-objs += src/vfpga/vfpga_hw.o 
+jigsaw_coyote-objs += src/vfpga/vfpga_isr.o 
+jigsaw_coyote-objs += src/vfpga/vfpga_ops.o 
+jigsaw_coyote-objs += src/vfpga/vfpga_uisr.o 
 
 # Location of the Linux kernel header files, we will be building within the context of the kernel's Makefile (the flag -C sets the context)
 # This gives us access to all the Linux kernel functionality, typically implemented in <linux/*.h> and <asm/*.h>
