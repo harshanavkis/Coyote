@@ -135,6 +135,10 @@ if [ "${1:-}" = --here ]; then
         echo "   U280: unbinding it from $(basename "$(readlink -f $D/driver)")"
         echo $U280_BDF | sudo tee $D/driver/unbind >/dev/null
     fi
+    # 2026-12-15: after a host boot with an image of a small BAR4 on the card, the BIOS leaves its port too small a window for
+    # this image's BAR4 ("can't assign; no space"); the driver then reads garbage and dies in a BUG_ON, insmod hung for good
+    read -r _ B4E _ < <(sed -n 5p $D/resource)
+    [ $((B4E)) -gt 0 ] || fail "the U280's BAR4 got no address (its port's window is too small since the last boot): warm-reboot $H (the image stays programmed) and run this again"
     # the soft-QDMA static (STATIC_DMA=qdma) is device 913f and needs the driver built with DMA=qdma
     KOF=loom_coyote.ko
     [ "$(cat $D/device)" = 0x913f ] && KOF=loom_coyote_qdma.ko   # QDMA image: make TARGET_PLATFORM=ultrascale_plus DMA=qdma
