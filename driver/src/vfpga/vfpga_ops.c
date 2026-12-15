@@ -707,7 +707,9 @@ int vfpga_dev_mmap(struct file *file, struct vm_area_struct *vma) {
             "fpga dev. %d, memory mapping user data window at %llx + %llx, size %lx\n",
             device->id, device->uwin_phys_addr, off, len
         );
-        vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+        // from the VMA's own protection, not the noncached one set above: on older kernels (6.8, not 6.18)
+        // pgprot_writecombine ORs the cache mode in, and UC- | WC is UC (every 8 B store its own PCIe write)
+        vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
         int ret_val = remap_pfn_range(
             vma,
             vma->vm_start,
