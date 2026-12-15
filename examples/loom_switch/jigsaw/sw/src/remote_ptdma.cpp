@@ -906,12 +906,11 @@ int run_irq(const std::string &bdf, uint64_t ib, int iters) {
 // ============================================================================ rose: --dev --vm (the device of a VM on amy)
 // Control path only (vm_proto.hpp has the address plan): the guest's stock driver does the rest through Loom. PTDMA
 // is not initialised here; the guest's driver does it. The real MSI-X entries point at amy's interrupt line.
-bool config_snapshot(const std::string &bdf, uint8_t *cfg) {
-    const int fd = ::open(("/sys/bus/pci/devices/" + bdf + "/config").c_str(), O_RDONLY);
-    if (fd < 0) return false;
+// The snapshot is vfio's view (what QEMU's own vfio-pci shows a guest): sysfs gives a user without root 64 B only.
+bool config_snapshot(const Vfio &v, uint8_t *cfg) {
     memset(cfg, 0, 4096);
-    const ssize_t n = pread(fd, cfg, 4096, 0);
-    ::close(fd);
+    ssize_t n = 0;
+    for (ssize_t k; n < 4096 && (k = pread(v.dev, cfg + n, size_t(4096 - n), off_t(v.cfg_off) + n)) > 0;) n += k;
     if (n < 256) return false;
     cfg[4] &= uint8_t(~0x07);                             // command: memory, I/O, bus master off (the guest's firmware sets them)
     for (int b = 0; b < 6; b++) {                         // BAR addresses cleared, type bits kept (QEMU places the BARs)
@@ -938,7 +937,7 @@ int run_dev_vm(const std::string &bdf, uint16_t port, bool ra_off) {
     Vfio v;
     if (!v.open(bdf, false)) { v.close_all(); return 1; }
     static vm::DevHello mine{};
-    if (!config_snapshot(bdf, mine.cfg)) { printf("FAIL: config space of %s\n", bdf.c_str()); v.close_all(); return 1; }
+    if (!config_snapshot(v, mine.cfg)) { printf("FAIL: config space of %s\n", bdf.c_str()); v.close_all(); return 1; }
     int tbir = -1; uint32_t toff = 0;
     if (!msix_table(mine.cfg, tbir, toff)) { printf("FAIL: %s has no MSI-X capability\n", bdf.c_str()); v.close_all(); return 1; }
     vfio_irq_info ii{}; ii.argsz = sizeof(ii); ii.index = VFIO_PCI_MSIX_IRQ_INDEX;

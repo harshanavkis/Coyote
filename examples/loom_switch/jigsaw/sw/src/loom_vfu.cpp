@@ -23,6 +23,7 @@
 #include <cpuid.h>
 #include <linux/pci_regs.h>
 #include <fcntl.h>
+#include <linux/memfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -209,10 +210,11 @@ __attribute__((target("mwaitx"))) void waiter(vfu_ctx_t *ctx, volatile uint32_t 
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    // the guest's RAM file: on the hugetlbfs of the shell's huge page (DESIGN.md 32: 2 MiB, or 1 GiB on a 1 GiB-page
-    // image), whole pages of it
+    // the guest's RAM, in whole pages of the shell's huge page (DESIGN.md 32: 2 MiB, or 1 GiB on a 1 GiB-page image):
+    // a memfd of that page size (no mount needed; QEMU opens it as /proc/<our pid>/fd/<n>, printed below), or a file
+    // on a hugetlbfs of that page size (--ram-file)
     const uint64_t page = loom_switch::huge_page_bytes();
-    std::string rose, sock = "/tmp/loom_vfu.sock", ram_file = loom_switch::huge_dir(page) + "/loom_vm_ram";
+    std::string rose, sock = "/tmp/loom_vfu.sock", ram_file = "memfd";
     uint16_t port = 22400;
     uint64_t ram_mb = 120;
     for (int i = 1; i < argc; i++) {
@@ -227,12 +229,13 @@ int main(int argc, char **argv) {
     }
     const uint64_t ram_len = ram_mb << 20, page_mb = page ? page >> 20 : 2;
     if (rose.empty() || !ram_mb || ram_mb % page_mb) {
-        printf("usage: %s --rose <ip> [--port P] [--sock PATH] [--ram-file PATH (hugetlbfs)] [--ram-mb N (a multiple of "
+        printf("usage: %s --rose <ip> [--port P] [--sock PATH] [--ram-file memfd | PATH (hugetlbfs)] [--ram-mb N (a multiple of "
                "the shell's huge page, %lu MiB; the guest must fit rose's uwin, vm_proto.hpp)]\n", argv[0],
                (unsigned long) page_mb);
         return 2;
     }
-    {   // the file system's page must be the shell's (the driver refuses others, vfpga_gup.c)
+    const bool memfd = ram_file == "memfd";
+    if (!memfd) {   // the file system's page must be the shell's (the driver refuses others, vfpga_gup.c)
         struct statfs sf{};
         const std::string dir = ram_file.substr(0, ram_file.find_last_of('/'));
         if (statfs(dir.c_str(), &sf) || uint64_t(sf.f_bsize) != (page ? page : (2ULL << 20))) {
@@ -250,12 +253,19 @@ int main(int argc, char **argv) {
     void *staging = t_qp.initRDMA(STAGING_SIZE, port, rose.c_str());
     if (!staging) { printf("FAIL: initRDMA\n"); return 1; }
 
-    // the guest's RAM: a hugetlbfs file QEMU maps too (share=on); export 1 = its low part, export 3 = the rest
-    unlink(ram_file.c_str());
-    const int rfd = ::open(ram_file.c_str(), O_CREAT | O_RDWR, 0600);
+    // the guest's RAM: huge pages QEMU maps too (share=on); export 1 = its low part, export 3 = the rest
+    int rfd = -1;
+    if (memfd) {
+        rfd = memfd_create("loom_vm_ram", MFD_HUGETLB | unsigned(__builtin_ctzll(page ? page : (2ULL << 20))) << MFD_HUGE_SHIFT);
+        ram_file = "/proc/" + std::to_string(getpid()) + "/fd/" + std::to_string(rfd);
+    } else {
+        unlink(ram_file.c_str());
+        rfd = ::open(ram_file.c_str(), O_CREAT | O_RDWR, 0600);
+    }
     if (rfd < 0 || ftruncate(rfd, off_t(ram_len))) { printf("FAIL: guest RAM file %s: %s\n", ram_file.c_str(), strerror(errno)); return 1; }
     void *ram = mmap(nullptr, ram_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, rfd, 0);
-    if (ram == MAP_FAILED) { printf("FAIL: mmap guest RAM: %s\n", strerror(errno)); return 1; }
+    if (ram == MAP_FAILED) { printf("FAIL: mmap guest RAM: %s (enough free huge pages of %lu MiB?)\n", strerror(errno), (unsigned long) page_mb); return 1; }
+    printf("vfu: guest RAM file %s\n", ram_file.c_str());
     struct stat rs{};
     if (fstat(rfd, &rs)) { printf("FAIL: fstat guest RAM file: %s\n", strerror(errno)); return 1; }
     st.ram_dev = rs.st_dev; st.ram_ino = rs.st_ino;
@@ -390,7 +400,7 @@ int main(int argc, char **argv) {
     t_data.userUnmap(ram);
     munmap(ram, ram_len);
     ::close(rfd);
-    unlink(ram_file.c_str());
+    if (!memfd) unlink(ram_file.c_str());
     t_qp.connSync(true);
     printf("LOOM VFU DONE\n");
     return 0;

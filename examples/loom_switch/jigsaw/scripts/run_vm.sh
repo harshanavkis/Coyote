@@ -18,8 +18,12 @@
 #        the hole: not 1T, as on an AMD host QEMU then moves the RAM above 4 GiB to 1 TiB (past the HyperTransport
 #        hole at 1012 GiB), where Loom's layout has none (vm_proto.hpp; run 20261210_112752_vm_check); 256 GiB
 #        holds every BAR amy's 128 GiB uwin can carry
+# Root (2026-12-15, for hosts without general sudo, e.g. ETH's HACC): every program runs as the user. sudo only for tee to
+# the device's driver_override, reset_method and driver/unbind and to drivers_probe, modprobe vfio-pci, dmesg, and setpci
+# (NO_SETPCI=1 leaves that out; needed only for a device whose 10-bit tags are on). The user needs rw on
+# /dev/vfio/<group> and /dev/kvm (group kvm) and free huge pages of the shell's size on amy.
 set -u
-MODE=${1:-regs}
+MODE=${1:-regs}; NO_SETPCI=${NO_SETPCI:-0}
 case $MODE in check|hello|offline|serve|all) GPU=1 ;; *) GPU=0 ;; esac
 C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/jigsaw; SW=$J/sw/build; VMD=$(realpath ${VMD:-$J/vm/out})
 IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-w38arb1g/hw/bitstreams/cyt_top.bit}   # the standard image (md5 10e22e59, 8eddad02, 1 GiB pages; w38 until 2026-12-11, c3 until 2026-12-09, f6m until 2026-12-05)
@@ -40,11 +44,11 @@ release_ptdma() {
     on rose "D=/sys/bus/pci/devices/$BDF; echo | sudo tee \$D/driver_override > /dev/null; \
              [ -e \$D/driver ] && [ \"\$(basename \$(readlink \$D/driver))\" = vfio-pci ] && echo $BDF | sudo tee \$D/driver/unbind > /dev/null; \
              $rs \
-             echo $BDF | sudo tee /sys/bus/pci/drivers_probe > /dev/null; echo default | sudo tee \$D/reset_method > /dev/null; echo \"rose $BDF -> \$(basename \$(readlink \$D/driver)), DevCtl2 \$(sudo setpci -s $BDF CAP_EXP+28.w)\""
+             echo $BDF | sudo tee /sys/bus/pci/drivers_probe > /dev/null; echo default | sudo tee \$D/reset_method > /dev/null; echo \"rose $BDF -> \$(basename \$(readlink \$D/driver)), DevCtl2 \$([ $NO_SETPCI = 1 ] && echo untouched || sudo setpci -s $BDF CAP_EXP+28.w)\""
 }
 cleanup() {
-    on amy "sudo pkill -x qemu-system-x86_64; sudo pkill -x loom_vfu" > /dev/null 2>&1
-    on rose "sudo pkill -x remote_ptdma" > /dev/null 2>&1
+    on amy "pkill -u \$(id -u) -f 'qemu-system-x86_64 -name loomvm'; pkill -u \$(id -u) -x loom_vfu" > /dev/null 2>&1
+    on rose "pkill -u \$(id -u) -x remote_ptdma" > /dev/null 2>&1
     release_ptdma
     hog_release
 }
@@ -59,7 +63,7 @@ for h in amy rose; do
 done
 md5sum $SW/remote_ptdma $SW/loom_vfu $SW/coyote/libcoyote.so $VMD/initrd.cpio.gz $IMG | tee $OUT/binaries.md5
 (cd $C && git log -1 --format='HEAD %h %s') | tee $OUT/provenance.txt
-on amy "ls $KERNEL > /dev/null && mount | grep -q ' /dev/hugepages type hugetlbfs' && echo amy: kernel + hugetlbfs ok" || { echo "VM FAILED: amy kernel/hugetlbfs"; exit 1; }
+on amy "ls $KERNEL > /dev/null && [ -w /dev/kvm ] && echo amy: kernel + /dev/kvm ok" || { echo "VM FAILED: amy kernel or /dev/kvm"; exit 1; }
 if [ $GPU = 1 ]; then   # the image's md5s were taken when it was copied (root.img.md5); a 47 GB md5 per run is too slow
     [ -s $GSRC/root.img.md5 ] || { echo "VM FAILED: no GPU guest master copy at clara:$GSRC (README, GPU guest)"; exit 1; }
     if ! on amy "cat $GIMG/root.img.md5 2>/dev/null" | cmp -s - $GSRC/root.img.md5; then
@@ -85,16 +89,17 @@ else   # the cards are up already: binaries.md5's IMG is only the default, so re
     L=$(ls -td $HOME/.cache/loom-setup/*/ 2>/dev/null | head -1)
     echo "cards: up already; last setup (${L:-none}): $(grep -h '^== \(amy\|rose\) .*: U280 ' ${L:-/dev/null}*.log 2>/dev/null | sed 's/^== //' | tr '\n' ';')" | tee -a $OUT/provenance.txt
 fi
-# The shell's huge page (DESIGN.md 32: 2 MiB, or 1 GiB on a 1 GiB-page image): the guest's RAM file goes on the
-# hugetlbfs of that size (the driver refuses others), in whole pages (RAM_MB rounded up)
-HP=$(on amy "sudo cat /sys/kernel/loom_sysfs_0/cyt_attr_cnfg" | sed -n 's/^tlb hugepage page size: *\([0-9]*\).*/\1/p')
-case "$HP" in 1073741824) HDIR=/dev/hugepages1G; PMB=1024 ;; *) HDIR=/dev/hugepages; PMB=2 ;; esac
+# The shell's huge page (DESIGN.md 32: 2 MiB, or 1 GiB on a 1 GiB-page image): the guest's RAM is a memfd of
+# that page size (loom_vfu; the driver refuses others), in whole pages (RAM_MB rounded up)
+HP=$(on amy "cat /sys/kernel/loom_sysfs_0/cyt_attr_cnfg" | sed -n 's/^tlb hugepage page size: *\([0-9]*\).*/\1/p')
+case "$HP" in 1073741824) PMB=1024 ;; *) PMB=2 ;; esac
 RAM_MB=$(( (RAM_MB + PMB - 1) / PMB * PMB ))
-on amy "mount | grep -q ' $HDIR type hugetlbfs'" || { echo "VM FAILED: no hugetlbfs at amy:$HDIR (the shell's huge page: ${HP:-?} B)"; exit 1; }
-echo "amy: the shell's huge page ${HP:-?} B: guest RAM $RAM_MB MiB in $HDIR" | tee -a $OUT/provenance.txt
+HFREE=$(on amy "cat /sys/kernel/mm/hugepages/hugepages-$((PMB * 1024))kB/free_hugepages")
+[ "${HFREE:-0}" -ge $((RAM_MB / PMB + 1)) ] || { echo "VM FAILED: amy has ${HFREE:-0} free huge pages of $PMB MiB, the guest needs $((RAM_MB / PMB)) + 1"; exit 1; }
+echo "amy: the shell's huge page ${HP:-?} B: guest RAM $RAM_MB MiB in a memfd of it" | tee -a $OUT/provenance.txt
 echo "== $(date -u +%T) rose: PTDMA $BDF -> vfio-pci"
 # 10-bit tags off (DevCtl2 bit 12): the U280 cannot complete them (DESIGN.md 8); restored by release_ptdma
-on rose "sudo setpci -s $BDF CAP_EXP+28.w 2>/dev/null" > $OUT/devctl2.txt
+[ $NO_SETPCI = 1 ] || on rose "sudo setpci -s $BDF CAP_EXP+28.w 2>/dev/null" > $OUT/devctl2.txt
 [ -s $OUT/devctl2.txt ] && on rose "sudo setpci -s $BDF CAP_EXP+28.w=0000:1000; echo rose $BDF DevCtl2 $(cat $OUT/devctl2.txt) -> \$(sudo setpci -s $BDF CAP_EXP+28.w)"
 on rose "sudo modprobe vfio-pci; D=/sys/bus/pci/devices/$BDF; echo | sudo tee \$D/reset_method > /dev/null; echo vfio-pci | sudo tee \$D/driver_override > /dev/null; \
          [ -e \$D/driver ] && echo $BDF | sudo tee \$D/driver/unbind > /dev/null; echo $BDF | sudo tee /sys/bus/pci/drivers_probe > /dev/null; \
@@ -104,13 +109,14 @@ for h in amy rose; do on $h "sudo dmesg | tail -1" > $OUT/dmesg_mark_$h.txt; don
 
 echo "== $(date -u +%T) rose agent, amy server, QEMU (guest mode $MODE)"
 AT=$((VMT + 300))   # the agents outlive QEMU
-T=$((AT + 100)) on rose "cd $SW && sudo timeout $AT ./remote_ptdma --dev --vm --pci $BDF --port $PORT --ra on ${DEV_EXTRA:-}" > $OUT/rose.log 2>&1 & RP=$!
+T=$((AT + 100)) on rose "cd $SW && timeout $AT ./remote_ptdma --dev --vm --pci $BDF --port $PORT --ra on ${DEV_EXTRA:-}" > $OUT/rose.log 2>&1 & RP=$!
 sleep 3
-T=$((AT + 100)) on amy "cd $SW && sudo LD_LIBRARY_PATH=$SW/vmlib timeout $AT ./loom_vfu --rose $ROSE_IP --port $PORT --sock /tmp/loom_vfu.sock --ram-file $HDIR/loom_vm_ram --ram-mb $RAM_MB" > $OUT/amy_vfu.log 2>&1 & AP=$!
+T=$((AT + 100)) on amy "cd $SW && LD_LIBRARY_PATH=$SW/vmlib timeout $AT ./loom_vfu --rose $ROSE_IP --port $PORT --sock /tmp/loom_vfu.sock --ram-mb $RAM_MB" > $OUT/amy_vfu.log 2>&1 & AP=$!
 for i in $(seq 1 300); do   # until loom_vfu listens, fails, or either side has exited (a port still held: bind fails)
     grep -q 'vfu: listening' $OUT/amy_vfu.log && break; grep -q FAIL $OUT/amy_vfu.log && break
     { kill -0 $AP && kill -0 $RP; } 2> /dev/null || break; sleep 1; done
 grep -q 'vfu: listening' $OUT/amy_vfu.log || { echo "VM FAILED: loom_vfu"; cat $OUT/amy_vfu.log $OUT/rose.log; exit 1; }
+RAMF=$(sed -n 's/^vfu: guest RAM file //p' $OUT/amy_vfu.log)   # loom_vfu's memfd, /proc/<pid>/fd/<n>
 if [ $GPU = 1 ]; then   # the GPU guest: run_gpu_guest.sh's machine, the guest's RAM and device through Loom as above
     CPU="host,host-phys-bits=on"; EXTRA="-global q35-pcihost.pci-hole64-size=${HOLE64:-256G} -drive file=$GIMG/root.img,if=virtio,format=raw,snapshot=on"
     INITRD=$GIMG/initrd.cpio.gz; APPEND="console=ttyS0 panic=-1 jig=$MODE${JIG_MEM:+ jig_mem=$JIG_MEM}"
@@ -121,12 +127,12 @@ fi
 cat > $OUT/qemu.sh <<EOF
 exec timeout $VMT qemu-system-x86_64 -name loomvm -nodefaults -display none -no-reboot \\
   -machine q35,accel=kvm,memory-backend=mem,max-ram-below-4g=2G -cpu $CPU -smp $CPUS -m ${RAM_MB}M \\
-  -object memory-backend-file,id=mem,size=${RAM_MB}M,mem-path=$HDIR/loom_vm_ram,share=on \\
+  -object memory-backend-file,id=mem,size=${RAM_MB}M,mem-path=$RAMF,share=on \\
   -device '{"driver":"vfio-user-pci","rombar":0,"socket":{"type":"unix","path":"/tmp/loom_vfu.sock"}}' \\
   -kernel $KERNEL -initrd $INITRD $EXTRA -serial stdio \\
   -append "$APPEND"
 EOF
-T=$((VMT + 100)) on amy "sudo bash $OUT/qemu.sh" > $OUT/guest.log 2>&1; QRC=$?
+T=$((VMT + 100)) on amy "bash $OUT/qemu.sh" > $OUT/guest.log 2>&1; QRC=$?
 wait $AP; wait $RP
 echo "-- guest (QEMU rc $QRC):"; grep -v '^\s*$' $OUT/guest.log | grep -E 'guest:|dmatest|ptdma|pt_|error|Error|BUG|vfio|Kernel panic|NVRM|Xid' | head -80
 echo "-- amy loom_vfu:"; cat $OUT/amy_vfu.log
