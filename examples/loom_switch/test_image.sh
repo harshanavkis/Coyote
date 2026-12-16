@@ -19,7 +19,7 @@
 #   order    1 MiB device -> host: completion by polling the head register (rw), by a device-written flag (ro)
 #            (every PTDMA run: a head or flag seen before its data is an ORDER FAIL line, jigsaw/DESIGN.md C3)
 #   irq      rose alone: PTDMA's MSI-X entry pointed at our own address (jigsaw run_selftest.sh MODE=irq)
-#   vm       unmodified QEMU + stock guest kernel: register reads, dmatest with 16 KiB and 1 MiB buffers (MSI-X), and a
+#   vm       unmodified QEMU + stock guest kernel, ptdma patched (its race, jigsaw/DESIGN.md C7): register reads, dmatest with 16 KiB and 1 MiB buffers (MSI-X), and a
 #            4 GiB guest with 8 dmatest threads (RAM above 4 GiB; copies in flight, jigsaw/DESIGN.md C7)
 # Writes ~/loom-experiments/test_image/<time>_<image's directory>/summary.txt (a few lines per step; the runs' own
 # directories are named in it) and run.log.

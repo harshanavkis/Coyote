@@ -36,9 +36,9 @@ regress.sh step B) live one level up.
   pointed at our own address, see Interrupts).
 - `sw/src/loom_vfu.cpp` - VM, amy: the vfio-user server for an unmodified QEMU (`vfio-user-pci`); `vm_proto.hpp` -
   what it and `remote_ptdma --dev --vm` (rose) exchange at setup, and the address plan.
-- `vm/mk_initrd.sh` - the guest: the hosts' kernel (6.18.63) with an initramfs of busybox and the stock `virt-dma`,
-  `ptdma` and `dmatest` modules; `jig=lspci|regs|dmatest` on the command line picks the test. `PTDMA_KO=` puts
-  another `ptdma.ko` in its place.
+- `vm/mk_initrd.sh` - the guest: the hosts' kernel (6.18.63) with an initramfs of busybox, the stock `virt-dma` and
+  `dmatest` modules and the patched `ptdma` (next item; always, owner 2026-12-16); `jig=lspci|regs|dmatest` on the
+  command line picks the test. `PTDMA_KO=<ko>|stock` puts another `ptdma.ko` or the stock one in its place.
 - `vm/ptdma-status-lock.patch`, `vm/mk_ptdma_fix.sh` - the stock ptdma driver's completion race (C7, DESIGN.md
   section 7) fixed, built for 6.18.63 (`vm/out/ptdma_fix/ptdma.ko`).
 - `scripts/run_vm.sh [lspci|regs|dmatest]` - rose agent, amy server, QEMU on amy, the guest's test; results in
@@ -68,10 +68,10 @@ MODE=irq examples/loom_switch/jigsaw/scripts/run_selftest.sh rose 0000:e9:00.2
 PARTS="r0 r1 r2 r3 r4" examples/loom_switch/jigsaw/scripts/run_remote_ptdma.sh
 AMY_EXTRA=--w32 PARTS="r0 r1 r3" examples/loom_switch/jigsaw/scripts/run_remote_ptdma.sh   # registers as 4 B stores
 examples/loom_switch/jigsaw/scripts/run_vm.sh regs | dmatest
-# the guest with the patched ptdma (C7): build it once, then point run_vm.sh at its initramfs
-examples/loom_switch/jigsaw/vm/mk_ptdma_fix.sh
-(cd examples/loom_switch/jigsaw/vm && nix-shell -p xz cpio gzip --run "PTDMA_KO=\$PWD/out/ptdma_fix/ptdma.ko ./mk_initrd.sh \$PWD/out/fix")
-VMD=examples/loom_switch/jigsaw/vm/out/fix DT_THREADS=8 DT_SIZE=1048576 examples/loom_switch/jigsaw/scripts/run_vm.sh dmatest
+DT_THREADS=8 DT_SIZE=1048576 examples/loom_switch/jigsaw/scripts/run_vm.sh dmatest   # several copies in flight
+# the stock ptdma driver, only to show its race (C7): its own guest
+(cd examples/loom_switch/jigsaw/vm && nix-shell -p xz cpio gzip --run "PTDMA_KO=stock ./mk_initrd.sh \$PWD/out/stock")
+VMD=examples/loom_switch/jigsaw/vm/out/stock DT_THREADS=8 DT_SIZE=1048576 examples/loom_switch/jigsaw/scripts/run_vm.sh dmatest
 ```
 
 The cards need Loom's driver for the hosts' kernel (`driver/k$(uname -r)/`, see `scripts/fpga/setup_loom_hosts.sh`).

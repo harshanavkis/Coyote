@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Jigsaw on Loom, VM: an unmodified QEMU (10.2, vfio-user-pci) on amy gets PTDMA on rose (0000:e9:00.2) through Loom;
-# the guest runs the hosts' own kernel (6.18.63) and its stock modules (examples/loom_switch/jigsaw/vm/mk_initrd.sh).
+# the guest runs the hosts' own kernel (6.18.63) and its modules, ptdma patched (examples/loom_switch/jigsaw/vm/mk_initrd.sh).
 #   rose: remote_ptdma --dev --vm   (vfio-pci, IOVA = guest physical -> uwin, BAR2 export, MSI-X entries -> amy)
 #   amy:  loom_vfu                   (vfio-user server: config space, BAR2 = Loom window, guest RAM export, irqfds)
 #         qemu-system-x86_64 -device vfio-user-pci,socket=...
@@ -8,7 +8,7 @@
 #                        GPU guest (vm/mk_gpu_guest.sh, README): mode = check | hello | offline | serve | all (its jig=)
 #   env: IMG (card image), SETUP=1 (set the cards up even if Loom's driver is loaded), RAM_MB (guest RAM; above 2048 the
 #        rest sits at guest physical 4 GiB up, vm_proto.hpp), DT_ITERS, DT_SIZE, DT_THREADS, DEV_EXTRA (rose agent, e.g. --ord-quiet 64),
-#        VMD (the guest initramfs's dir, default jigsaw/vm/out; vm/out/fix = patched ptdma, vm/mk_ptdma_fix.sh)
+#        VMD (the guest initramfs's dir, default jigsaw/vm/out = patched ptdma)
 #        GPU guest: GSRC (the image's master copy on clara: root.img, initrd.cpio.gz, root.img.md5; default
 #        /scratch/harshanavkis/hvub-gpu-guest, copied once from the host that built it, README), GIMG (its copy on amy,
 #        default /scratch/harshanavkis/hvub-gpu-guest, as amy's /tmp is cleaned at boot; copied from GSRC and md5-checked
@@ -108,6 +108,11 @@ grep -qx vfio-pci $OUT/rose_vfio.txt || { echo "VM FAILED: vfio-pci bind"; exit 
 for h in amy rose; do on $h "sudo dmesg | tail -1" > $OUT/dmesg_mark_$h.txt; done
 
 echo "== $(date -u +%T) rose agent, amy server, QEMU (guest mode $MODE)"
+# the programs run as the user: a root run before (regress.sh, run_remote_ptdma.sh) leaves Coyote's lock file owned by root
+# (cThread's named mutex: "Permission denied"). Ours only, and only while no program holds the card
+for h in amy rose; do
+    on $h "f=\$(find /dev/shm -maxdepth 1 -name 'sem.mutex_loom_fpga_*' ! -user \$(id -un)); [ -z \"\$f\" ] || sudo fuser -s /dev/loom_fpga_0_v0 || { sudo rm -f \$f; echo \"$h: removed \$f (another user's)\"; }"
+done
 AT=$((VMT + 300))   # the agents outlive QEMU
 T=$((AT + 100)) on rose "cd $SW && timeout $AT ./remote_ptdma --dev --vm --pci $BDF --port $PORT --ra on ${DEV_EXTRA:-}" > $OUT/rose.log 2>&1 & RP=$!
 sleep 3

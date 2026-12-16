@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # The guest for Jigsaw on Loom: the hosts' own kernel (6.18.63, stock) and an initramfs with a static busybox, the
-# stock modules virt-dma, ptdma and dmatest, and an init that runs one test and powers off.
+# modules virt-dma, ptdma and dmatest, and an init that runs one test and powers off. ptdma is the PATCHED one
+# (mk_ptdma_fix.sh, built if missing): the stock driver's completion race fails copies at random (C7, DESIGN.md 7);
+# owner 2026-12-16: always the patched one.
 #   mk_initrd.sh [out_dir]          -> out_dir/initrd.cpio.gz (default examples/loom_switch/jigsaw/vm/out)
-#   env PTDMA_KO=<ptdma.ko>         use this ptdma module instead of the stock one (mk_ptdma_fix.sh, C7)
+#   env PTDMA_KO=<ptdma.ko>|stock   another ptdma module / the kernel's stock one (only to show the race)
 # The test is chosen on the kernel command line, jig=<mode>:
 #   lspci    list the guest's PCI devices
 #   regs     the PTDMA function's queue registers, read through its BAR2 (devmem)
-#   dmatest  stock ptdma driver + stock dmatest (interrupt-driven completions): DT_ITERS copies, DT_SIZE buffer
+#   dmatest  ptdma driver + stock dmatest (interrupt-driven completions): DT_ITERS copies, DT_SIZE buffer
 set -euo pipefail
-OUT=${1:-$(realpath "$(dirname "$0")")/out}
+HERE=$(realpath "$(dirname "$0")"); OUT=${1:-$HERE/out}
+PTDMA_KO=${PTDMA_KO:-$HERE/out/ptdma_fix/ptdma.ko}
+[ "$PTDMA_KO" = "$HERE/out/ptdma_fix/ptdma.ko" ] && [ ! -f "$PTDMA_KO" ] && "$HERE/mk_ptdma_fix.sh"
 MODS=/nix/store/a0bh0c3y9i92hcjrc7c6k8vh6wcf52vm-linux-6.18.63-modules/lib/modules/6.18.63/kernel/drivers/dma
 BB=$(nix build --no-link --print-out-paths nixpkgs#pkgsStatic.busybox)/bin/busybox
 R=$(mktemp -d)
@@ -17,7 +21,7 @@ mkdir -p $R/{bin,dev,proc,sys,lib/modules} $OUT
 cp $BB $R/bin/busybox
 for a in sh mount cat echo ls sleep dmesg grep sed awk insmod poweroff devmem printf seq head tail cut tr md5sum od; do ln -s busybox $R/bin/$a; done
 for m in virt-dma.ko.xz amd/ptdma/ptdma.ko.xz dmatest.ko.xz; do xz -dc $MODS/$m > $R/lib/modules/$(basename $m .xz); done
-[ -n "${PTDMA_KO:-}" ] && cp -f "$PTDMA_KO" $R/lib/modules/ptdma.ko
+[ "$PTDMA_KO" = stock ] || cp -f "$PTDMA_KO" $R/lib/modules/ptdma.ko
 cat > $R/init <<'EOF'
 #!/bin/sh
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
@@ -62,4 +66,4 @@ poweroff -f
 EOF
 chmod +x $R/init
 (cd $R && find . | cpio -o -H newc --quiet | gzip -9) > $OUT/initrd.cpio.gz
-echo "$OUT/initrd.cpio.gz $(du -h $OUT/initrd.cpio.gz | cut -f1)"
+echo "$OUT/initrd.cpio.gz $(du -h $OUT/initrd.cpio.gz | cut -f1) ptdma.ko $(md5sum < $R/lib/modules/ptdma.ko | cut -c1-8)$([ "$PTDMA_KO" = stock ] && echo " STOCK")"

@@ -4,7 +4,7 @@
 # under a lock. Unpatched, the IRQ handler and pt_tx_status() (dmatest calls it after every copy) can both handle one
 # completion; the second completes the command the first has just started, before PTDMA has run it.
 #   mk_ptdma_fix.sh [out_dir]       -> out_dir/ptdma.ko (default examples/loom_switch/jigsaw/vm/out/ptdma_fix)
-# Then: PTDMA_KO=<out_dir>/ptdma.ko mk_initrd.sh <initrd dir>, and VMD=<initrd dir> run_vm.sh dmatest.
+# mk_initrd.sh puts it into the guest (its default).
 set -euo pipefail
 HERE=$(realpath "$(dirname "$0")")
 OUT=${1:-$HERE/out/ptdma_fix}

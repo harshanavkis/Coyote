@@ -204,8 +204,9 @@ without a lock, and dmatest calls `pt_tx_status()` after every copy. When two ca
 acknowledges it, the second completes the command the first has just started: its callback runs before PTDMA has
 copied anything, and the descriptor is later completed twice (one stock guest: `list_del corruption` in
 `pt_cmd_callback` from the IRQ handler, kernel panic). `vm/ptdma-status-lock.patch` reads and acknowledges the status
-and takes its command under a lock (`vm/mk_ptdma_fix.sh`; `VMD=vm/out/fix run_vm.sh dmatest`). The stock guest
-remains the default.
+and takes its command under a lock (`vm/mk_ptdma_fix.sh`). The guest carries the patched driver by default since 2026-12-16 (owner): that
+day the stock one failed 1 of 8,000 copies in the regression of a good image, the patched one 0 of 80,000 after it
+(`PTDMA_KO=stock vm/mk_initrd.sh <dir>`, `VMD=<dir> run_vm.sh` for the stock one).
 
 Natively on rose (`~/loom-experiments/jigsaw/c7_native.sh`, `PTDMA_KO`; crash logs from rose's ERST pstore in
 `~/loom-experiments/jigsaw/c7_pstore`): the stock driver's crash (2026-12-09 22:32) was the same `list_del corruption`
