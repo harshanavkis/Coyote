@@ -7,6 +7,7 @@
 # detector (rocev2_top_hls_deadlock_detector.vh) prints its own report if the HLS processes deadlock.
 # 2026-10-26: PKG = another shell package (e.g. pkg/lynx_pkg_w64.sv: rdma_flow window 64), HLSV = another HLS rocev2 RTL
 # directory (e.g. hls_offs6/rocev2_prj/solution1/syn/verilog: the retransmitter's slot fields 6 bits wide).
+# 2026-12-16: TRIM, GAPE = another read_request_trimmer.sv / ack_gap_enforcer.sv (rtl_anybeat/: the ones before 2026-12-16, which took payload for a header).
 set -u
 cd "$(dirname "$0")"
 if ! command -v xvlog >/dev/null 2>&1; then
@@ -23,8 +24,8 @@ ICRC=${ICRC:-$H/network/rdma/icrc.sv}   # 2026-10-27: e.g. icrc_fixed.sv (branch
 W=${WORK:-work}
 mkdir -p $W && cd $W
 GLUE="$H/common/queues/fifo.sv $H/common/queues/queue_meta.sv $H/common/queues/meta_queue.sv $H/common/queues/queue_stream.sv
-      $H/common/ram/sp_ram_nc.sv $H/network/rdma/buffer_fifo.sv $ICRC $H/network/rdma/read_request_trimmer.sv
-      $H/network/rdma/ack_gap_enforcer.sv ${FLOW:-$H/network/rdma/rdma_flow.sv} $H/network/rdma/rdma_mux_retrans.sv
+      $H/common/ram/sp_ram_nc.sv $H/network/rdma/buffer_fifo.sv $ICRC ${TRIM:-$H/network/rdma/read_request_trimmer.sv}
+      ${GAPE:-$H/network/rdma/ack_gap_enforcer.sv} ${FLOW:-$H/network/rdma/rdma_flow.sv} $H/network/rdma/rdma_mux_retrans.sv
       $H/network/rdma/roce_stack.sv"
 IPS="$IP/axis_data_fifo_512_cc_tx/axis_data_fifo_512_cc_tx_sim_netlist.v $IP/axis_data_fifo_512/axis_data_fifo_512_sim_netlist.v
      $(ls $IP/axis_data_fifo_meta_*/axis_data_fifo_meta_*_sim_netlist.v)"

@@ -43,8 +43,18 @@ module ack_gap_enforcer #(
     logic is_ack;
     logic [7:0] gap_counter;
 
+    // Only a packet's first beat holds a header; payload beats can hold the same bytes (Loom, 2026-12-16)
+    logic first_beat;
+    always_ff @(posedge nclk) begin
+        if(!nresetn) begin
+            first_beat <= 1'b1;
+        end else if(input_stream.tvalid && input_stream.tready) begin
+            first_beat <= input_stream.tlast;
+        end
+    end
+
     // Check if the incoming packet is actually an ACK
-    assign is_ack = input_stream.tvalid && (input_stream.tdata[15:0] == 16'h0245) && (input_stream.tdata[231:224] == 8'h11) && input_stream.tready;
+    assign is_ack = first_beat && input_stream.tvalid && (input_stream.tdata[15:0] == 16'h0245) && (input_stream.tdata[231:224] == 8'h11) && input_stream.tready;
 
     // Synchronous block for the gap counter
     always_ff @(posedge nclk) begin

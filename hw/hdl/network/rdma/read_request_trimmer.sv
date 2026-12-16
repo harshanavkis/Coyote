@@ -42,7 +42,11 @@ module read_request_trimmer(
     logic is_read_request_first_beat;
     logic is_read_request_second_beat;
 
-    assign is_read_request_first_beat = input_stream.tvalid && (input_stream.tdata[15:0] == 16'h0245) && (input_stream.tdata[231:224] == 8'h0c);
+    // Only a packet's first beat holds a header; payload beats can hold the same bytes (Loom, 2026-12-16: the rest of such a
+    // packet was dropped, and the receiver, which checks no ICRC, acknowledged it one beat short)
+    logic first_beat;
+
+    assign is_read_request_first_beat = first_beat && input_stream.tvalid && (input_stream.tdata[15:0] == 16'h0245) && (input_stream.tdata[231:224] == 8'h0c);
 
     assign input_stream.tready = output_stream.tready;
 
@@ -55,24 +59,14 @@ module read_request_trimmer(
 
     assign output_stream.tkeep = is_read_request_first_beat ? 64'h00ffffffffffffff : (is_read_request_second_beat ? 64'h0 : input_stream.tkeep);
 
-    // Synchronous logic for state-holding
-    always_ff @(posedge nclk) begin 
-        if(!nresetn) begin 
+    // Synchronous logic for state-holding: both move only with a beat that is taken
+    always_ff @(posedge nclk) begin
+        if(!nresetn) begin
+            first_beat <= 1'b1;
             is_read_request_second_beat <= 1'b0;
-        end else begin 
-            if(!is_read_request_second_beat) begin 
-                if(is_read_request_first_beat) begin 
-                    is_read_request_second_beat <= 1'b1; // Set the state if the first beat is present 
-                end else begin 
-                    is_read_request_second_beat <= 1'b0; // Reset the state if the first beat is not present
-                end 
-            end else begin 
-                if(input_stream.tvalid && input_stream.tlast && output_stream.tready) begin 
-                    is_read_request_second_beat <= 1'b0; // Reset the state if the second beat has passed 
-                end else begin 
-                    is_read_request_second_beat <= 1'b1; // Keep the state if the second beat has not passed 
-                end 
-            end 
+        end else if(input_stream.tvalid && output_stream.tready) begin
+            first_beat <= input_stream.tlast;
+            is_read_request_second_beat <= (is_read_request_first_beat || is_read_request_second_beat) && !input_stream.tlast;
         end
     end
 

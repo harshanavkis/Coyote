@@ -24,6 +24,10 @@ import lynxTypes::*;
  * the wire, retransmissions included), so the receiver NAKs and the sender resends from its retransmission buffer; the
  * buffer model decodes MEM_BITS address bits (64: every address distinct; 33: as the U280's HBM port, which takes
  * path_0_M_AXI_ARADDR[32:0]); the report gives the most packets node A had outstanding in rdma_flow.
+ *
+ * 2026-12-16 (the lost beat): MAGIC_LINE = n puts 45 02 and the byte MAGIC_OP into line n of every WR_BYTES WRITE where a beat
+ * on the wire shows them at bytes 0, 1 and 28 (payload follows 56 B of IP/UDP/BTH/RETH in a WRITE_ONLY / FIRST packet: bytes
+ * 8, 9 and 36 of the line), as the header of a read request (0c) or an ACK (11) does.
  */
 module roce_node #(
     parameter int          ID = 0,
@@ -41,7 +45,9 @@ module roce_node #(
     parameter int          LANDSTALL_PCT = 0, // 2026-10-28: the host refuses a landing beat / request at random in this % of cycles
     parameter int          LANDBURST = 0,     // 2026-10-29: and refuses everything LANDBURST cycles in a row every LANDPERIOD
     parameter int          LANDPERIOD = 0,    //   cycles (a host write stall of microseconds; 0 = none)
-    parameter int          LSEED = 1
+    parameter int          LSEED = 1,
+    parameter int          MAGIC_LINE = -1,   // 2026-12-16: a line whose bytes look like a header (-1 = none)
+    parameter logic [7:0]  MAGIC_OP = 8'h0c
 ) (
     input  logic   nclk,
     input  logic   nresetn,
@@ -109,6 +115,7 @@ module roce_node #(
     function automatic logic [511:0] beat_data(int node, logic [63:0] raddr);
         logic [511:0] d;
         for (int w = 0; w < 8; w++) d[64*w +: 64] = {8'(node) ^ 8'h5A, 56'(raddr + 8 * w)};
+        if (MAGIC_LINE >= 0 && raddr[31:0] == 32'(WR_BYTES + 64 * MAGIC_LINE)) begin d[8*8 +: 16] = 16'h0245; d[36*8 +: 8] = MAGIC_OP; end
         return d;
     endfunction
 
@@ -649,6 +656,7 @@ module tb_roce_two_node;
     parameter int LANDSTALL_PCT = 0;           // 2026-10-28: random landing back-pressure (roce_node host)
     parameter int LANDBURST = 0, LANDPERIOD = 0;   // 2026-10-29: landing stalls of LANDBURST cycles every LANDPERIOD (roce_node host)
     parameter bit SEND_A = 1, SEND_B = 1;
+    parameter int MAGIC_LINE = -1, MAGIC_OP = 12;  // 2026-12-16: payload that looks like a read request's header (12) or an ACK's (17)
     parameter longint TIMEOUT = 64'd300000;
     logic nclk = 0, nresetn = 0;
     always #2 nclk = ~nclk;   // 250 MHz
@@ -659,9 +667,9 @@ module tb_roce_two_node;
     logic sa, sb, st_ab, st_ba;
     int pa, pb, ka, kb, la, lb, ya, yb, xa, xb, ma, mb, d_ab, d_ba, f_ab, f_ba, t_ab, r_ab, t_ba, r_ba, q_ab, q_ba;
 
-    roce_node #(.ID(0), .LIP(32'h0A0B0B0A), .RIP(32'h0C0D0D0C), .NQ(NQ), .NWR(NWR), .WR_BYTES(WR_BYTES), .SEND(SEND_A), .MEM_BITS(MEM_BITS), .FLAG_BYTES(FLAG_BYTES), .CORRUPT_BEAT(-1), .VERBOSE(VERBOSE), .PEER_SEND(SEND_B), .LANDSTALL_PCT(LANDSTALL_PCT), .LANDBURST(LANDBURST), .LANDPERIOD(LANDPERIOD), .LSEED(SEED * 31 + 5))
+    roce_node #(.ID(0), .LIP(32'h0A0B0B0A), .RIP(32'h0C0D0D0C), .NQ(NQ), .NWR(NWR), .WR_BYTES(WR_BYTES), .SEND(SEND_A), .MEM_BITS(MEM_BITS), .FLAG_BYTES(FLAG_BYTES), .CORRUPT_BEAT(-1), .VERBOSE(VERBOSE), .PEER_SEND(SEND_B), .LANDSTALL_PCT(LANDSTALL_PCT), .LANDBURST(LANDBURST), .LANDPERIOD(LANDPERIOD), .LSEED(SEED * 31 + 5), .MAGIC_LINE(MAGIC_LINE), .MAGIC_OP(8'(MAGIC_OP)))
         na (.nclk(nclk), .nresetn(nresetn), .m_tx(a_tx), .s_rx(a_rx), .setup_done(sa), .n_posted(pa), .n_acks(ka), .n_landed(la), .n_wr_bytes(ya), .n_bad(xa), .n_memrd(ma));
-    roce_node #(.ID(1), .LIP(32'h0C0D0D0C), .RIP(32'h0A0B0B0A), .NQ(NQ), .NWR(NWR_B), .WR_BYTES(WR_BYTES), .SEND(SEND_B), .MEM_BITS(MEM_BITS), .FLAG_BYTES(FLAG_BYTES), .CORRUPT_BEAT(CORRUPT_BEAT), .VERBOSE(VERBOSE), .PEER_SEND(SEND_A), .LANDSTALL_PCT(LANDSTALL_PCT), .LANDBURST(LANDBURST), .LANDPERIOD(LANDPERIOD), .LSEED(SEED * 131 + 9))
+    roce_node #(.ID(1), .LIP(32'h0C0D0D0C), .RIP(32'h0A0B0B0A), .NQ(NQ), .NWR(NWR_B), .WR_BYTES(WR_BYTES), .SEND(SEND_B), .MEM_BITS(MEM_BITS), .FLAG_BYTES(FLAG_BYTES), .CORRUPT_BEAT(CORRUPT_BEAT), .VERBOSE(VERBOSE), .PEER_SEND(SEND_A), .LANDSTALL_PCT(LANDSTALL_PCT), .LANDBURST(LANDBURST), .LANDPERIOD(LANDPERIOD), .LSEED(SEED * 131 + 9), .MAGIC_LINE(MAGIC_LINE), .MAGIC_OP(8'(MAGIC_OP)))
         nb (.nclk(nclk), .nresetn(nresetn), .m_tx(b_tx), .s_rx(b_rx), .setup_done(sb), .n_posted(pb), .n_acks(kb), .n_landed(lb), .n_wr_bytes(yb), .n_bad(xb), .n_memrd(mb));
     roce_link #(.DELAY(DELAY), .RXQ(RXQ), .STALL_CYC(STALL_CYC), .TXBUF(TXBUF), .DROP_FIRST(DROP_FIRST), .DROP_EVERY(DROP_EVERY), .MAX_DROPS(MAX_DROPS), .TXSTALL_PCT(TXSTALL_PCT), .SEED(SEED))
         l_ab (.nclk(nclk), .nresetn(nresetn), .s_tx(a_tx), .m_rx(b_rx), .drops(d_ab), .forced(f_ab), .stalled(st_ab), .tx_pkts(t_ab), .rx_pkts(r_ab), .rxq_max(q_ab));

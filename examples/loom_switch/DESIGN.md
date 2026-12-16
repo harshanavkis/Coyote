@@ -1119,3 +1119,23 @@ limit, the round trip in front of every 32 reads is.
   here and 595 on w38arb, so single runs vary more than these differ). 0 page faults on amy and rose in all of it.
 - loom-switch-w38arb1g is the standard U280 image since 2026-12-11 (owner; `~/loom-experiments/images.sh`, the
   default IMG of the jigsaw scripts and of scripts/fpga/test_build.sh; w38 before).
+
+## 33. Payload taken for a packet header: the lost beat in long GPU streams (2026-12-16)
+
+- Seen: an MI210 streaming 64 MiB rounds through the window to another server lost one 64 B beat in the second round. From
+  then on the receiver's data was one beat out of step with its headers and every masked write was dropped, until its
+  card was programmed again; no retransmission, no PSN drop, every packet acknowledged.
+- Cause: `hw/hdl/network/rdma/read_request_trimmer.sv` (the sender's transmit path, before the ICRC) cuts the padding beat
+  off the read requests the HLS core sends. It knew a read request by bytes 0-1 = 45 02 and byte 28 = 0c of ANY beat. A
+  payload beat with those bytes (one in 2^24 of random data) ended its packet there and the rest was dropped. The receiver
+  checks no ICRC (`DISABLE_CRC_CHECK`) and takes the length from the header, so it acknowledged the short packet. In a
+  packet's last beat the match dropped the next packet instead: a retransmission, or a connection that hangs when the
+  resent packet is dropped again.
+- Fix: the test looks at a packet's first beat only, and the block's state moves only with a beat that is taken (before, a
+  read request that met a stall was lost; Loom sends none). `ack_gap_enforcer.sv` (receive path) had the same test for ACKs
+  (byte 28 = 11) and held payload back for GAP cycles; same fix.
+- Simulation: `examples/09_perf_rdma/hw/tb/roce2`: `run_firstbeat_20261216.sh` (two nodes, the bytes planted in the payload)
+  and `run_header_blocks.sh` (the two blocks alone, random packets and stalls); both fail with the old blocks
+  (`rtl_anybeat/`). `run_masked_20261203.sh` gives the same cycles as before the fix.
+- On amy -> rose without a GPU: `sw/src/loom_scatter.cpp` (`--mode dma` = the GPU's scattered 256 B; `--magic only` = only
+  rounds whose data holds the bytes: fails in its first round on loom-switch-w38arb1g, `~/loom-experiments/lost_beat`).
