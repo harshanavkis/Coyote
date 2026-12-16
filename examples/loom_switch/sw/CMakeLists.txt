@@ -54,3 +54,8 @@ target_link_libraries(loom_bytes PUBLIC Coyote pthread)
 add_executable(loom_bigwin ${TARGET_DIR}/loom_bigwin.cpp)
 target_link_libraries(loom_bigwin PUBLIC Coyote pthread)
 target_compile_options(loom_bigwin PRIVATE -mavx2)
+
+# The write pattern of a GPU kernel (scattered 256 B pieces) from CPU stores or PTDMA, every word checked
+add_executable(loom_scatter ${TARGET_DIR}/loom_scatter.cpp)
+target_link_libraries(loom_scatter PUBLIC Coyote pthread)
+target_compile_options(loom_scatter PRIVATE -mavx2)
