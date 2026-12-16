@@ -1139,3 +1139,9 @@ limit, the round trip in front of every 32 reads is.
   (`rtl_anybeat/`). `run_masked_20261203.sh` gives the same cycles as before the fix.
 - On amy -> rose without a GPU: `sw/src/loom_scatter.cpp` (`--mode dma` = the GPU's scattered 256 B; `--magic only` = only
   rounds whose data holds the bytes: fails in its first round on loom-switch-w38arb1g, `~/loom-experiments/lost_beat`).
+- Hardware (image loom-switch-w38hdr1g: Coyote 821c5010, TLBL_BITS 30, shell only on the w38 static, md5 a0a11524,
+  post-route WNS -1.177 ns, WHS 0): loom_scatter 1,000 rounds of 64 MiB, 400 of them with the bytes in every round, DMA
+  engines and CPU stores: 0 wrong words, 0 retransmissions. test_image against w38arb1g: regress, ra, ptdma, order and
+  irq pass; the VM steps pass with the patched guest driver (80,000 + 10,000 copies, 0 failed; the stock one failed 1 of
+  8,000, jigsaw/DESIGN.md C7). 4 KiB CPU-store ping-pong p50: 13.9-18.4 us on the old and on the new image (A B A, 4 runs
+  each), 10.5 us earlier that night and 9.3 us on 2026-12-10: the hosts, cause not looked for.
