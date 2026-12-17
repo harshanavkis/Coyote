@@ -8,7 +8,8 @@
 using namespace loom_switch; using clk = std::chrono::steady_clock;
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0); const uint16_t port = argc > 1 ? uint16_t(atoi(argv[1])) : 18900;
-    coyote::cThread q(0, getpid()), t(0, getpid());
+    const std::string dev = getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga";              // the card (driver INST of a host with two)
+    coyote::cThread q(0, getpid(), 0, nullptr, dev), t(0, getpid(), 0, nullptr, dev);
     printf("peer: waiting on port %u\n", port);
     void *st = q.initRDMA(STAGING, port); if (!st) { printf("FAIL: initRDMA\n"); return 1; }
     uint64_t *d = static_cast<uint64_t *>(t.getMem({coyote::CoyoteAllocType::HPF, DATA})); volatile uint64_t *f = static_cast<uint64_t *>(t.getMem({coyote::CoyoteAllocType::HPF, PG}));
@@ -24,6 +25,7 @@ int main(int argc, char **argv) {
     char go = 1; wr_full(fd, &go, 1);
     for (Cmd c; rd_full(fd, &c, sizeof(c)) && c.op != 'Q';) {
         Res r{0, 0}; go = 1; wr_full(fd, &go, 1);
+        if (c.op == 'C') { r.bad = csr_read(q, GET_WAIT); r.timeout = csr_read(q, GET_STARVE); wr_full(fd, &r, sizeof(r)); continue; }   // cycles answers waited: for the ack window, for this host's memory
         if (c.op == 'F') {                                                         // data for the GPU to read; rounds = this side's ack window (it holds the answers)
             csr_write(q, TX_CTL, c.rounds); for (uint64_t i = 0; i < c.size / 8; i++) d[i] = npat(i, c.base); __sync_synchronize();
         } else if (c.op == 'G') {

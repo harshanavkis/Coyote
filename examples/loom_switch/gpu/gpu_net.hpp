@@ -9,7 +9,7 @@
 constexpr uint32_t NMAGIC = 0x47504e54;
 constexpr uint64_t DATA = 64ULL << 20, GPUB = 4ULL << 20, STAGING = 1ULL << 20, PG = 4096;
 struct NHello { uint32_t magic, ctid; uint64_t staging_va, data_ref, flag_ref, gpu_ref; };
-struct Cmd { char op; uint64_t size, base, rounds; };      // L: rounds echoed, S: one stream, G: peer -> GPU memory, F: fill the peer's memory (the GPU reads it), Q: quit
+struct Cmd { char op; uint64_t size, base, rounds; };      // L: rounds echoed, S: one stream, G: peer -> GPU memory, F: fill the peer's memory (the GPU reads it), C: its answer counters, Q: quit
 struct Res { uint64_t bad, timeout; };
 static inline uint64_t npat(uint64_t i, uint64_t s) { return (0x4c4f4f4d00000000ULL + s * 0x1000000000ULL) ^ (i * 0x9E3779B97F4A7C15ULL); }
 static inline bool wr_full(int fd, const void *p, size_t n) { auto c = static_cast<const char *>(p); while (n) { ssize_t k = ::write(fd, c, n); if (k <= 0) return false; c += k; n -= size_t(k); } return true; }

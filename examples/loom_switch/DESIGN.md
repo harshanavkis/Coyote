@@ -1177,21 +1177,29 @@ and back. Single transfers of 1 MiB into the other GPU: 106 us until the echo is
 Small messages to the other server's host memory, round trip with a CPU echo, p50: up to 4 KiB about 20 us against 17-18 us with
 stores; 16 KiB 21 against 28 us, 64 KiB 29 against 92 us. So stores up to about 4 KiB, the copy engine above.
 
-**Reads** (`gpu_sdma read`, the same day: the GPU reads the other server's host memory through the window into its own memory; 3 runs,
-147 results, 0 wrong words; run `20261217_125039_gpu_reads`). Stores both ways are checked before the first read: a read on a dead link can
-take the host down. p50 of a transfer, GPU-started unless noted:
+**Reads** (`gpu_sdma read` / `readgpu`, the same day: the GPU reads through the window into its own memory). Stores both ways are checked
+before the first read: a read on a dead link can take the host down. Copy engine started by the GPU, p50, 0 wrong words:
 
-| Size | Copy engine, read-ahead on | Copy engine, read-ahead off | GPU loads (with the kernel's launch) |
-|---|---|---|---|
-| 64 B | 20 us | 20 us | - (one 8 B load: 13.6 us) |
-| 64 KiB | 37 us | 112 us | 187-198 us |
-| 1 MiB | 180 us, 5.8 GB/s (CPU-started 5.9) | 0.63 GB/s | 0.39 GB/s |
-| 64 MiB | 6.6-6.7 GB/s (CPU-started 6.7) | 0.63 GB/s | 0.33-0.35 GB/s (16 MiB) |
+| Read from | Ack windows | 64 KiB | 1 MiB | 64 MiB |
+|---|---|---|---|---|
+| another server's host memory (round trip 13.6 us) | 16 | 38 us | 5.6 GB/s | 6.5 GB/s |
+| the same | 32 on both sides | 38 us | 7.9 GB/s | 10.3 GB/s |
+| host memory behind the other card of the same server (round trip 8.3 us) | 16 | 27 us | 9.6 GB/s | 11.9 GB/s |
+| the other GPU's memory behind that card (9.1 us) | 16 | 29 us | 8.4 GB/s | 10.0 GB/s |
 
-The copy engine sends reads of 256 B. Without read-ahead 0.63 GB/s at one read's 13.6 us means about 8 KB (32 reads) in flight; the
-same 8 KB at 6.7 GB/s is 1.2 us, about the PCIe round trip to the card (the CPU reads a CSR in 1.3 us; GPU and card sit on different
-sockets). So the engine's reads in flight, not Loom, seem to set the limit (computed, not tested with a GPU next to the card): a deeper
-read-ahead (32 pages) and an answer window of 16 instead of 32 packets change little.
+All of them cross HACC's switch. Without read-ahead 0.63 GB/s (1.06 behind the other card); the GPU's own loads 0.3-0.4 (0.75-0.85).
+PTDMA on amy reads rose at 11.86 GB/s (16 MiB) and 4.5 GB/s (64 KiB): the same at large sizes, faster at small ones.
+
+What limits a GPU's reads (`gpu_sdma diag`, `readlim`; runs `20261217_130156_read_limits`, `20261217_143214_new_image`):
+- Not the sockets and not the engine. Both MI210s sit on socket 0, both U55Cs on socket 1; still the GPU reads a window the card answers
+  itself at 12.7 GB/s (its PCIe link), with 1, 2 or 4 copy queues, and host memory of either socket at 21-28 GB/s.
+- One 8 B load to the other server: 2.4 us GPU and its own card, 10.1 us network, 1.1 us the far host's memory (a load the near card
+  answers, one the far card refuses, a real one). Busy cores on the far server change nothing.
+- **The reader's own ack window.** Every get request is a packet in it: 16 requests x 4 KiB per ~10 us = 6.5 GB/s, and the requests waited
+  for the window 95 % of the time. 24 gives 9.2 GB/s, 32 and more 10.3. Both sides need 32 on long round trips (TX_CTL; 16 after reset).
+- Then the pages read ahead: rate = pages x 4 KiB / round trip (16 pages 5.5 GB/s, 32 pages 10.3). More than 32 needs a deeper ring
+  (N_BLK), a hardware change.
+- One stream only: two or four copy queues reading different places at once drop to 1.3 GB/s, because each breaks the other's read-ahead.
 
 **Not done.** Several GPU threads submitting into one queue (AMD's code has it); the CPU-rings fallback (`gpu+cpubell`) was not
 needed and has not run.

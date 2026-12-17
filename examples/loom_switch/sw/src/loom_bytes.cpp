@@ -93,8 +93,8 @@ int sock(const std::string &ip, uint16_t port) {
 }
 
 int run_mem(uint16_t port) {
-    coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
-    coyote::cThread t_data(0, getpid(), 0, nullptr, "loom_fpga");
+    coyote::cThread t_qp(0, getpid(), 0, nullptr, dev_prefix());
+    coyote::cThread t_data(0, getpid(), 0, nullptr, dev_prefix());
     void *staging = t_qp.initRDMA(STAGING_SIZE, port);
     if (!staging) { printf("FAIL: initRDMA\n"); return 1; }
     uint8_t *b = static_cast<uint8_t *>(t_data.getMem({coyote::CoyoteAllocType::HPF, BUF}));
@@ -144,7 +144,7 @@ __attribute__((target("sse4.1"))) void read_lines(uint8_t *src, uint64_t *dst, u
 }
 
 int run_probe(const std::string &ip, uint16_t port, uint64_t rounds) {
-    coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
+    coyote::cThread t_qp(0, getpid(), 0, nullptr, dev_prefix());
     void *staging = t_qp.initRDMA(STAGING_SIZE, port, ip.c_str());
     if (!staging) { printf("FAIL: initRDMA\n"); return 1; }
     const int fd = sock(ip, uint16_t(port + 1));
