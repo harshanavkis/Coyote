@@ -29,7 +29,10 @@ TARGET_PLATFORM ?= ultrascale_plus
 ifeq ($(TARGET_PLATFORM), versal)
 MODNAME := loom_coyote_versal
 else
-MODNAME := loom_coyote
+# INST=b: a driver of its own for a second card in the host (2026-12-17): loom_coyoteb, /dev/loom_fpgab_0_*; load each with slot=<bdf>
+INST ?=
+MODNAME := loom_coyote$(INST)
+ccflags-y += -DLOOM_INST='"$(INST)"'
 endif
 obj-m := $(MODNAME).o
 

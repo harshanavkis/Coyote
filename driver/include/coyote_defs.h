@@ -84,6 +84,7 @@
 
 // Driver arguments; see coyote_driver.c for details
 extern char *ip_addr;
+extern char *only_slot;
 extern char *mac_addr;
 extern long int eost;
 extern bool en_hmm;
@@ -110,9 +111,14 @@ extern bool en_hmm;
 #define DEV_FPGA_NAME "loom_versal_fpga"
 #define COYOTE_SYSFS_NAME "loom_versal_sysfs"
 #else
-#define COYOTE_DRIVER_NAME "loom_coyote"
-#define DEV_FPGA_NAME "loom_fpga"
-#define COYOTE_SYSFS_NAME "loom_sysfs"
+// LOOM_INST (Makefile INST=): a second, independent driver for a second card in the same host (its buffer tables, notifiers and
+// IP / MAC are the module's own): module loom_coyote<INST>, /dev/loom_fpga<INST>_0_*, /sys/kernel/loom_sysfs<INST>_0
+#ifndef LOOM_INST
+#define LOOM_INST ""
+#endif
+#define COYOTE_DRIVER_NAME "loom_coyote" LOOM_INST
+#define DEV_FPGA_NAME "loom_fpga" LOOM_INST
+#define COYOTE_SYSFS_NAME "loom_sysfs" LOOM_INST
 #endif
 
 // Debug prints

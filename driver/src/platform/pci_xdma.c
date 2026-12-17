@@ -560,6 +560,8 @@ void shell_pci_remove(struct bus_driver_data *bd_data) {
 int pci_probe(struct pci_dev *pdev, const struct pci_device_id *id) {
     int ret_val = 0;
     dbg_info("probe (pdev = 0x%p, pci_id = 0x%p)\n", pdev, id);
+    if (*only_slot && strcmp(only_slot, pci_name(pdev)))
+        return -ENODEV;     // another driver's card (module parameter slot)
 
     // Allocate memory for the device instance
     struct bus_driver_data *bd_data = devm_kzalloc(&pdev->dev, sizeof(struct bus_driver_data), GFP_KERNEL);

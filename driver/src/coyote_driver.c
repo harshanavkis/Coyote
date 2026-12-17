@@ -49,6 +49,12 @@ bool en_hmm = false;
 module_param(en_hmm, bool, 0000);
 MODULE_PARM_DESC(en_hmm, "Enable HMM");
 
+/// Only the card in this slot (e.g. 0000:a1:00.0); empty = every card of this driver's type. With two cards in a host, load one driver
+/// per card (INST, Makefile): the buffer tables are indexed by vFPGA and ctid only, so one driver must not serve two cards
+char *only_slot = "";
+module_param_named(slot, only_slot, charp, 0444);
+MODULE_PARM_DESC(slot, "PCI slot of the only card to take (dddd:bb:dd.f), default any");
+
 // Include the DMA Buffer mechanism to enable peer-to-peer DMA transfers between FPGAs and GPUs
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 MODULE_IMPORT_NS("DMA_BUF");
