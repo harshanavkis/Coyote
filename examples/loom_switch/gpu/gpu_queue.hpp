@@ -99,3 +99,35 @@ static uint64_t *host_page(coyote::cThread &t, uint64_t **g) {                  
     uint64_t *h = static_cast<uint64_t *>(t.getMem({coyote::CoyoteAllocType::HPF, PG})); memset(h, 0, PG);
     HIP(hipHostRegister(h, PG, hipHostRegisterDefault)); HIP(hipHostGetDevicePointer(reinterpret_cast<void **>(g), h, 0)); return h;
 }
+
+// ---------------------------------------------------------------- for GPU code that does not flush after its flags (RCCL)
+// Linux 6.8 maps a foreign dma-buf (Loom's window) cached and non-coherent for this GPU, and offers no flag for it: a store stays in the L2 until a
+// system-scope release, also a seq_cst one (that writes back what came BEFORE it). Flusher = such releases all the time, from outside the kernel that stores:
+//   BARRIER   a thread sends empty barrier packets with a system-scope release through an HSA queue of its own (the command processor writes the L2 back)
+//   KERNEL    one wave on a stream of its own loops over the fence
+#include <atomic>
+#include <thread>
+__global__ void k_flusher(uint32_t *stop, uint64_t *n) { uint64_t k = 0; while (!__atomic_load_n(stop, __ATOMIC_RELAXED)) { SYS_RELEASE(); k++; __builtin_amdgcn_s_sleep(8); } *n = k; }
+struct Flusher {
+    enum Mode { NONE, BARRIER, KERNEL } mode = NONE; std::atomic<bool> run{false}; std::atomic<uint64_t> count{0}; std::thread th; hsa_queue_t *hq = nullptr; hipStream_t st = nullptr; uint32_t *stop_ = nullptr; uint64_t *n_ = nullptr;
+    static Mode parse(const char *s) { return !s || !strcmp(s, "barrier") ? BARRIER : !strcmp(s, "kernel") ? KERNEL : NONE; }
+    static const char *name(Mode m) { return m == BARRIER ? "barrier packets" : m == KERNEL ? "a flushing kernel" : "none"; }
+    bool start(hsa_agent_t a, Mode m) {
+        mode = m; count = 0; run = true; if (m == NONE) return true;
+        if (m == KERNEL) { if (!st) { HIP(hipStreamCreateWithFlags(&st, hipStreamNonBlocking)); HIP(hipHostMalloc(&stop_, PG, hipHostMallocCoherent)); n_ = reinterpret_cast<uint64_t *>(stop_) + 8; } *stop_ = 0; k_flusher<<<1, 1, 0, st>>>(stop_, n_); (void) hipStreamQuery(st); return true; }
+        if (!hq && hsa_queue_create(a, 1024, HSA_QUEUE_TYPE_SINGLE, nullptr, nullptr, UINT32_MAX, UINT32_MAX, &hq) != HSA_STATUS_SUCCESS) { printf("FAIL: queue for the barrier packets\n"); return false; }
+        th = std::thread([this] {
+            hsa_signal_t s; hsa_signal_create(1, 0, nullptr, &s);
+            while (run) {
+                hsa_signal_store_relaxed(s, 1); const uint64_t i = hsa_queue_add_write_index_scacq_screl(hq, 1); auto *p = static_cast<hsa_barrier_and_packet_t *>(hq->base_address) + (i & (hq->size - 1));
+                memset(reinterpret_cast<char *>(p) + 2, 0, sizeof(*p) - 2); p->completion_signal = s;
+                const uint16_t h = uint16_t((HSA_PACKET_TYPE_BARRIER_AND << HSA_PACKET_HEADER_TYPE) | (1 << HSA_PACKET_HEADER_BARRIER) | (HSA_FENCE_SCOPE_NONE << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) | (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE));
+                __atomic_store_n(reinterpret_cast<uint16_t *>(p), h, __ATOMIC_RELEASE); hsa_signal_store_screlease(hq->doorbell_signal, hsa_signal_value_t(i));
+                while (run && hsa_signal_wait_scacquire(s, HSA_SIGNAL_CONDITION_LT, 1, 1000000000ULL, HSA_WAIT_STATE_ACTIVE) >= 1) {}
+                count++;
+            }
+        });
+        return true;
+    }
+    uint64_t stop() { run = false; if (mode == BARRIER && th.joinable()) th.join(); if (mode == KERNEL && st) { __atomic_store_n(stop_, 1u, __ATOMIC_SEQ_CST); (void) hipStreamSynchronize(st); count = *n_; } return count; }
+};

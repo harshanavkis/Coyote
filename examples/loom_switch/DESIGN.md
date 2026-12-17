@@ -1286,3 +1286,21 @@ What it took:
 - Plain (coarse-grained) memory as the target was right too in the runs tried; fine-grained is kept as the memory meant for it.
 
 Not done: more than two GPUs, GPUs in two servers (HACC has one GPU server with U55Cs), a comparison with RCCL.
+
+## 37. Unchanged RCCL that only knows local memory (2026-12-17, built, NOT RUN YET)
+
+Question: is memory access enough for a communication library? RCCL has two ways to another GPU: stores into its memory (same server) and a
+network path with a CPU thread (other server). Over Loom it should need only the first one, for every GPU.
+
+- RCCL 2.21.5 (ROCm 6.3.3) reaches a peer GPU's memory in one place: the owner calls `hipIpcGetMemHandle`, the peer `hipIpcOpenMemHandle`. `gpu/rccl/libloom_rccl.so`
+  (LD_PRELOAD) answers both: the buffer becomes a Loom export, the pointer the peer gets is a Loom window to it. RCCL's library is not changed.
+- RCCL pushes data, flags and credits (`NCCL_P2P_READ_ENABLE=0`); its GPU code then never reads through the window (checked in its source).
+- Flags. RCCL's kernels write back the GPU's L2 before a flag, not after it. A peer GPU's memory is mapped uncached, so for RCCL the flag leaves at once.
+  Linux 6.8 maps a foreign dma-buf, as Loom's window is, cached and non-coherent, and has no flag for it: the flag would stay in the L2 (seen on
+  2026-12-16: up to 2 s). The add-on therefore keeps writing the L2 back from outside (`Flusher` in `gpu/gpu_queue.hpp`: empty HSA barrier packets with a
+  system-scope release, or one flushing wave). `gpu/gpu_flags` tests exactly that, without RCCL and without the network.
+- Sizes: the card's TLB holds 16 MiB of GPU memory in 4 KiB pages, there are 16 windows and 16 exports. One channel with `NCCL_BUFFSIZE` 1 MiB needs 2 buffers a connection.
+- LL128 is switched off (`NCCL_PROTO=^LL128`): it relies on 64 B stores arriving whole, not checked for the window.
+- Test: `gpu/rccl/rccl_check`: send/receive, all-reduce, all-gather, reduce-scatter, broadcast, reduce, all-to-all, 4 B to 64 MiB, new numbers every round, every value checked
+  by the GPU; the window must have carried at least the bytes the operations had to send, and RCCL's log must show no other path. Two GPUs in one server; for two
+  servers RCCL also needs the same `NCCL_HOSTID` on both and its handles' way checked (not looked at).
