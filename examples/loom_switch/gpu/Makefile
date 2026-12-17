@@ -6,6 +6,7 @@
 #   gpu_allreduce  all-reduce of two GPUs, run by the GPUs themselves (copy engine + reduction in one kernel)
 #   gpu_flags      does a flag stored without a fence after it leave the GPU (RCCL stores like that)
 #   rccl/          unchanged RCCL over Loom: libloom_rccl.so (LD_PRELOAD) and rccl_check, its operations with every value checked
+#                  rccl/torch_check.py (not built): a small PyTorch training on two GPUs, compared bit by bit with the same run without Loom
 #   gpu_pp         GPU <-> GPU ping-pong with stores          gpu_p2p_local  GPU -> GPU without Loom
 ROCM    ?= /opt/rocm
 GPUARCH ?= gfx90a

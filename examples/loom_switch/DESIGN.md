@@ -1304,3 +1304,10 @@ network path with a CPU thread (other server). Over Loom it should need only the
 - Test: `gpu/rccl/rccl_check`: send/receive, all-reduce, all-gather, reduce-scatter, broadcast, reduce, all-to-all, 4 B to 64 MiB, new numbers every round, every value checked
   by the GPU; the window must have carried at least the bytes the operations had to send, and RCCL's log must show no other path. Two GPUs in one server; for two
   servers RCCL also needs the same `NCCL_HOSTID` on both and its handles' way checked (not looked at).
+- PyTorch (prepared, NOT RUN on a GPU yet): `gpu/rccl/torch_check.py`, a small training (10.9 M weights, DistributedDataParallel) with unchanged PyTorch 2.7.1 for ROCm 6.3.
+  The wheel brings its own RCCL (2.21.5, from ROCm 6.3.0) and its own HIP; that RCCL binds `hipIpc*` and `hipFree` to the add-on (checked with the loader, no GPU). The add-on asks for
+  `libamdhip64.so.6` and `libhsa-runtime64.so.1`, the wheel's files lack the number: give it links to the wheel's files under these names and the wheel's `torch/lib` in
+  `LD_LIBRARY_PATH`, not the system's ROCm, or the process holds two HIPs.
+  With two ranks a gradient is a + b, which has the same bits in every order, so a run over Loom must equal a run without it bit for bit. Each run records per step the loss and
+  checksums of the summed gradients and of the weights; `both` makes the reference on one GPU without RCCL. On the CPU (gloo) two ranks and `both` are identical; one flipped
+  gradient bit shows in the gradients' checksum, not in the weights' (rounded away).
