@@ -1246,3 +1246,43 @@ copies by one GPU thread: 7.1 GB/s, not 8.48 (that was the program's first versi
   again after routing. A direct crossing into the PCIe block is an error; one elsewhere is only listed (the working image
   of 2026-12-11 has one in the shell's control registers). Tried on both builds: it stops the first and passes the second.
 - A routed design that fails is saved as `shell_routed_die_crossings.dcp`, so that the next `make bitgen` does not write its bitstream.
+
+## 36. All-reduce of two GPUs, run by the GPUs (2026-12-17)
+
+`gpu/gpu_allreduce.cpp`: each GPU has a vector of floats, both end with the sums. One kernel a side does all of it with the copy queue of
+section 34; the CPU only starts the kernel. GPU r owns half r of the vector:
+1. it sends the other half of its numbers to the other GPU's scratch memory;
+2. it adds what arrives in its own scratch to its own half;
+3. it sends its own half, now sums, into the other GPU's vector.
+
+The halves are cut into chunks (256 KiB) that overlap: a chunk is added and sent back as soon as it is there. Behind each chunk the copy
+engine writes a flag, into the same GPU memory as the data, so the flag cannot arrive first. Pieces up to 4 KiB go out as the GPU's own
+stores. The card's TLB reaches 16 MiB of GPU memory (4 KiB pages), so vectors over 8 MiB stay in plain memory and pass through 16 slots of
+256 KiB a step; chunk k + 16 leaves only when slot k is empty on both sides.
+
+Results (two MI210s and two U55Cs in one HACC server, data through HACC's switch; image w38hdr1g2, ack windows 32; median of 3 runs on both
+sides, best chunk size; run `20261217_155501_allreduce`; "CPU" = the same copy engine rung by the CPU, a kernel launched per addition):
+
+| Vector | GPU runs it | CPU runs it |
+|---|---|---|
+| 8 B | 17.9 us | 33.4 us |
+| 4 KiB | 20.0 us | 35.5 us |
+| 64 KiB | 39 us | 45 us |
+| 256 KiB | 55 us | 67 us |
+| 1 MiB | 127 us, 8.3 GB/s | 138 us, 7.6 GB/s |
+| 8 MiB | 848 us, 9.9 GB/s | 856 us, 9.8 GB/s |
+| 64 MiB, 256 MiB | 10.1 GB/s | not measured |
+
+GB/s = vector size / time. A GPU sends and receives one vector's worth of data per all-reduce, so the limit is the rate of both ways at once,
+10.35 GB/s (section 34). Every sum is checked by the kernel in every round, with new numbers each round.
+
+What it took:
+- **Done means both directions.** A side may give its vector back only when the other's sums are there and its own last copies have been read
+  out of it: one more flag, to itself, behind each of them. Without it 4 of 8 runs had wrong sums (4-8 MiB), with it 0 of 8 (and 0 in all others).
+- **Few cache write-backs.** A system-scope fence writes the GPU's L2 back, ~1.2 us, one after the other when several waves ask. One lane does it where
+  data leaves the GPU; waiting loops use relaxed loads. 8 B: 38 -> 18 us.
+- **Wide loads, several work-groups per chunk.** The memory the card writes is fine-grained, a load takes ~1 us whatever its width: 64 B per lane and
+  16 work-groups per 256 KiB (170 -> 8 us a chunk).
+- Plain (coarse-grained) memory as the target was right too in the runs tried; fine-grained is kept as the memory meant for it.
+
+Not done: more than two GPUs, GPUs in two servers (HACC has one GPU server with U55Cs), a comparison with RCCL.
