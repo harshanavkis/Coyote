@@ -1205,3 +1205,16 @@ What limits a GPU's reads (`gpu_sdma diag`, `readlim`; runs `20261217_130156_rea
 
 **Not done.** Several GPU threads submitting into one queue (AMD's code has it); the CPU-rings fallback (`gpu+cpubell`) was not
 needed and has not run.
+
+## 35. Registers directly across two dies: wrong read bits of a U55C image (2026-12-17)
+
+- Seen: the U55C image loom-u55c-w38hdr1g (md5 10f64fe0, incremental placement) answered reads of host memory with a 1 turned into
+  a 0 in line bits 54, 55, 57, 310, 311, 313, about half the time.
+- Cause: three registers of the PCIe block's read data (`rc_intfc_mod/core_rc_tdata_reg_*_user_clk_reg[150|151|153]`, 500 -> 250 MHz)
+  sat in LAGUNA RX sites, fed straight from LAGUNA TX sites of the other die. On the card they always gave 0. Vivado's timing
+  accepts the paths; why the data never arrives is not known.
+- The same code placed without such registers, loom-u55c-w38hdr1g2 (md5 4680ce59, build dec17_u55c_opt2), reads right. It is the U55C image to use.
+- The build stops on it now: `scripts/impl/check_die_crossings.tcl`, called by `pnr_shell.tcl` for the U55C after placement and
+  again after routing. A direct crossing into the PCIe block is an error; one elsewhere is only listed (the working image
+  of 2026-12-11 has one in the shell's control registers). Tried on both builds: it stops the first and passes the second.
+- A routed design that fails is saved as `shell_routed_die_crossings.dcp`, so that the next `make bitgen` does not write its bitstream.

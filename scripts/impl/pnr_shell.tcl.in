@@ -32,6 +32,7 @@ if {[catch {
 
 # Config
 source "${CMAKE_BINARY_DIR}/base.tcl"
+source "$scripts_dir/impl/check_die_crossings.tcl"
 
 ########################################################################################################
 # PLACE & ROUTE
@@ -88,6 +89,11 @@ write_checkpoint -force "$dcp_dir/shell_phys_opted.dcp"
 puts "[color $clr_flow "** Shell phys_opt_design completed"]"
 puts "[color $clr_flow "**"]"
 
+# U55C: no register of the PCIe read path may cross directly between dies. Here before the routing is spent, and again on the routed design
+if {$cfg(fdev) eq "u55c"} {
+    check_die_crossings "placed" "$rprt_dir/shell_die_crossings_placed.rpt"
+}
+
 if {$cfg(build_opt) eq 1} {
     route_design -directive AggressiveExplore
 } else {
@@ -101,6 +107,13 @@ if {$cfg(build_opt) eq 1 && $cfg(build_opt_postroute) eq 1} {
 }
 puts "[color $clr_flow "** Shell post route phys_opt_design completed"]"
 puts "[color $clr_flow "**"]"
+if {$cfg(fdev) eq "u55c"} {
+    # A failing design is kept under another name: with a shell_routed.dcp the next `make bitgen` would write its bitstream
+    if {[catch {check_die_crossings "routed" "$rprt_dir/shell_die_crossings_routed.rpt"} crossings]} {
+        write_checkpoint -force "$dcp_dir/shell_routed_die_crossings.dcp"
+        error $crossings
+    }
+}
 write_checkpoint -force "$dcp_dir/shell_routed.dcp"
 
 report_utilization -file "$rprt_dir/shell_utilization.rpt"
