@@ -1156,7 +1156,7 @@ limits a 64 MiB stream to 0.87 GB/s.
 
 **Decision.** For bulk data the kernel does not store the data itself. It writes copy commands into a queue of its own and rings
 the queue's doorbell; the GPU's copy engine (SDMA) reads GPU memory and writes the window in order, and the ingress merges that
-into 4 KiB packets. No change to the switch, the driver or ROCm. Code: `gpu/gpu_sdma.cpp` (modes `local`, `net`, `pair`).
+into 4 KiB packets. No change to the switch, the driver or ROCm. Code: `gpu/gpu_sdma.cpp` (modes `local`, `net`, `pair`, `many`, `xchg`).
 - The queue comes from KFD's ioctls: `CREATE_QUEUE` (SDMA), and the process's doorbell page allocated and mapped for the GPU
   (`ALLOC_MEMORY_OF_GPU` with the doorbell flag). ROCm 6.3.3 offers no interface for it; AMD's libraries do the same from ROCm
   7 on (rocSHMEM `src/sdma`, whose packets and order of steps this follows). The window is mapped for the GPU as before.
@@ -1203,8 +1203,36 @@ What limits a GPU's reads (`gpu_sdma diag`, `readlim`; runs `20261217_130156_rea
   (N_BLK), a hardware change.
 - One stream only: two or four copy queues reading different places at once drop to 1.3 GB/s, because each breaks the other's read-ahead.
 
-**Not done.** Several GPU threads submitting into one queue (AMD's code has it); the CPU-rings fallback (`gpu+cpubell`) was not
-needed and has not run.
+**Many GPU threads, one queue** (`gpu_sdma many` / `manygpu`; runs `20261217_150901_default_image`, `20261217_163000_pair_repeats`). Each
+thread sends messages of its own: it takes ring space with an atomic add and writes its COPY_LINEAR there; the packets are handed to the
+engine in ring order. GPU 0 to / from the other server's host memory, ack windows 32, median of 5 runs, 0 wrong words:
+
+| Message | 64 threads, each rings for its message | 64 threads, one rings for the work-group | 1024 threads, one ring per group of 64 |
+|---|---|---|---|
+| write 256 B | 0.04 M/s | 6.5 M/s = 1.7 GB/s | 7.6 M/s = 1.9 GB/s |
+| write 4 KiB | 0.04 M/s = 0.18 GB/s | 2.5 M/s = 10.4 GB/s | 2.5 M/s = 10.2 GB/s |
+| write 64 KiB | 2.9 GB/s | 11.9 GB/s | 11.9 GB/s |
+| read 4 KiB | 0.18 GB/s | 8.7 GB/s | 5.0 GB/s |
+| read 64 KiB | 2.3 GB/s | 10.2 GB/s | 9.6 GB/s |
+
+- One doorbell per work-group. Doorbells must be rung in ring order, so threads that each ring for themselves take turns (3.5 us a turn
+  with one thread, more with more threads waiting). Such threads must also sit in work-groups of one: lanes of a wave run in lockstep, and
+  the one whose turn it is would wait for the others for ever.
+- No NOP between copies: the engine then finishes each copy before it starts the next (4 KiB writes 2.2 GB/s instead of 10.4, 64 KiB
+  reads 1.7 instead of 10.2). Packets stay 28 B; NOPs only at the ring's end.
+- Into / from the other GPU's memory (3 runs): 4 KiB writes 10.0 GB/s and reads 8.3 with 64 threads, 64 KiB 11.4 and 9.8.
+- 4 KiB reads from several work-groups at once are slower (5-6 GB/s): their places are far apart, which disturbs the read-ahead.
+
+**Both ways at once** (`gpu_sdma xchg`, run `20261217_154216_both_ways`, 3 times): GPU 0 and GPU 1 write into each other's memory over the
+network at the same time, each with its own card. 64 MiB: 10.35 GB/s in each direction (one way 12.2); 4 MiB 9.8, 1 MiB 8.6 (11.8), 64 KiB
+3.8 (4.9). 0 wrong words, 0 retransmissions. What takes the last 15 % was not looked for.
+
+**Repeats** (5 runs to the other server, 3 x 2 between the GPUs, image w38hdr1g2 on every card): the rates above hold within 1 %, but for 4 KiB
+copies by one GPU thread: 7.1 GB/s, not 8.48 (that was the program's first version; one thread needs a good part of that time to write the
+16,384 commands, and more arithmetic per command came in later, not checked as the cause). With ack window 16, 4.7 instead of 5.32.
+
+**Not done.** More than one queue for writes; a full-ring check (the test keeps a round below the ring's size); the CPU-rings fallback
+(`gpu+cpubell`) was not needed and has not run.
 
 ## 35. Registers directly across two dies: wrong read bits of a U55C image (2026-12-17)
 
