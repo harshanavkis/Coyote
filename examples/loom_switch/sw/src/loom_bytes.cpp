@@ -13,6 +13,8 @@
  *   loads, values: loads of 1, 2, 4 and 8 B at every offset of a line of export 1, against the pattern
  *   random loads (--rounds N): N times every size at every offset, each from a random line of 12,288 lines of random
  *      data; wrong bits are counted per bit of the line, both ways (a 1 read as 0, a 0 read as 1)
+ *   long reads (--rounds): the random data read in order by whole lines with read-ahead on, so that the far card reads its
+ *      host in 4 KiB pieces; a wrong bit is compared with the same bit of the line before and after it
  * No load before the stores were found in rose's memory (checked over TCP): a CPU load through a dead link can crash
  * the host. Stops at the first 8 B load that returns all ones (never in the data).
  *
@@ -135,6 +137,12 @@ uint64_t load(volatile uint8_t *p, unsigned s) {
 }
 uint64_t want(uint64_t at, unsigned s) { uint64_t v = 0; for (unsigned k = 0; k < s; k++) v |= uint64_t(pb(at + k)) << (8 * k); return v; }
 
+// whole lines in order from the (write-combining) window
+__attribute__((target("sse4.1"))) void read_lines(uint8_t *src, uint64_t *dst, uint64_t lines) {
+    for (uint64_t i = 0; i < 4 * lines; i++)
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + 2 * i), _mm_stream_load_si128(reinterpret_cast<__m128i *>(src + 16 * i)));
+}
+
 int run_probe(const std::string &ip, uint16_t port, uint64_t rounds) {
     coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
     void *staging = t_qp.initRDMA(STAGING_SIZE, port, ip.c_str());
@@ -239,6 +247,7 @@ int run_probe(const std::string &ip, uint16_t port, uint64_t rounds) {
         if (bad) ok = false;
     }
 
+    bool ok_link = true;                                  // no load came back all ones
     // random loads: per bit of the line, how often it was read as 1 and as 0, and how often wrong
     if (rounds) {
         std::vector<uint64_t> n1(512), n0(512), w10(512), w01(512);
@@ -262,7 +271,7 @@ int run_probe(const std::string &ip, uint16_t port, uint64_t rounds) {
                     bad++;
                     if (shown++ < 24) printf("    round %lu, %u B at byte %u: %#lx want %#lx (xor %#lx)\n", (unsigned long) q, s, o,
                                              (unsigned long) got, (unsigned long) w, (unsigned long) (got ^ w));
-                    if (s == 8 && got == ~0ULL) { printf("    ALL ONES: stopped\n"); dead = true; break; }
+                    if (s == 8 && got == ~0ULL) { printf("    ALL ONES: stopped\n"); dead = true; ok_link = false; break; }
                 }
         printf("random loads: %lu of %lu wrong (%lu rounds)\n", (unsigned long) bad, (unsigned long) n, (unsigned long) rounds);
         for (unsigned j = 0; j < 512; j++)
@@ -270,6 +279,32 @@ int run_probe(const std::string &ip, uint16_t port, uint64_t rounds) {
                 printf("  line bit %3u: a 1 read as 0 %lu of %lu, a 0 read as 1 %lu of %lu\n", j, (unsigned long) w10[j],
                        (unsigned long) n1[j], (unsigned long) w01[j], (unsigned long) n0[j]);
         if (bad) ok = false;
+    }
+
+    if (rounds && ok_link) {
+        loom_switch::csr_write(t_qp, loom_switch::RD_CTL, loom_switch::rd_ctl_ra(t_qp.getCtid() & 0x3F, false, 0, 0));
+        std::vector<uint64_t> got(RND_LINES * 8), want(RND_LINES * 8);
+        for (uint64_t i = 0; i < want.size(); i++) want[i] = mix((RND_BASE >> 3) + i);
+        uint64_t w10 = 0, w01 = 0, before = 0, after = 0, lines = 0; std::vector<uint64_t> per(512);
+        for (int q = 0; q < 8; q++) {
+            _mm_mfence();
+            read_lines(const_cast<uint8_t *>(u) + RND_BASE, got.data(), RND_LINES);
+            for (uint64_t l = 0; l < RND_LINES; l++) {
+                bool b = false;
+                for (unsigned j = 0; j < 512; j++) {
+                    auto bit = [&](int64_t n) { return want[8 * uint64_t(n) + j / 64] >> (j % 64) & 1; };
+                    const uint64_t g = got[8 * l + j / 64] >> (j % 64) & 1;
+                    if (g == bit(int64_t(l))) continue;
+                    b = true; per[j]++; (g ? w01 : w10)++;
+                    before += l > 0 && bit(int64_t(l) - 1) == g; after += l + 1 < RND_LINES && bit(int64_t(l) + 1) == g;
+                }
+                lines += b;
+            }
+        }
+        printf("long reads: %lu of %lu lines wrong; a 1 read as 0 %lu times, a 0 read as 1 %lu times; the wrong bit equals the line before's %lu times, the line after's %lu times\n",
+               (unsigned long) lines, (unsigned long) (8 * RND_LINES), (unsigned long) w10, (unsigned long) w01, (unsigned long) before, (unsigned long) after);
+        for (unsigned j = 0; j < 512; j++) if (per[j]) printf("  line bit %3u: wrong %lu times\n", j, (unsigned long) per[j]);
+        if (lines) ok = false;
     }
 
     const loom_switch::IngressCounters i1 = loom_switch::IngressCounters::read(t_qp);
