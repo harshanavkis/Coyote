@@ -114,8 +114,8 @@ int main(int argc, char **argv) {
     const int side = server ? 0 : 1;
     const uint64_t mlen = std::max<uint64_t>(4096, (size + 4095) & ~4095ULL);
 
-    coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");     // QP owner, rdma windows, the uwin mapping
-    coyote::cThread t_data(0, getpid(), 0, nullptr, "loom_fpga");   // owns the landing buffers
+    coyote::cThread t_qp(0, getpid(), 0, nullptr, getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga");     // QP owner, rdma windows, the uwin mapping
+    coyote::cThread t_data(0, getpid(), 0, nullptr, getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga");   // owns the landing buffers
     printf("%s: QP exchange on port %u ...\n", server ? "server" : "client", port);
     void *staging = server ? t_qp.initRDMA(STAGING_SIZE, port) : t_qp.initRDMA(STAGING_SIZE, port, ip.c_str());
     if (!staging) { printf("FAIL: initRDMA\n"); return 1; }

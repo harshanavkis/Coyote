@@ -33,6 +33,9 @@
 
 namespace {
 
+// LOOM_DEV=<device prefix>: the card of another Loom driver in this host (driver INST=, e.g. loom_fpgab)
+std::string dev_prefix() { const char *e = getenv("LOOM_DEV"); return e ? e : "loom_fpga"; }
+
 constexpr uint32_t MAGIC = 0x4a494742;                  // "JIGB"
 constexpr uint64_t STAGING_SIZE = 1ULL << 20, BUF = 2ULL << 20, E1_LEN = 1ULL << 20, E2_LEN = 0x1004;
 constexpr uint64_t ST_BASE = 0x10000, LD_BASE = 0x20000, SNAP = ST_BASE + 256 * 128;   // stores, loads; snapshot
@@ -205,7 +208,13 @@ int run_probe(const std::string &ip, uint16_t port) {
         unsigned bad = 0;
         for (unsigned o = 0; o + s <= 64; o++) {
             const uint64_t at = LD_BASE + 64 * o + o;
-            if (load(u + at, s) != want(at, s)) bad++;
+            const uint64_t got = load(u + at, s), w = want(at, s);
+            if (got == w) continue;
+            if (++bad <= 16) {      // what came instead, and what two more loads of the same bytes return
+                const uint64_t g2 = load(u + at, s), g3 = load(u + at, s);
+                printf("    %u B at line %u byte %u: %#lx want %#lx (xor %#lx), again %s %s\n", s, o, o, (unsigned long) got, (unsigned long) w,
+                       (unsigned long) (got ^ w), g2 == w ? "right" : g2 == got ? "the same" : "other", g3 == w ? "right" : g3 == got ? "the same" : "other");
+            }
         }
         printf("  %u B: %u of %u wrong\n", s, bad, 65 - s);
         if (bad) ok = false;
