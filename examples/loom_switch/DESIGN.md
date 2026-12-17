@@ -1177,5 +1177,21 @@ and back. Single transfers of 1 MiB into the other GPU: 106 us until the echo is
 Small messages to the other server's host memory, round trip with a CPU echo, p50: up to 4 KiB about 20 us against 17-18 us with
 stores; 16 KiB 21 against 28 us, 64 KiB 29 against 92 us. So stores up to about 4 KiB, the copy engine above.
 
+**Reads** (`gpu_sdma read`, the same day: the GPU reads the other server's host memory through the window into its own memory; 3 runs,
+147 results, 0 wrong words; run `20261217_125039_gpu_reads`). Stores both ways are checked before the first read: a read on a dead link can
+take the host down. p50 of a transfer, GPU-started unless noted:
+
+| Size | Copy engine, read-ahead on | Copy engine, read-ahead off | GPU loads (with the kernel's launch) |
+|---|---|---|---|
+| 64 B | 20 us | 20 us | - (one 8 B load: 13.6 us) |
+| 64 KiB | 37 us | 112 us | 187-198 us |
+| 1 MiB | 180 us, 5.8 GB/s (CPU-started 5.9) | 0.63 GB/s | 0.39 GB/s |
+| 64 MiB | 6.6-6.7 GB/s (CPU-started 6.7) | 0.63 GB/s | 0.33-0.35 GB/s (16 MiB) |
+
+The copy engine sends reads of 256 B. Without read-ahead 0.63 GB/s at one read's 13.6 us means about 8 KB (32 reads) in flight; the
+same 8 KB at 6.7 GB/s is 1.2 us, about the PCIe round trip to the card (the CPU reads a CSR in 1.3 us; GPU and card sit on different
+sockets). So the engine's reads in flight, not Loom, seem to set the limit (computed, not tested with a GPU next to the card): a deeper
+read-ahead (32 pages) and an answer window of 16 instead of 32 packets change little.
+
 **Not done.** Several GPU threads submitting into one queue (AMD's code has it); the CPU-rings fallback (`gpu+cpubell`) was not
-needed and has not run; a card reading its host is not involved in any of this.
+needed and has not run.

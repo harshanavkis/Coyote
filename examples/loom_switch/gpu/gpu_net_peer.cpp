@@ -20,10 +20,13 @@ int main(int argc, char **argv) {
     program_window(q, 1, true, q.getCtid(), reinterpret_cast<void *>(h.flag_ref), PG, 0, h.ctid);
     program_window(q, 2, true, q.getCtid(), reinterpret_cast<void *>(h.gpu_ref), GPUB, 2 << 20, h.ctid);
     q.mapUwin((2 << 20) + GPUB);
+    set_response_qp(q, q.getCtid());                                               // answers to the GPU's reads (gpu_sdma read)
     char go = 1; wr_full(fd, &go, 1);
     for (Cmd c; rd_full(fd, &c, sizeof(c)) && c.op != 'Q';) {
         Res r{0, 0}; go = 1; wr_full(fd, &go, 1);
-        if (c.op == 'G') {
+        if (c.op == 'F') {                                                         // data for the GPU to read; rounds = this side's ack window (it holds the answers)
+            csr_write(q, TX_CTL, c.rounds); for (uint64_t i = 0; i < c.size / 8; i++) d[i] = npat(i, c.base); __sync_synchronize();
+        } else if (c.op == 'G') {
             std::vector<uint64_t> s(c.size / 8); for (uint64_t i = 0; i < s.size(); i++) s[i] = npat(i, c.base);
             q.uwinWrite(2 << 20, s.data(), c.size); q.uwinWrite(0, &c.base, 8);
         } else {

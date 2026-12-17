@@ -3,6 +3,8 @@
 //   gpu_sdma local                  0. the queue alone (GPU memory -> host memory, no Loom)   1. -> window -> this host's memory, no network
 //   gpu_sdma net <peer ip> [port]   2. -> window -> network -> another server's memory (gpu_net_peer runs there): latency and 64 MiB streams
 //   gpu_sdma pair <peer ip> [port]  3. as net, into another GPU's memory (gpu_sdma_peer): 4 MiB there, a 64 MiB stream goes over it 16 times
+//   gpu_sdma read <peer ip> [port]  4. the other way: the GPU reads the peer's memory (gpu_net_peer) through the window into its own: copy engine started
+//                                      by the GPU, and the GPU's own loads. Stores both ways are checked first (a read on a dead link can take the host down)
 // env GPU=n (which GPU sends), LOOM_DEV=<device prefix> (which card: the driver INST of a host with two)
 // Who submits: cpu = the CPU writes the packets and rings; gpu = the GPU does both; gpu+cpubell = the GPU writes them, the CPU rings (used if
 // doorbells written by the GPU do not arrive: AMD's ROCM-32598, some slots on MI300).
@@ -67,6 +69,14 @@ __global__ void k_send(Sq q, uint64_t at, uint64_t src, uint64_t dst, uint64_t s
         while (__atomic_load_n(echo, __ATOMIC_ACQUIRE) != v) if (wall_clock64() - a > uint64_t(4e6 * MHZ)) { dead = true; break; }
         tick[r - 1] = dead ? 0 : wall_clock64() - a; *end = at; SYS_RELEASE(); if (dead) break;
     }
+}
+
+// the GPU's own loads: one 8 B load per work-item; and one load at a time, each from another line (latency)
+__global__ void k_load(const volatile uint64_t *w, uint64_t *d, uint64_t words) {
+    const uint64_t n = uint64_t(blockDim.x) * gridDim.x; for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < words; i += n) d[i] = w[i];
+}
+__global__ void k_load1(const volatile uint64_t *w, uint64_t *d, uint64_t *tick, uint64_t rounds) {
+    for (uint64_t r = 0; r < rounds; r++) { const uint64_t a = wall_clock64(), i = (r * 4097 % 1048576) * 8; d[r] = w[i]; __sync_synchronize(); tick[r] = wall_clock64() - a; }
 }
 
 struct Kfd { int fd = -1; uint32_t gpu_id = 0; uint8_t *db = nullptr; } K;
@@ -168,8 +178,8 @@ static bool queue_test(Queue &o, uint64_t *g, Who &best) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0); const std::string mode = argc > 1 ? argv[1] : ""; using namespace loom_switch;
-    if (mode != "local" && !((mode == "net" || mode == "pair") && argc > 2)) { printf("usage: gpu_sdma local | net|pair <peer ip> [port]\n"); return 2; }
-    const bool pair = mode == "pair", net = pair || mode == "net"; if (pair) SPAN = GPUB; const int gpu = getenv("GPU") ? atoi(getenv("GPU")) : 0; const std::string dev = getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga"; const uint16_t port = argc > 3 ? uint16_t(atoi(argv[3])) : 18950;
+    if (mode != "local" && !((mode == "net" || mode == "pair" || mode == "read") && argc > 2)) { printf("usage: gpu_sdma local | net|pair|read <peer ip> [port]\n"); return 2; }
+    const bool pair = mode == "pair", read = mode == "read", net = pair || read || mode == "net"; if (pair) SPAN = GPUB; const int gpu = getenv("GPU") ? atoi(getenv("GPU")) : 0; const std::string dev = getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga"; const uint16_t port = argc > 3 ? uint16_t(atoi(argv[3])) : 18950;
     const hsa_agent_t ag = the_gpu(gpu); HIP(hipSetDevice(gpu)); if (!kfd_open(ag)) return 1;
     HIP(hipHostMalloc(&tick, 1 << 16, hipHostMallocCoherent)); HIP(hipHostMalloc(&endp, PG, hipHostMallocCoherent));
     uint64_t *g; HIP(hipMalloc(&g, DATA)); HIP(hipMemset(g, 0, DATA)); HIP(hipDeviceSynchronize()); const uint64_t src = reinterpret_cast<uint64_t>(g);
@@ -208,9 +218,40 @@ int main(int argc, char **argv) {
             if (b) queue_state(o); return !b;
         };
         bool go_on = run('L', CPU, 4096, 4096, 200, 16);
+        if (read && go_on) {                                                       // 4. the peer's memory -> window -> GPU memory
+            const uint64_t seed = 1024, rc = csr_read(q, RD_CTL); uint64_t *rf; HIP(hipHostMalloc(&rf, PG, hipHostMallocCoherent)); *rf = 0; std::vector<uint64_t> back(DATA / 8);   // seed: a class whose lines never look like a header (lost_beat/predict.py)
+            const std::vector<uint32_t> C{RD_READS, RD_RA_READS, RD_FAILED, RD_SLOT_WAIT}; auto rcnt = [&] { std::vector<uint64_t> v; for (uint32_t c : C) v.push_back(csr_read(q, c)); return v; };
+            auto peer_fill = [&](uint64_t win) { Cmd c{'F', DATA, seed, win}; Res r{}; return wr_full(fd, &c, sizeof(c)) && rd_full(fd, &go, 1) && rd_full(fd, &r, sizeof(r)); };
+            auto got = [&](uint64_t sz) { HIP(hipMemcpy(back.data(), g, sz, hipMemcpyDeviceToHost)); return wrong(back.data(), sz, seed); };
+            auto line = [&](const char *what, uint64_t sz, uint64_t R, double mn, double p50, uint64_t b, const std::vector<uint64_t> &a, const std::vector<uint64_t> &z, const char *more) {
+                const double n = double(std::max<uint64_t>(z[0] - a[0], 1)); ok &= !b; printf("%s read, %s %8lu B: us min %.2f p50 %.2f = %.2f GB/s at p50; %.0f B a read, %.0f %% from read-ahead, %lu failed, %.0f cycles a read waited for a slot; wrong words %lu%s\n", b ? "FAIL" : "ok  ", what,
+                       (unsigned long) sz, mn, p50, sz / p50 / 1e3, double(sz * R) / n, 100. * double(z[1] - a[1]) / n, (unsigned long) (z[2] - a[2]), double(z[3] - a[3]) / n, (unsigned long) b, more); };
+            for (uint64_t win : {16, 32}) for (uint64_t dmax : {0, 32, 1000}) {    // the answering side's ack window; pages read ahead: default, 32, off
+                if (!go_on || (win == 16 && dmax)) continue;
+                go_on = peer_fill(win); csr_write(q, RD_CTL, rd_ctl_ra(rc, dmax == 1000, dmax == 1000 ? 0 : unsigned(dmax), 0)); char cfg[96]; snprintf(cfg, sizeof(cfg), ", answers' window %lu, read-ahead %s", (unsigned long) win, dmax == 1000 ? "off" : dmax ? "32" : "default");
+                printf("     --%s\n", cfg + 1);
+                for (uint64_t sz : {64ULL, 4096ULL, 16384ULL, 65536ULL, 262144ULL, 1048576ULL, (unsigned long long) DATA}) for (Who who : {best, CPU}) {
+                    if (!go_on || (who == CPU && sz < 1048576)) continue;
+                    const uint64_t R = sz >= DATA ? 4 : sz >= 262144 ? 100 : 400; HIP(hipMemset(g, 0, sz)); HIP(hipDeviceSynchronize()); const auto a = rcnt();
+                    const double x = send(o, who, w, src, sz, 1 << 20, reinterpret_cast<uint64_t>(rf), base, R, rf, rf); base += R; const auto z = rcnt(); std::vector<uint64_t> v(tick, tick + R); std::sort(v.begin(), v.end());
+                    const uint64_t b = x < 0 ? 1 : got(sz); line(who == CPU ? "copy engine (cpu)" : "copy engine (gpu)", sz, R, v[0] / MHZ, v[R / 2] / MHZ, b, a, z, x < 0 ? ", NO FLAG" : ""); if (x < 0) { queue_state(o); go_on = false; }
+                }
+                if (dmax == 32) continue;
+                if (go_on && win == 32 && !dmax) { const auto a = rcnt(); k_load1<<<1, 1>>>(reinterpret_cast<const volatile uint64_t *>(w), g, tick, 2000); HIP(hipDeviceSynchronize()); const auto z = rcnt(); HIP(hipMemcpy(back.data(), g, 16000, hipMemcpyDeviceToHost)); uint64_t b = 0;
+                    for (uint64_t r = 0; r < 2000; r++) b += back[r] != npat((r * 4097 % 1048576) * 8, seed); std::vector<uint64_t> v(tick, tick + 2000); std::sort(v.begin(), v.end()); line("one 8 B load at a time", 8, 2000, v[0] / MHZ, v[1000] / MHZ, b, a, z, ""); }
+                for (uint64_t sz : {4096ULL, 65536ULL, 1048576ULL, 16777216ULL}) if (go_on) {
+                    const uint64_t R = 5; HIP(hipMemset(g, 0, sz)); HIP(hipDeviceSynchronize()); std::vector<double> v; const auto a = rcnt();
+                    for (uint64_t k = 0; k < R; k++) { const auto t0 = clk::now(); k_load<<<int(std::min<uint64_t>(sz / 2048, 2048)), 256>>>(reinterpret_cast<const volatile uint64_t *>(w), g, sz / 8); HIP(hipDeviceSynchronize()); v.push_back(us(t0, clk::now())); }
+                    const auto z = rcnt(); std::sort(v.begin(), v.end()); line("GPU loads (incl. launch)", sz, R, v[0], v[R / 2], got(sz), a, z, "");
+                }
+            }
+            csr_write(q, RD_CTL, rc); go_on = go_on && ok;
+        }
+        if (!read) {
         for (uint64_t win : {16, 32}) for (uint64_t sz : {0ULL, 64ULL, 256ULL, 1024ULL, 4096ULL, 8192ULL, 16384ULL, 65536ULL, 262144ULL, 1048576ULL, 4194304ULL}) if (win == 16 || sz >= 65536) go_on = go_on && run('L', best, sz, 1 << 20, 2100, win);
         for (uint64_t win : {16, 32}) for (uint64_t pc : {4096ULL, 65536ULL, 1048576ULL}) for (int k = 0; k < 3; k++) go_on = go_on && run('S', best, DATA, pc, 1, win);
         for (int k = 0; k < 3; k++) go_on = go_on && run('S', CPU, DATA, 1 << 20, 1, 32);
+        }
         csr_write(q, TX_CTL, win0); Cmd z{'Q', 0, 0, 0}; wr_full(fd, &z, sizeof(z)); for (int i : {1, 2}) release_window(q, i); for (int i : {2, 3}) release_export(q, i); ok &= go_on;
     }
 out:
