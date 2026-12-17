@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
     std::vector<std::pair<uint32_t, const char *>> w;
     for (int i = 1; i < argc; i++) w.push_back({uint32_t(std::strtoul(argv[i], nullptr, 0)), ""});
     if (w.empty()) w = dflt;
-    coyote::cThread t(0, getpid(), 0, nullptr, "loom_fpga");
+    coyote::cThread t(0, getpid(), 0, nullptr, getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga");      // LOOM_DEV: the card
     for (const auto &[word, name] : w)
         printf("%u %s %lu\n", word, name, (unsigned long) t.getCSR(word));
     return 0;

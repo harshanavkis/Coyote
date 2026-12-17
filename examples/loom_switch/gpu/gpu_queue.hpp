@@ -109,7 +109,7 @@ static uint64_t *host_page(coyote::cThread &t, uint64_t **g) {                  
 #include <thread>
 __global__ void k_flusher(uint32_t *stop, uint64_t *n) { uint64_t k = 0; while (!__atomic_load_n(stop, __ATOMIC_RELAXED)) { SYS_RELEASE(); k++; __builtin_amdgcn_s_sleep(8); } *n = k; }
 struct Flusher {
-    enum Mode { NONE, BARRIER, KERNEL } mode = NONE; std::atomic<bool> run{false}; std::atomic<uint64_t> count{0}; std::thread th; hsa_queue_t *hq = nullptr; hipStream_t st = nullptr; uint32_t *stop_ = nullptr; uint64_t *n_ = nullptr;
+    enum Mode { NONE, BARRIER, KERNEL } mode = NONE; double gap_us = getenv("LOOM_FLUSH_GAP") ? atof(getenv("LOOM_FLUSH_GAP")) : 0; std::atomic<bool> run{false}; std::atomic<uint64_t> count{0}; std::thread th; hsa_queue_t *hq = nullptr; hipStream_t st = nullptr; uint32_t *stop_ = nullptr; uint64_t *n_ = nullptr;
     static Mode parse(const char *s) { return !s || !strcmp(s, "barrier") ? BARRIER : !strcmp(s, "kernel") ? KERNEL : NONE; }
     static const char *name(Mode m) { return m == BARRIER ? "barrier packets" : m == KERNEL ? "a flushing kernel" : "none"; }
     bool start(hsa_agent_t a, Mode m) {
@@ -125,6 +125,7 @@ struct Flusher {
                 __atomic_store_n(reinterpret_cast<uint16_t *>(p), h, __ATOMIC_RELEASE); hsa_signal_store_screlease(hq->doorbell_signal, hsa_signal_value_t(i));
                 while (run && hsa_signal_wait_scacquire(s, HSA_SIGNAL_CONDITION_LT, 1, 1000000000ULL, HSA_WAIT_STATE_ACTIVE) >= 1) {}
                 count++;
+                if (gap_us > 0) { const auto t0 = clk::now(); while (run && us(t0, clk::now()) < gap_us) _mm_pause(); }      // LOOM_FLUSH_GAP: fewer packets for the command processor
             }
         });
         return true;

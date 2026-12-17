@@ -6,9 +6,13 @@
 //   hipIpcCloseMemHandle, hipFree    give the window / the export back
 // Only writes: RCCL must not read from the peer (NCCL_P2P_READ_ENABLE=0). Two processes (ranks), so every peer is the remote one.
 // env LOOM_RCCL_PEER=server|<ip of the server side>, LOOM_RCCL_PORT, LOOM_DEV=<device prefix> (the card), LOOM_RCCL_FLUSH=barrier|kernel|none (Flusher, gpu_queue.hpp)
+//     LOOM_RCCL_HDP=<us> (0 = off): every <us> the CPU writes this GPU's HDP flush register. The card's writes into this GPU's memory (data, flags, credits) come in through the
+//     GPU's PCIe window and its HDP; RCCL flushes the HDP only for GPUs other than gfx90a/gfx94x, and only when the peer is a GPU. Test: does the receiving side need it?
 #include "../gpu_queue.hpp"
 #include <dlfcn.h>
+#include <atomic>
 #include <map>
+#include <thread>
 #include <mutex>
 using namespace loom_switch;
 namespace {
@@ -16,7 +20,7 @@ constexpr uint64_t MAGIC = 0x4c4f4f4d52434331ULL, SLOT = 16ULL << 20, REACH = 16
 struct Handle { uint64_t magic, ref, len, delta; uint32_t ctid, gpu; };
 static_assert(sizeof(Handle) <= sizeof(hipIpcMemHandle_t), "handle");
 struct Exp { uint32_t idx; uint64_t len; };
-std::mutex mu; coyote::cThread *q = nullptr, *t = nullptr; Flusher *fl; uint64_t win = 0, exported = 0, b0 = 0, p0 = 0, d0 = 0; uint32_t exp_used = 1, win_used = 1, peer_ctid = 0; std::map<void *, Exp> exps; std::map<void *, uint32_t> wins; int gpu = -1;   // index 0 is left out
+std::mutex mu; coyote::cThread *q = nullptr, *t = nullptr; Flusher *fl; uint64_t win = 0, exported = 0, b0 = 0, p0 = 0, d0 = 0; uint32_t exp_used = 1, win_used = 1, peer_ctid = 0; std::map<void *, Exp> exps; std::map<void *, uint32_t> wins; int gpu = -1; std::atomic<bool> hdp_run{false}; std::atomic<uint64_t> hdp_n{0}; std::thread hdp_th;   // index 0 is left out
 template <class F> F real(const char *n) { void *p = dlsym(RTLD_NEXT, n); if (!p) { printf("LOOM-RCCL FAIL: no %s\n", n); _exit(3); } return reinterpret_cast<F>(p); }
 int bit(uint32_t &m) { for (uint32_t i = 0; i < N; i++) if (!(m >> i & 1)) { m |= 1u << i; return int(i); } return -1; }
 bool connect() {                                                                  // once, at the first handle: both ranks make their buffers before they exchange handles
@@ -28,9 +32,12 @@ bool connect() {                                                                
         if (!srv) usleep(250000); try { st = srv ? a->initRDMA(STAGING, port) : a->initRDMA(STAGING, port, pe); } catch (const std::exception &e) { if (srv || k == 40) { printf("LOOM-RCCL FAIL: %s\n", e.what()); return false; } } }
     NHello m{NMAGIC, uint32_t(t->getCtid()), reinterpret_cast<uint64_t>(st), 0, 0, 0}, h{};
     if (!wr_full(fd, &m, sizeof(m)) || !rd_full(fd, &h, sizeof(h)) || h.magic != NMAGIC) { printf("LOOM-RCCL FAIL: no connection to the other rank\n"); return false; }
-    csr_write(*a, RDMA_STAGING_VA, h.staging_va); csr_write(*a, TX_CTL, 32); peer_ctid = h.ctid; win = window_for_gpu(*a, N * SLOT); if (!win) return false;
+    csr_write(*a, RDMA_STAGING_VA, h.staging_va); csr_write(*a, TX_CTL, getenv("LOOM_RCCL_TXWIN") ? uint64_t(atoi(getenv("LOOM_RCCL_TXWIN"))) : 32);      /* LOOM_RCCL_TXWIN: packet limit (default 32) */ peer_ctid = h.ctid; win = window_for_gpu(*a, N * SLOT); if (!win) return false;
     b0 = csr_read(*a, ING_BURSTS); p0 = csr_read(*a, ING_PKT_RDMA); d0 = csr_read(*a, RX_DROP); fl = new Flusher; if (!fl->start(ag, Flusher::parse(getenv("LOOM_RCCL_FLUSH")))) return false;
-    q = a; printf("LOOM-RCCL: GPU %d, card %s, connected; flags pushed out by %s\n", gpu, dev.c_str(), Flusher::name(fl->mode)); return true;
+    const int hus = getenv("LOOM_RCCL_HDP") ? atoi(getenv("LOOM_RCCL_HDP")) : 0; hsa_amd_hdp_flush_t hf{};
+    if (hus > 0) { if (hsa_agent_get_info(ag, hsa_agent_info_t(HSA_AMD_AGENT_INFO_HDP_FLUSH), &hf) != HSA_STATUS_SUCCESS || !hf.HDP_MEM_FLUSH_CNTL) { printf("LOOM-RCCL FAIL: no HDP flush register\n"); return false; }
+        hdp_run = true; volatile uint32_t *reg = hf.HDP_MEM_FLUSH_CNTL; hdp_th = std::thread([reg, hus] { while (hdp_run) { *reg = 1; hdp_n++; const auto t0 = clk::now(); while (us(t0, clk::now()) < hus) _mm_pause(); } }); }
+    q = a; printf("LOOM-RCCL: GPU %d, card %s, connected; flags pushed out by %s; HDP %s\n", gpu, dev.c_str(), Flusher::name(fl->mode), hus > 0 ? ("flushed every " + std::to_string(hus) + " us").c_str() : "not flushed"); return true;
 }
 }
 extern "C" {
@@ -61,5 +68,5 @@ hipError_t hipFree(void *p) {
 }
 // for the test program: PCIe bursts this GPU sent into the window, packets sent to the other card, packets dropped here; 0 = not connected
 int loom_rccl_counts(uint64_t *bursts, uint64_t *packets, uint64_t *drops) { std::lock_guard<std::mutex> l(mu); if (!q) return 0; *bursts = csr_read(*q, ING_BURSTS) - b0; *packets = csr_read(*q, ING_PKT_RDMA) - p0; *drops = csr_read(*q, RX_DROP) - d0; return 1; }
-void loom_rccl_stop() { std::lock_guard<std::mutex> l(mu); if (fl) printf("LOOM-RCCL: %lu flushes\n", (unsigned long) fl->stop()); }
+void loom_rccl_stop() { std::lock_guard<std::mutex> l(mu); if (fl) printf("LOOM-RCCL: %lu flushes\n", (unsigned long) fl->stop()); if (hdp_run) { hdp_run = false; hdp_th.join(); printf("LOOM-RCCL: %lu HDP flushes\n", (unsigned long) hdp_n.load()); } }
 }
