@@ -26,7 +26,7 @@ set -u
 MODE=${1:-regs}; NO_SETPCI=${NO_SETPCI:-0}
 case $MODE in check|hello|offline|serve|all) GPU=1 ;; *) GPU=0 ;; esac
 C=/scratch/harshanavkis/loom-proj/Coyote; J=$C/examples/loom_switch/jigsaw; SW=$J/sw/build; VMD=$(realpath ${VMD:-$J/vm/out})
-IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-w38arb1g/hw/bitstreams/cyt_top.bit}   # the standard image (md5 10e22e59, 8eddad02, 1 GiB pages; w38 until 2026-12-11, c3 until 2026-12-09, f6m until 2026-12-05)
+IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-w38hdr1g/hw/bitstreams/cyt_top.bit}   # the standard image (md5 a0a11524, 821c5010, 1 GiB pages; w38arb1g until 2026-12-17, w38 until 2026-12-11, c3 until 2026-12-09, f6m until 2026-12-05)
 ROSE_IP=131.159.102.21; BDF=${BDF:-0000:e9:00.2}; PORT=${PORT:-22400}
 GIMG=${GIMG:-/scratch/harshanavkis/hvub-gpu-guest}; GSRC=${GSRC:-/scratch/harshanavkis/hvub-gpu-guest}
 if [ $GPU = 1 ]; then RAM_MB=${RAM_MB:-49152}; CPUS=${CPUS:-16}; VMT=${VMT:-3600}; else RAM_MB=${RAM_MB:-120}; CPUS=${CPUS:-2}; VMT=${VMT:-900}; fi

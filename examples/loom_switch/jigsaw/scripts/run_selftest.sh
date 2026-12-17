@@ -11,7 +11,7 @@ set -u
 MODE=${MODE:-selftest}
 H=${1:-rose}; BDF=${2:-0000:e9:00.2}   # e8:00.2 on rose: DMA broken since vfio-pci FLRed it (11-17)
 C=/scratch/harshanavkis/loom-proj/Coyote; SW=$C/examples/loom_switch/jigsaw/sw/build
-IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-w38arb1g/hw/bitstreams/cyt_top.bit}   # the standard image (md5 10e22e59, 8eddad02, 1 GiB pages; w38 until 2026-12-11, c3 until 2026-12-09, f6m until 2026-12-05)
+IMG=${IMG:-/home/harshanavkis/coyote-bitstreams/loom-switch-w38hdr1g/hw/bitstreams/cyt_top.bit}   # the standard image (md5 a0a11524, 821c5010, 1 GiB pages; w38arb1g until 2026-12-17, w38 until 2026-12-11, c3 until 2026-12-09, f6m until 2026-12-05)
 OUT=/home/harshanavkis/loom-experiments/jigsaw/$(date -u +%Y%m%d_%H%M%S)_${MODE}_$H; mkdir -p $OUT
 exec > >(tee $OUT/run.log) 2>&1
 for s in $(ls -t /run/user/$(id -u)/vscode-ssh-auth-sock-* $HOME/.ssh/agent/s.* 2>/dev/null); do

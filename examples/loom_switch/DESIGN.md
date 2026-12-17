@@ -1145,6 +1145,8 @@ limit, the round trip in front of every 32 reads is.
   irq pass; the VM steps pass with the patched guest driver (80,000 + 10,000 copies, 0 failed; the stock one failed 1 of
   8,000, jigsaw/DESIGN.md C7). 4 KiB CPU-store ping-pong p50: 13.9-18.4 us on the old and on the new image (A B A, 4 runs
   each), 10.5 us earlier that night and 9.3 us on 2026-12-10: the hosts, cause not looked for.
+- loom-switch-w38hdr1g is the standard U280 image since 2026-12-17 (owner; `~/loom-experiments/images.sh`, the default
+  IMG of the jigsaw scripts and of scripts/fpga/test_build.sh; w38arb1g before).
 
 ## 34. A GPU's copy engine writes the window, started by the GPU (2026-12-17)
 
