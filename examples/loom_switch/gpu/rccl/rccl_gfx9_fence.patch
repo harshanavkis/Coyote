@@ -1,0 +1,13 @@
+diff --git a/src/device/prims_simple.h b/src/device/prims_simple.h
+index bb9b02b..7410c82 100644
+--- a/src/device/prims_simple.h
++++ b/src/device/prims_simple.h
+@@ -167,7 +167,7 @@ private:
+   inline __device__ void postPeer(bool dataStored) {
+     if (Send && (flags & RolePostSend) && dataStored)
+ #ifdef __GFX9__
+-    __threadfence();
++    __threadfence_system();      // Loom: peer memory may be cached in L2
+ #else
+     __threadfence_system();
+ #endif

@@ -1287,7 +1287,7 @@ What it took:
 
 Not done: more than two GPUs, GPUs in two servers (HACC has one GPU server with U55Cs), a comparison with RCCL.
 
-## 37. Unchanged RCCL that only knows local memory (2026-12-17, built, NOT RUN YET)
+## 37. RCCL that only knows local memory (2026-12-17; RUN 2026-12-18: works with one line changed in RCCL)
 
 Question: is memory access enough for a communication library? RCCL has two ways to another GPU: stores into its memory (same server) and a
 network path with a CPU thread (other server). Over Loom it should need only the first one, for every GPU.
@@ -1295,7 +1295,7 @@ network path with a CPU thread (other server). Over Loom it should need only the
 - RCCL 2.21.5 (ROCm 6.3.3) reaches a peer GPU's memory in one place: the owner calls `hipIpcGetMemHandle`, the peer `hipIpcOpenMemHandle`. `gpu/rccl/libloom_rccl.so`
   (LD_PRELOAD) answers both: the buffer becomes a Loom export, the pointer the peer gets is a Loom window to it. RCCL's library is not changed.
 - RCCL pushes data, flags and credits (`NCCL_P2P_READ_ENABLE=0`); its GPU code then never reads through the window (checked in its source).
-- Flags. RCCL's kernels write back the GPU's L2 before a flag, not after it. A peer GPU's memory is mapped uncached, so for RCCL the flag leaves at once.
+- Flags. (Corrected 2026-12-18, see the results below: on MI210, __GFX9__, RCCL does NOT write back the L2 before a flag.) RCCL's kernels write back the GPU's L2 before a flag, not after it. A peer GPU's memory is mapped uncached, so for RCCL the flag leaves at once.
   Linux 6.8 maps a foreign dma-buf, as Loom's window is, cached and non-coherent, and has no flag for it: the flag would stay in the L2 (seen on
   2026-12-16: up to 2 s). The add-on therefore keeps writing the L2 back from outside (`Flusher` in `gpu/gpu_queue.hpp`: empty HSA barrier packets with a
   system-scope release, or one flushing wave). `gpu/gpu_flags` tests exactly that, without RCCL and without the network.
@@ -1311,3 +1311,18 @@ network path with a CPU thread (other server). Over Loom it should need only the
   With two ranks a gradient is a + b, which has the same bits in every order, so a run over Loom must equal a run without it bit for bit. Each run records per step the loss and
   checksums of the summed gradients and of the weights; `both` makes the reference on one GPU without RCCL. On the CPU (gloo) two ranks and `both` are identical; one flipped
   gradient bit shows in the gradients' checksum, not in the weights' (rounded away).
+- RESULTS on two MI210 with a U55C each, both in one server (2026-12-18):
+  - Unchanged RCCL 2.21.5: right up to 16 KiB (LL protocol: 8 B of data and its flag in one 16 B store), wrong from 256 KiB (Simple: data, then one flag): the receiver
+    reads the old contents of its buffer slot. Cause: for gfx9 RCCL fences before the flag with `__threadfence()` (inside the GPU) instead of `__threadfence_system()`, as peer
+    memory is normally not cached. Loom's window is cached (Linux 6.8 maps the foreign dma-buf so), data and flag both wait in L2, and any write-back takes them out in any order.
+    Not the cause (tested): the HDP, PCIe relaxed ordering of the cards (driver option `relaxed_ordering=0`) and of the GPUs (`strict_order=<GPU slots>`).
+  - ONE LINE in RCCL (`gpu/rccl/rccl_gfx9_fence.patch`, `src/device/prims_simple.h` postPeer: `__threadfence_system()` on gfx9 too): every operation and size right (12 operations,
+    4 B to 64 MiB, 84 of 84 cases per GPU, 7.7 GB through the window). RCCL still uses only its same-server path (P2P/IPC).
+  - SPEED: the add-on's barrier packets (one after another, 156,000/s) kept the GPU's command processor busy, every hop took ~575 us. A pause between them (`LOOM_FLUSH_GAP`,
+    gpu_queue.hpp Flusher): 50 us gives send 4 B 44 us, all-reduce 4 B-1 KiB 76-100 us (RCCL over the server's network card: 108 / 44 us); 64 MiB send 32.5 ms (2.1 GB/s).
+    A flushing kernel (`LOOM_RCCL_FLUSH=kernel`) hangs RCCL.
+  - PyTorch 2.7.1 (`torch_check.py`, the fenced RCCL by LD_PRELOAD before its own): 8 of 8 runs of 200 steps BIT-IDENTICAL to the reference without RCCL; 77-80 ms a step with a
+    pause of 50 us, 71-72 ms with 100 us (network card 37-40 ms).
+  - OPEN: "send both ways" and all-to-all (both GPUs on RCCL's send/receive connections at once, both directions) hang now and then (packet limit 16 or 32 alike); afterwards
+    neither card takes PCIe writes any more (ingress counters stand still, nothing waits, every packet acknowledged) until it is programmed again. Ring collectives never hung.
+
