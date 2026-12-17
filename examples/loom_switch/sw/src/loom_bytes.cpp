@@ -11,8 +11,12 @@
  *      the export and returns the pattern; a read to the end of the line runs past the export and is refused (all
  *      ones). So all ones here = the bridge did not tell the switch the load's size
  *   loads, values: loads of 1, 2, 4 and 8 B at every offset of a line of export 1, against the pattern
+ *   random loads (--rounds N): N times every size at every offset, each from a random line of 12,288 lines of random
+ *      data; wrong bits are counted per bit of the line, both ways (a 1 read as 0, a 0 read as 1)
+ * No load before the stores were found in rose's memory (checked over TCP): a CPU load through a dead link can crash
+ * the host. Stops at the first 8 B load that returns all ones (never in the data).
  *
- *   rose: loom_bytes --mem [--port P]        amy: loom_bytes --probe <rose ip> [--port P]
+ *   rose: loom_bytes --mem [--port P]        amy: loom_bytes --probe <rose ip> [--port P] [--rounds N]
  */
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -41,6 +45,13 @@ constexpr uint64_t STAGING_SIZE = 1ULL << 20, BUF = 2ULL << 20, E1_LEN = 1ULL <<
 constexpr uint64_t ST_BASE = 0x10000, LD_BASE = 0x20000, SNAP = ST_BASE + 256 * 128;   // stores, loads; snapshot
 constexpr uint64_t W2_U = 1ULL << 20;                   // amy: window 2 at uwin 1 MiB
 const unsigned SIZES[4] = {1, 2, 4, 8};
+constexpr uint64_t RND_BASE = 0x40000, RND_LINES = (E1_LEN - RND_BASE) / 64;           // random data (--rounds)
+
+uint64_t mix(uint64_t x) {                              // splitmix64
+    x += 0x9e3779b97f4a7c15ULL; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL; x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+uint8_t rb(uint64_t i) { return uint8_t(mix(i >> 3) >> (8 * (i & 7))); }              // random byte i of export 1
 
 uint8_t pb(uint64_t i) { return uint8_t((i * 7 + 0x11) ^ (i >> 8)); }                 // the pattern
 uint8_t vb(unsigned t, unsigned k, uint64_t at) {                                     // a stored byte, never the pattern
@@ -86,6 +97,7 @@ int run_mem(uint16_t port) {
     if (!staging) { printf("FAIL: initRDMA\n"); return 1; }
     uint8_t *b = static_cast<uint8_t *>(t_data.getMem({coyote::CoyoteAllocType::HPF, BUF}));
     for (uint64_t i = 0; i < BUF; i++) b[i] = pb(i % E1_LEN);
+    for (uint64_t i = RND_BASE; i < E1_LEN; i++) b[i] = rb(i);
     loom_switch::program_export(t_qp, 1, t_data.getCtid(), b, E1_LEN);
     loom_switch::program_export(t_qp, 2, t_data.getCtid(), b + E1_LEN, E2_LEN);
     const int fd = sock("", uint16_t(port + 1));
@@ -123,7 +135,7 @@ uint64_t load(volatile uint8_t *p, unsigned s) {
 }
 uint64_t want(uint64_t at, unsigned s) { uint64_t v = 0; for (unsigned k = 0; k < s; k++) v |= uint64_t(pb(at + k)) << (8 * k); return v; }
 
-int run_probe(const std::string &ip, uint16_t port) {
+int run_probe(const std::string &ip, uint16_t port, uint64_t rounds) {
     coyote::cThread t_qp(0, getpid(), 0, nullptr, "loom_fpga");
     void *staging = t_qp.initRDMA(STAGING_SIZE, port, ip.c_str());
     if (!staging) { printf("FAIL: initRDMA\n"); return 1; }
@@ -158,8 +170,7 @@ int run_probe(const std::string &ip, uint16_t port) {
             }
             _mm_sfence();
         }
-    (void) load(u + LD_BASE, 4);                          // a read after the stores (ordered behind them with step 2)
-    usleep(20000);
+    usleep(20000);                                        // no load here: the link is not checked yet
     c = 'S';
     std::vector<uint8_t> snap(SNAP);
     if (!write_full(fd, &c, 1) || !read_full(fd, snap.data(), SNAP)) { printf("FAIL: snapshot\n"); return 1; }
@@ -186,6 +197,14 @@ int run_probe(const std::string &ip, uint16_t port) {
         n_exact += exact;
     }
     printf(ok ? "U1 STORES PASS (%u of 256 exact)\n" : "U1 STORES FAIL (%u of 256 exact)\n", n_exact);
+
+    if (!ok) {
+        printf("NO LOADS: the stores did not all land\nLOOM BYTES FAIL\n");
+        c = 'D'; write_full(fd, &c, 1); read_full(fd, &c, 1); ::close(fd);
+        loom_switch::release_window(t_qp, 1); loom_switch::release_window(t_qp, 2);
+        t_qp.unmapUwin(); t_qp.connSync(true);
+        return 1;
+    }
 
     // U5: loads at the end of export 2
     printf("U5 loads at the end of export 2 (it ends at %#lx): exact read = the pattern, read to the line's end = all ones\n",
@@ -220,6 +239,39 @@ int run_probe(const std::string &ip, uint16_t port) {
         if (bad) ok = false;
     }
 
+    // random loads: per bit of the line, how often it was read as 1 and as 0, and how often wrong
+    if (rounds) {
+        std::vector<uint64_t> n1(512), n0(512), w10(512), w01(512);
+        uint64_t n = 0, bad = 0, shown = 0;
+        bool dead = false;
+        for (uint64_t q = 0; q < rounds && !dead; q++)
+            for (unsigned k = 0; k < 4 && !dead; k++)
+                for (unsigned o = 0; o + SIZES[k] <= 64; o++) {
+                    const unsigned s = SIZES[k];
+                    const uint64_t at = RND_BASE + 64 * (mix((q << 16) ^ (k << 8) ^ o ^ (1ULL << 60)) % RND_LINES) + o;
+                    const uint64_t got = load(u + at, s);
+                    uint64_t w = 0;
+                    for (unsigned j = 0; j < s; j++) w |= uint64_t(rb(at + j)) << (8 * j);
+                    n++;
+                    for (unsigned j = 0; j < 8 * s; j++) {
+                        const bool wb = w >> j & 1, gb = got >> j & 1;
+                        (wb ? n1 : n0)[8 * o + j]++;
+                        if (wb != gb) (wb ? w10 : w01)[8 * o + j]++;
+                    }
+                    if (got == w) continue;
+                    bad++;
+                    if (shown++ < 24) printf("    round %lu, %u B at byte %u: %#lx want %#lx (xor %#lx)\n", (unsigned long) q, s, o,
+                                             (unsigned long) got, (unsigned long) w, (unsigned long) (got ^ w));
+                    if (s == 8 && got == ~0ULL) { printf("    ALL ONES: stopped\n"); dead = true; break; }
+                }
+        printf("random loads: %lu of %lu wrong (%lu rounds)\n", (unsigned long) bad, (unsigned long) n, (unsigned long) rounds);
+        for (unsigned j = 0; j < 512; j++)
+            if (w10[j] + w01[j])
+                printf("  line bit %3u: a 1 read as 0 %lu of %lu, a 0 read as 1 %lu of %lu\n", j, (unsigned long) w10[j],
+                       (unsigned long) n1[j], (unsigned long) w01[j], (unsigned long) n0[j]);
+        if (bad) ok = false;
+    }
+
     const loom_switch::IngressCounters i1 = loom_switch::IngressCounters::read(t_qp);
     printf("probe (amy) ingress counters (deltas):\n");
     loom_switch::print_ingress_delta(i0, i1);
@@ -239,14 +291,15 @@ int run_probe(const std::string &ip, uint16_t port) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    std::string ip; bool mem = false; uint16_t port = 22500;
+    std::string ip; bool mem = false; uint16_t port = 22500; uint64_t rounds = 0;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--mem") mem = true;
         else if (a == "--probe" && i + 1 < argc) ip = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = uint16_t(atoi(argv[++i]));
+        else if (a == "--rounds" && i + 1 < argc) rounds = strtoull(argv[++i], nullptr, 0);
         else { mem = false; ip.clear(); break; }
     }
-    if (mem == !ip.empty()) { printf("usage: %s --mem [--port P] | --probe <mem host ip> [--port P]\n", argv[0]); return 2; }
-    return mem ? run_mem(port) : run_probe(ip, port);
+    if (mem == !ip.empty()) { printf("usage: %s --mem [--port P] | --probe <mem host ip> [--port P] [--rounds N]\n", argv[0]); return 2; }
+    return mem ? run_mem(port) : run_probe(ip, port, rounds);
 }

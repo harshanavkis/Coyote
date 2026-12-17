@@ -119,9 +119,19 @@ endfunction
 function automatic logic [63:0] word(input int w);
     return 64'hFF << (8*w);
 endfunction
-// What the host-read mock returns for a read at addr
+// What the host-read mock returns for a read at addr (hrnd, T62: random data, every bit of a line 0 and 1 over lines)
+bit hrnd = 0;
 function automatic logic [AXI_DATA_BITS-1:0] hpat(input logic [47:0] addr);
     logic [AXI_DATA_BITS-1:0] d;
+    if (hrnd) begin
+        for (int l = 0; l < 8; l++) begin                   // splitmix64 of the word's address
+            logic [63:0] x;
+            x = 64'(addr) + 64'(8*l) + 64'h9e3779b97f4a7c15;
+            x = (x ^ (x >> 30)) * 64'hbf58476d1ce4e5b9; x = (x ^ (x >> 27)) * 64'h94d049bb133111eb;
+            d[64*l +: 64] = x ^ (x >> 31);
+        end
+        return d;
+    end
     for (int l = 0; l < 8; l++) d[64*l +: 64] = {32'hBEEF_0000 + 32'(l), 32'(addr)};
     return d;
 endfunction
@@ -3327,6 +3337,27 @@ initial begin
     end
     $display("%s T61 a GPU's reads: 4 KiB requests as 256 B pieces, 1-8 open and interleaved, every byte right, read-ahead never slower",
              (errors == e0) ? "ok  " : "FAIL");
+
+    // --- T62 (HACC 2026-12-17, wrong read bits of a U55C image): loom_bytes' loads as the PCIe bridge presents them - one
+    //     load at byte o of a line is a read from o to the line's end - at every byte, from random lines of random data,
+    //     one by one; the far side (loom_rd) answers each. Every byte must be right ---
+    e0 = errors;
+    hrnd = 1;
+    for (int q = 0; q < 16; q++) begin
+        bp = q[0];
+        for (int o = 0; o < 64; o++) begin
+            longint off;
+            off = 64 * longint'($urandom_range(0, 1023)) + o;
+            uread(U3 + off, 0, 6, 1, o);
+            loop_gets("T62", 1);
+            `CHECK(lg_rd.size() == 1 && lg_rd[0].len == 64 - o, $sformatf("T62: a load at byte %0d: the far side's read", o))
+            exp_read($sformatf("T62 round %0d, byte %0d", q, o), off, 0, 6, 1, o);
+            clear();
+        end
+    end
+    bp = 0;
+    hrnd = 0;
+    $display("%s T62 loads at every byte of random lines, random data: 16 x 64 loads right", (errors == e0) ? "ok  " : "FAIL");
 
     if (errors == 0) $display("TB PASS (tb_loom_switch_top)");
     else             $display("TB FAIL (tb_loom_switch_top): %0d errors", errors);
