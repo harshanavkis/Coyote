@@ -807,7 +807,8 @@ int pci_probe(struct pci_dev *pdev, const struct pci_device_id *id) {
     assign_device_id(bd_data);
     
     // PCI capabilities and properties
-	pci_enable_capability(pdev, PCI_EXP_DEVCTL_RELAX_EN);
+	if (relaxed_ordering) pci_enable_capability(pdev, PCI_EXP_DEVCTL_RELAX_EN);
+	else pcie_capability_clear_word(pdev, PCI_EXP_DEVCTL, PCI_EXP_DEVCTL_RELAX_EN);
 	pci_enable_capability(pdev, PCI_EXP_DEVCTL_EXT_TAG);
 	pcie_set_readrq(pdev, 512);
     pci_set_master(pdev);

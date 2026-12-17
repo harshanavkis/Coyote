@@ -88,6 +88,7 @@ extern char *only_slot;
 extern char *mac_addr;
 extern long int eost;
 extern bool en_hmm;
+extern bool relaxed_ordering;
 
 //////////////////////////////////////////////
 //                CONSTANTS                //
