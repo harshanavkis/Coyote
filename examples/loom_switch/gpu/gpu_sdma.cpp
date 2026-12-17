@@ -1,0 +1,218 @@
+// GPU-initiated copy engine into Loom's window (MI210): a GPU kernel writes copy packets into an SDMA queue of its own and rings the queue's
+// doorbell; the copy engine then reads GPU memory and writes the window in order (a GPU's own stores leave scattered, 256 B each).
+//   gpu_sdma local                  0. the queue alone (GPU memory -> host memory, no Loom)   1. -> window -> this host's memory, no network
+//   gpu_sdma net <peer ip> [port]   2. -> window -> network -> another server's memory (gpu_net_peer runs there): latency and 64 MiB streams
+//   gpu_sdma pair <peer ip> [port]  3. as net, into another GPU's memory (gpu_sdma_peer): 4 MiB there, a 64 MiB stream goes over it 16 times
+// env GPU=n (which GPU sends), LOOM_DEV=<device prefix> (which card: the driver INST of a host with two)
+// Who submits: cpu = the CPU writes the packets and rings; gpu = the GPU does both; gpu+cpubell = the GPU writes them, the CPU rings (used if
+// doorbells written by the GPU do not arrive: AMD's ROCM-32598, some slots on MI300).
+// The queue comes from KFD's ioctls directly (kernel 6.8, as the window's mapping). Packets and order of steps as AMD's rocSHMEM src/sdma (MIT).
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <cerrno>
+#include <fcntl.h>
+#include <immintrin.h>
+#include <linux/kfd_ioctl.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <hip/hip_runtime.h>
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
+#include <coyote/cThread.hpp>
+#include "loom_switch.hpp"
+#include "gpu_net.hpp"
+using clk = std::chrono::steady_clock;
+static double us(clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::micro>(b - a).count(); }
+#define HIP(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { printf("FAIL: %s: %s\n", #x, hipGetErrorString(e_)); exit(1); } } while (0)
+#define SYS_RELEASE() __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "")
+constexpr uint64_t RING = 1ULL << 20, DBPAGE = 8192;                                // the ring; a process's doorbells of one GPU (1024 of 8 B)
+constexpr double MHZ = 25;                                                         // wall_clock64 on gfx90a (measured in gpu_net)
+
+// ---------------------------------------------------------------- the queue, usable from the CPU and from a kernel
+struct Sq { volatile uint32_t *ring; volatile uint64_t *wptr, *rptr, *db, *req; };  // req: "please ring this" to the CPU (gpu+cpubell)
+__host__ __device__ static inline uint64_t put(const Sq &q, uint64_t at, const uint32_t *p, uint32_t n) {      // n dwords at byte index at; a packet never wraps
+    uint64_t o = at % RING; uint32_t *const ring = const_cast<uint32_t *>(q.ring);          // plain stores: a volatile one makes the GPU wait for each (~0.7 us); the fence after the packets waits once
+    if (o + 4 * n > RING) { for (uint64_t i = o / 4; i < RING / 4; i++) ring[i] = 0; at += RING - o; o = 0; }  // 0 = NOP
+    for (uint32_t i = 0; i < n; i++) ring[o / 4 + i] = p[i];
+    return at + 4 * n;
+}
+__host__ __device__ static inline uint64_t put_copies(const Sq &q, uint64_t at, uint64_t src, uint64_t dst, uint64_t size, uint64_t piece, uint64_t span) {
+    for (uint64_t o = 0; o < size; o += piece) {
+        const uint64_t s = src + o % span, d = dst + o % span, n = size - o < piece ? size - o : piece;
+        const uint32_t p[7] = {1, uint32_t(n - 1), 0, uint32_t(s), uint32_t(s >> 32), uint32_t(d), uint32_t(d >> 32)};       // COPY_LINEAR
+        at = put(q, at, p, 7);
+    }
+    return at;
+}
+__host__ __device__ static inline uint64_t put_flag(const Sq &q, uint64_t at, uint64_t a, uint32_t v) {          // FENCE: v (4 B) to a after the copies
+    const uint32_t p[4] = {5, uint32_t(a), uint32_t(a >> 32), v}; return put(q, at, p, 4);
+}
+__global__ void k_fill(volatile uint64_t *d, uint64_t words, uint64_t s) {
+    const uint64_t n = uint64_t(blockDim.x) * gridDim.x;
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < words; i += n)
+        d[i] = (0x4c4f4f4d00000000ULL + s * 0x1000000000ULL) ^ (i * 0x9E3779B97F4A7C15ULL);
+}
+// One work-item: rounds times {the copies, the flag, the doorbell, wait for the echo}. tick = each round's time, 0 = no echo in 4 s
+__global__ void k_send(Sq q, uint64_t at, uint64_t src, uint64_t dst, uint64_t size, uint64_t piece, uint64_t span, uint64_t flag, uint64_t base, uint64_t rounds, int bell, uint64_t *echo, uint64_t *tick, uint64_t *end) {
+    for (uint64_t r = 1; r <= rounds; r++) {
+        const uint64_t v = base + r, a = wall_clock64(); bool dead = false;
+        at = put_flag(q, put_copies(q, at, src, dst, size, piece, span), flag, uint32_t(v)); SYS_RELEASE();
+        *q.wptr = at; SYS_RELEASE(); if (bell) *q.db = at; else *q.req = at; SYS_RELEASE();
+        while (__atomic_load_n(echo, __ATOMIC_ACQUIRE) != v) if (wall_clock64() - a > uint64_t(4e6 * MHZ)) { dead = true; break; }
+        tick[r - 1] = dead ? 0 : wall_clock64() - a; *end = at; SYS_RELEASE(); if (dead) break;
+    }
+}
+
+struct Kfd { int fd = -1; uint32_t gpu_id = 0; uint8_t *db = nullptr; } K;
+static bool kfd_open(hsa_agent_t a) {
+    uint32_t node = 0; char path[128]; hsa_agent_get_info(a, hsa_agent_info_t(HSA_AMD_AGENT_INFO_DRIVER_NODE_ID), &node);
+    snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%u/gpu_id", node);
+    if (FILE *f = fopen(path, "r")) { if (fscanf(f, "%u", &K.gpu_id) != 1) K.gpu_id = 0; fclose(f); }
+    K.fd = ::open("/dev/kfd", O_RDWR | O_CLOEXEC); if (K.fd < 0 || !K.gpu_id) { printf("FAIL: /dev/kfd: %s, gpu_id %u\n", strerror(errno), K.gpu_id); return false; }
+    return true;
+}
+static bool kfd_map(uint64_t handle) {
+    kfd_ioctl_map_memory_to_gpu_args mp{}; mp.handle = handle; mp.device_ids_array_ptr = reinterpret_cast<uint64_t>(&K.gpu_id); mp.n_devices = 1;
+    if (ioctl(K.fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &mp) || mp.n_success != 1) { printf("FAIL: KFD map to GPU: %s\n", strerror(errno)); return false; }
+    return true;
+}
+struct Queue { Sq q{}; uint32_t id = 0; uint64_t at = 0; void *mem = nullptr; };
+static bool queue_make(Queue &o) {      // ring and pointers in coherent host memory; the doorbell page mapped for the CPU and for the GPU
+    HIP(hipHostMalloc(&o.mem, RING + 4096, hipHostMallocCoherent)); memset(o.mem, 0, RING + 4096); uint8_t *m = static_cast<uint8_t *>(o.mem), *p = m + RING;
+    kfd_ioctl_create_queue_args c{}; c.ring_base_address = reinterpret_cast<uint64_t>(m); c.write_pointer_address = reinterpret_cast<uint64_t>(p); c.read_pointer_address = reinterpret_cast<uint64_t>(p + 64);
+    c.ring_size = uint32_t(RING); c.gpu_id = K.gpu_id; c.queue_type = KFD_IOC_QUEUE_TYPE_SDMA; c.queue_percentage = 100; c.queue_priority = 7;
+    if (ioctl(K.fd, AMDKFD_IOC_CREATE_QUEUE, &c)) { printf("FAIL: KFD create SDMA queue: %s\n", strerror(errno)); return false; }
+    o.id = c.queue_id; o.at = 0;
+    if (!K.db) {
+        uint8_t *va = static_cast<uint8_t *>(loom_switch::reserve_va(DBPAGE));
+        kfd_ioctl_alloc_memory_of_gpu_args al{}; al.va_addr = reinterpret_cast<uint64_t>(va); al.size = DBPAGE; al.gpu_id = K.gpu_id;
+        al.flags = uint32_t(KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL) | uint32_t(KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE) | uint32_t(KFD_IOC_ALLOC_MEM_FLAGS_COHERENT);
+        if (ioctl(K.fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &al)) { printf("FAIL: KFD doorbell page: %s\n", strerror(errno)); return false; }
+        if (mmap(va, DBPAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, K.fd, off_t(c.doorbell_offset & ~(DBPAGE - 1))) != va) { printf("FAIL: mmap of the doorbells: %s\n", strerror(errno)); return false; }
+        if (!kfd_map(al.handle)) return false;
+        K.db = va;
+    }
+    o.q = {reinterpret_cast<volatile uint32_t *>(m), reinterpret_cast<volatile uint64_t *>(p), reinterpret_cast<volatile uint64_t *>(p + 64),
+           reinterpret_cast<volatile uint64_t *>(K.db + (c.doorbell_offset & (DBPAGE - 1))), reinterpret_cast<volatile uint64_t *>(p + 128)};
+    printf("ok   SDMA queue %u, doorbell slot %lu\n", o.id, (unsigned long) ((c.doorbell_offset & (DBPAGE - 1)) / 8)); return true;
+}
+static void queue_drop(Queue &o) { kfd_ioctl_destroy_queue_args d{}; d.queue_id = o.id; if (ioctl(K.fd, AMDKFD_IOC_DESTROY_QUEUE, &d)) printf("     destroy queue %u: %s\n", o.id, strerror(errno)); else (void) hipHostFree(o.mem); }
+static void queue_state(const Queue &o) { printf("     queue %u: written %lu, read by the engine %lu, our index %lu\n", o.id, (unsigned long) *o.q.wptr, (unsigned long) *o.q.rptr, (unsigned long) o.at); }
+
+enum Who { CPU = 0, GPU = 1, GPU_CPUBELL = 2 }; static const char *NAME[] = {"cpu", "gpu", "gpu+cpubell"};
+static uint64_t *tick, *endp, SPAN = DATA;        // SPAN: source and target repeat after this many bytes (pair: the target is 4 MiB)
+// rounds of one transfer by `who`; seen: the echo (or the flag itself) as the CPU sees it, gseen as the GPU does. Returns the time in us, < 0 = no echo
+static double send(Queue &o, Who who, uint64_t src, uint64_t dst, uint64_t size, uint64_t piece, uint64_t flag, uint64_t base, uint64_t rounds, volatile uint64_t *seen, uint64_t *gseen) {
+    const uint64_t last = base + rounds; memset(tick, 0, rounds * 8); *o.q.req = 0; const auto a = clk::now();
+    if (who == CPU) {
+        for (uint64_t r = 1; r <= rounds; r++) {
+            const auto b = clk::now(); o.at = put_flag(o.q, put_copies(o.q, o.at, src, dst, size, piece, SPAN), flag, uint32_t(base + r));
+            _mm_mfence(); *o.q.wptr = o.at; _mm_mfence(); *o.q.db = o.at; _mm_mfence();
+            while (*seen != base + r) if (us(b, clk::now()) > 4e6) return -1;
+            tick[r - 1] = uint64_t(us(b, clk::now()) * MHZ);
+        }
+        return us(a, clk::now());
+    }
+    *endp = o.at; k_send<<<1, 1>>>(o.q, o.at, src, dst, size, piece, SPAN, flag, base, rounds, who == GPU, gseen, tick, endp);
+    for (uint64_t rung = 0; hipStreamQuery(nullptr) != hipSuccess;) if (who == GPU_CPUBELL && *o.q.req != rung) { rung = *o.q.req; *o.q.db = rung; _mm_mfence(); }
+    HIP(hipDeviceSynchronize()); o.at = *endp; return *seen == last && tick[rounds - 1] ? us(a, clk::now()) : -1;
+}
+static uint64_t wrong(const uint64_t *d, uint64_t size, uint64_t s) { uint64_t b = 0; for (uint64_t i = 0; i < size / 8; i++) b += d[i] != npat(i, s); return b; }
+static void fill(uint64_t *g, uint64_t size, uint64_t s) { k_fill<<<int(std::min<uint64_t>(size / 2048 + 1, 4096)), 256>>>(g, size / 8, s); HIP(hipDeviceSynchronize()); }
+
+static hsa_agent_t the_gpu(int n) {
+    std::vector<hsa_agent_t> g; hsa_init();
+    hsa_iterate_agents([](hsa_agent_t a, void *p) { hsa_device_type_t t; hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t);
+        if (t == HSA_DEVICE_TYPE_GPU) static_cast<std::vector<hsa_agent_t> *>(p)->push_back(a); return HSA_STATUS_SUCCESS; }, &g);
+    return g.at(size_t(n));
+}
+static uint64_t window_for_gpu(coyote::cThread &t, uint64_t len) {                 // as gpu_net: KFD imports the driver's dma-buf of the window
+    const int fd = t.exportDmabuf(EXPORT_REGION_UWIN, 0, len); void *va = loom_switch::reserve_va(len);
+    kfd_ioctl_import_dmabuf_args im{}; im.va_addr = reinterpret_cast<uint64_t>(va); im.gpu_id = K.gpu_id; im.dmabuf_fd = uint32_t(fd);
+    if (ioctl(K.fd, AMDKFD_IOC_IMPORT_DMABUF, &im)) { printf("FAIL: KFD import of the window: %s\n", strerror(errno)); return 0; }
+    if (!kfd_map(im.handle)) return 0;
+    printf("ok   window mapped for the GPU and its copy engines: %lu bytes at %p\n", (unsigned long) len, va); return reinterpret_cast<uint64_t>(va);
+}
+static uint64_t *host_page(coyote::cThread &t, uint64_t **g) {                      // a page the card writes and both the CPU and the GPU poll
+    uint64_t *h = static_cast<uint64_t *>(t.getMem({coyote::CoyoteAllocType::HPF, PG})); memset(h, 0, PG);
+    HIP(hipHostRegister(h, PG, hipHostRegisterDefault)); HIP(hipHostGetDevicePointer(reinterpret_cast<void **>(g), h, 0)); return h;
+}
+static std::string lat(uint64_t rounds) {
+    std::vector<double> v; for (uint64_t i = std::min<uint64_t>(100, rounds / 2); i < rounds; i++) v.push_back(tick[i] / MHZ); std::sort(v.begin(), v.end()); char b[96];
+    snprintf(b, sizeof(b), "p0 %.2f p50 %.2f p99 %.2f", v[0], v[v.size() / 2], v[v.size() * 99 / 100]); return b;
+}
+
+// 0. The queue without Loom. Also decides who may ring: a doorbell written by the GPU may not arrive; then the CPU rings the same index (must work)
+static bool queue_test(Queue &o, uint64_t *g, Who &best) {
+    const uint64_t N = 1 << 20; uint64_t *h; HIP(hipHostMalloc(&h, N + PG, hipHostMallocCoherent)); memset(h, 0, N + PG); uint64_t *f = h + N / 8, s = 1; best = CPU;
+    auto one = [&](Who w) {
+        fill(g, N, ++s); const double x = send(o, w, reinterpret_cast<uint64_t>(g), reinterpret_cast<uint64_t>(h), N, 65536, reinterpret_cast<uint64_t>(f), s - 1, 1, f, f); const uint64_t b = wrong(h, N, s);
+        printf("%s queue alone, %-11s: 1 MiB GPU memory -> host memory %.1f us, wrong words %lu%s\n", x < 0 || b ? "FAIL" : "ok  ", NAME[w], x < 0 ? 0. : tick[0] / MHZ, (unsigned long) b, x < 0 ? ", NO FLAG" : ""); return x >= 0 && !b;
+    };
+    if (!one(CPU)) { queue_state(o); return false; }
+    for (int k = 0; k < 4; k++) {
+        if (one(GPU)) { best = GPU; break; }
+        queue_state(o); *o.q.db = o.at; _mm_mfence(); usleep(200000); printf("     the CPU rings the same index: flag %s\n", *f == s ? "arrives, so the GPU's doorbell was lost" : "still missing"); queue_state(o);
+        if (*f != s) return false;
+        if (k < 3) { Queue n; if (!queue_make(n)) break; o = n; }                   // another queue = another doorbell slot; the old one stays until the end
+    }
+    if (best != GPU && one(GPU_CPUBELL)) best = GPU_CPUBELL;
+    (void) hipHostFree(h); return true;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0); const std::string mode = argc > 1 ? argv[1] : ""; using namespace loom_switch;
+    if (mode != "local" && !((mode == "net" || mode == "pair") && argc > 2)) { printf("usage: gpu_sdma local | net|pair <peer ip> [port]\n"); return 2; }
+    const bool pair = mode == "pair", net = pair || mode == "net"; if (pair) SPAN = GPUB; const int gpu = getenv("GPU") ? atoi(getenv("GPU")) : 0; const std::string dev = getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga"; const uint16_t port = argc > 3 ? uint16_t(atoi(argv[3])) : 18950;
+    const hsa_agent_t ag = the_gpu(gpu); HIP(hipSetDevice(gpu)); if (!kfd_open(ag)) return 1;
+    HIP(hipHostMalloc(&tick, 1 << 16, hipHostMallocCoherent)); HIP(hipHostMalloc(&endp, PG, hipHostMallocCoherent));
+    uint64_t *g; HIP(hipMalloc(&g, DATA)); HIP(hipMemset(g, 0, DATA)); HIP(hipDeviceSynchronize()); const uint64_t src = reinterpret_cast<uint64_t>(g);
+    Queue o; Who best; if (!queue_make(o) || !queue_test(o, g, best)) { printf("GPU SDMA FAIL (queue)\n"); return 1; }
+    printf("submitting from now on: %s\n", NAME[best]); bool ok = best != CPU;
+    coyote::cThread q(0, getpid(), 0, nullptr, dev), t(0, getpid(), 0, nullptr, dev); uint64_t *gseen; uint64_t base = 1000;
+    auto cnt = [&] { return std::vector<uint64_t>{csr_read(q, ING_BURSTS), csr_read(q, net ? ING_PKT_RDMA : ING_PKT_LOCAL), csr_read(q, ING_STORES)}; };
+
+    if (!net) {                                                                    // 1. window -> this host's memory
+        uint64_t *h = static_cast<uint64_t *>(t.getMem({coyote::CoyoteAllocType::HPF, DATA})); memset(h, 0, DATA); uint64_t *f = host_page(t, &gseen);
+        program_window(q, 1, false, t.getCtid(), h, DATA, 0); program_window(q, 2, false, t.getCtid(), f, PG, DATA); const uint64_t w = window_for_gpu(q, DATA + (2 << 20)); if (!w) return 1;
+        for (Who who : {CPU, best}) for (uint64_t sz : {4096ULL, 65536ULL, 1048576ULL, (unsigned long long) DATA}) for (uint64_t pc : {4096ULL, 65536ULL, 1048576ULL}) {
+            if (pc > sz || (sz < DATA && pc != std::min<uint64_t>(sz, 65536))) continue;
+            const uint64_t R = sz == DATA ? 3 : 1000; fill(g, sz, base + R); const auto c0 = cnt();
+            const double x = send(o, who, src, w, sz, pc, w + DATA, base, R, f, gseen); usleep(1000); const auto c1 = cnt(); const uint64_t b = wrong(h, sz, base + R); base += R; ok &= x >= 0 && !b;
+            printf("%s local, %-11s %8lu B in %7lu B copies: us %s, %.2f GB/s at p0; %.0f B a burst, %.0f B a packet; wrong words %lu%s\n", x < 0 || b ? "FAIL" : "ok  ", NAME[who], (unsigned long) sz, (unsigned long) pc, lat(R).c_str(),
+                   sz / (*std::min_element(tick, tick + R) / MHZ) / 1e3, double(sz * R) / double(std::max<uint64_t>(c1[0] - c0[0], 1)), double(sz * R) / double(std::max<uint64_t>(c1[1] - c0[1], 1)), (unsigned long) b, x < 0 ? ", NO FLAG" : "");
+            if (x < 0) { queue_state(o); goto out; }
+        }
+        for (int i : {1, 2}) release_window(q, i);
+    } else {                                                                       // 2. -> network -> the peer's memory; its CPU checks and echoes
+        void *st = q.initRDMA(STAGING, port, argv[2]); if (!st) { printf("FAIL: initRDMA\n"); return 1; }
+        uint64_t *e = host_page(t, &gseen); program_export(q, 2, t.getCtid(), e, PG); program_export(q, 3, t.getCtid(), e, PG);       // 3: the peer's unused GPU target
+        const int fd = tcp(argv[2], uint16_t(port + 1)); NHello h{}, m{NMAGIC, uint32_t(t.getCtid()), reinterpret_cast<uint64_t>(st), 0, export_ref(2), export_ref(3)};
+        if (fd < 0 || !rd_full(fd, &h, sizeof(h)) || h.magic != NMAGIC || !wr_full(fd, &m, sizeof(m))) { printf("FAIL: hello\n"); return 1; }
+        csr_write(q, RDMA_STAGING_VA, h.staging_va); const uint64_t win0 = csr_read(q, TX_CTL) & 0xff;
+        program_window(q, 1, true, q.getCtid(), reinterpret_cast<void *>(h.data_ref), SPAN, 0, h.ctid); program_window(q, 2, true, q.getCtid(), reinterpret_cast<void *>(h.flag_ref), PG, DATA, h.ctid);
+        const uint64_t w = window_for_gpu(q, DATA + (2 << 20)); char go; if (!w || !rd_full(fd, &go, 1)) return 1;
+        auto run = [&](char op, Who who, uint64_t sz, uint64_t pc, uint64_t R, uint64_t win) {
+            const uint64_t fs = std::min(sz, SPAN); if (fs) fill(g, fs, base + R); Cmd c{op, fs, base, R}; Res r{}; csr_write(q, TX_CTL, win); if (!wr_full(fd, &c, sizeof(c)) || !rd_full(fd, &go, 1)) return false;
+            const auto c0 = cnt(); const double x = send(o, who, src, w, sz, pc, w + DATA, base, R, e, gseen); if (!rd_full(fd, &r, sizeof(r))) return false; const auto c1 = cnt(); base += R;
+            const bool b = x < 0 || r.bad || r.timeout; ok &= !b; const double mn = *std::min_element(tick, tick + R) / MHZ, pk = double(std::max<uint64_t>(c1[1] - c0[1], 1));
+            if (op == 'L') printf("%s net, %-11s %7lu B, window %2lu: round trip us %s (one way = half), %.0f B a packet; wrong words %lu%s\n", b ? "FAIL" : "ok  ", NAME[who], (unsigned long) sz, (unsigned long) win, lat(R).c_str(), double(sz * R) / pk, (unsigned long) r.bad, x < 0 ? ", NO ECHO" : "");
+            else printf("%s net, %-11s stream %lu MiB in %7lu B copies, window %2lu: %.2f ms = %.2f GB/s incl. echo; %.0f B a burst, %.0f B a packet; wrong words %lu%s\n", b ? "FAIL" : "ok  ", NAME[who], (unsigned long) (sz >> 20), (unsigned long) pc, (unsigned long) win,
+                        mn / 1e3, sz / mn / 1e3, double(sz * R) / double(std::max<uint64_t>(c1[0] - c0[0], 1)), double(sz * R) / pk, (unsigned long) r.bad, x < 0 ? ", NO ECHO" : "");
+            if (b) queue_state(o); return !b;
+        };
+        bool go_on = run('L', CPU, 4096, 4096, 200, 16);
+        for (uint64_t win : {16, 32}) for (uint64_t sz : {0ULL, 64ULL, 256ULL, 1024ULL, 4096ULL, 8192ULL, 16384ULL, 65536ULL, 262144ULL, 1048576ULL, 4194304ULL}) if (win == 16 || sz >= 65536) go_on = go_on && run('L', best, sz, 1 << 20, 2100, win);
+        for (uint64_t win : {16, 32}) for (uint64_t pc : {4096ULL, 65536ULL, 1048576ULL}) for (int k = 0; k < 3; k++) go_on = go_on && run('S', best, DATA, pc, 1, win);
+        for (int k = 0; k < 3; k++) go_on = go_on && run('S', CPU, DATA, 1 << 20, 1, 32);
+        csr_write(q, TX_CTL, win0); Cmd z{'Q', 0, 0, 0}; wr_full(fd, &z, sizeof(z)); for (int i : {1, 2}) release_window(q, i); for (int i : {2, 3}) release_export(q, i); ok &= go_on;
+    }
+out:
+    queue_drop(o); printf("GPU SDMA %s (%s, submitted by %s)\n", ok ? "PASS" : "FAIL", mode.c_str(), NAME[best]); fflush(stdout); return ok ? 0 : 1;
+}

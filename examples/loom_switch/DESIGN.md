@@ -1145,3 +1145,37 @@ limit, the round trip in front of every 32 reads is.
   irq pass; the VM steps pass with the patched guest driver (80,000 + 10,000 copies, 0 failed; the stock one failed 1 of
   8,000, jigsaw/DESIGN.md C7). 4 KiB CPU-store ping-pong p50: 13.9-18.4 us on the old and on the new image (A B A, 4 runs
   each), 10.5 us earlier that night and 9.3 us on 2026-12-10: the hosts, cause not looked for.
+
+## 34. A GPU's copy engine writes the window, started by the GPU (2026-12-17)
+
+**Problem.** A GPU kernel's own stores reach the window as scattered 256 B bursts. The ingress merges only bursts that continue
+each other, so each becomes a packet of 258 B on average, and the ack window (counted in packets, rdma_flow stops at 32) then
+limits a 64 MiB stream to 0.87 GB/s.
+
+**Decision.** For bulk data the kernel does not store the data itself. It writes copy commands into a queue of its own and rings
+the queue's doorbell; the GPU's copy engine (SDMA) reads GPU memory and writes the window in order, and the ingress merges that
+into 4 KiB packets. No change to the switch, the driver or ROCm. Code: `gpu/gpu_sdma.cpp` (modes `local`, `net`, `pair`).
+- The queue comes from KFD's ioctls: `CREATE_QUEUE` (SDMA), and the process's doorbell page allocated and mapped for the GPU
+  (`ALLOC_MEMORY_OF_GPU` with the doorbell flag). ROCm 6.3.3 offers no interface for it; AMD's libraries do the same from ROCm
+  7 on (rocSHMEM `src/sdma`, whose packets and order of steps this follows). The window is mapped for the GPU as before.
+- A transfer = COPY_LINEAR packets, then a FENCE packet that writes the 4 B flag through a second window; then the write
+  pointer and the doorbell, a system-scope fence before each.
+- The command ring is in coherent host memory. It must be written with plain stores and one fence: with volatile stores the GPU
+  waits for every 4 B (a packet took about 5 us, 4 KiB copies 0.86 GB/s instead of 8.48).
+
+**Results** (HACC, MI210, U55C, HACC's switch; every word checked, 0 wrong; runs `~/loom-experiments/hacc/20261217_122727_reads_sdma`
+and `20261217_124048_sdma_pair`). 64 MiB streams from data already in GPU memory, time until the echo is back:
+
+| Target | GPU stores | GPU-started copy engine, 1 MiB copies | 4 KiB copies | CPU-started copy engine |
+|---|---|---|---|---|
+| another server's host memory, ack window 32 | 0.87 GB/s | 12.00 GB/s | 8.48 GB/s | 12.02 GB/s |
+| the same, ack window 16 | 0.44 GB/s | 6.51 GB/s | 5.32 GB/s | - |
+| another GPU's memory over the network, ack window 16 or 32 | - | 12.1 GB/s | 5.1-7.1 GB/s | 12.16 GB/s |
+
+The GPU-memory stream runs 16 times over 4 MiB. Both GPUs and both cards sit in one server there; the data goes out to the switch
+and back. Single transfers of 1 MiB into the other GPU: 106 us until the echo is back, against 735 us one way with stores.
+Small messages to the other server's host memory, round trip with a CPU echo, p50: up to 4 KiB about 20 us against 17-18 us with
+stores; 16 KiB 21 against 28 us, 64 KiB 29 against 92 us. So stores up to about 4 KiB, the copy engine above.
+
+**Not done.** Several GPU threads submitting into one queue (AMD's code has it); the CPU-rings fallback (`gpu+cpubell`) was not
+needed and has not run; a card reading its host is not involved in any of this.
