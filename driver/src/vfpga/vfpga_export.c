@@ -140,6 +140,10 @@ int vfpga_export_dmabuf(struct vfpga_dev *device, uint32_t region, uint64_t offs
             base = device->uwin_phys_addr;
             region_size = device->uwin_size;
             break;
+        case EXPORT_REGION_CNFG_AVX:
+            base = device->vfpga_cnfg_avx_phys_addr;
+            region_size = VFPGA_CTRL_CNFG_AVX_SIZE;
+            break;
         case EXPORT_REGION_PCI_BAR:
             pdev = peer_bar(target, (region >> 8) & 0xff, &base, &region_size);
             if (!pdev)

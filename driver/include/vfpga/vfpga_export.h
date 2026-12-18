@@ -35,6 +35,8 @@
  * declare allow_peer2peer are accepted.
  *
  * @param device vFPGA whose region is exported
+ * EXPORT_REGION_CNFG_AVX exports the vFPGA's config page for 32 B command
+ * writes, so that a GPU can post Coyote commands (RDMA requests) itself.
  * EXPORT_REGION_PCI_BAR exports a BAR of another PCI device instead (e.g. a
  * device driven from another host through Loom windows); the device must be
  * bound to vfio-pci, so no live kernel driver's registers are handed out.

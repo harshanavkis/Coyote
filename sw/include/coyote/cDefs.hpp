@@ -106,6 +106,7 @@ namespace coyote {
 #define EXPORT_REGION_CTRL_USER             0   // the vFPGA's AXI-Lite user control region
 #define EXPORT_REGION_UWIN                  1   // the vFPGA's user data window (EN_UWIN shells)
 #define EXPORT_REGION_PCI_BAR               2   // a BAR of another PCI device bound to vfio-pci (cThread::exportPciBar)
+#define EXPORT_REGION_CNFG_AVX              3   // the vFPGA's config page for 32 B command writes (a GPU posts RDMA requests itself)
 
 // Allocate memory for partial reconfiguration
 #define IOCTL_ALLOC_HOST_RECONFIG_MEM       _IOW('P', 1, unsigned long)

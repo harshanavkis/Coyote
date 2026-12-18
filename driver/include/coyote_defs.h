@@ -465,6 +465,8 @@ extern bool relaxed_ordering;
 #define EXPORT_REGION_UWIN 1        // the vFPGA's user data window (EN_UWIN shells)
 #define EXPORT_REGION_PCI_BAR 2     // a BAR of ANOTHER PCI device bound to vfio-pci (Jigsaw on Loom): region field =
                                     // EXPORT_REGION_PCI_BAR | (bar << 8), arg[3] in = (domain << 16) | (bus << 8) | devfn
+#define EXPORT_REGION_CNFG_AVX 3    // the vFPGA's config page for 256-bit writes (cnfg_slave_avx, MMAP_CNFG_AVX): a GPU posts
+                                    // Coyote commands (RDMA requests) itself, one 32 B write each (GPU-initiated RDMA)
 
 // Reconfiguration IOCTL calls; see reconfig_ops.c for more details
 #define IOCTL_ALLOC_HOST_RECONFIG_MEM _IOW('P', 1, unsigned long)
