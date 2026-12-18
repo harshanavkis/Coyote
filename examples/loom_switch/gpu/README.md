@@ -52,6 +52,7 @@ training on two GPUs over Loom gives **bit-identical** results to the same train
 | 8 | 12-18 | Does RCCL run over Loom while it believes both GPUs are in one server? | `rccl/loom_rccl.cpp`, `rccl/rccl_check.cpp` | yes, with one line changed in RCCL |
 | 9 | 12-18 | Does a real PyTorch training run over it? | `rccl/torch_check.py` | yes, 8 of 8 runs bit-identical |
 | 10 | 12-18 | Does two-way traffic of small GPU stores alone freeze the cards? | `gpu_sdma.cpp` mode `blast` | no |
+| 11 | 12-18 | Does PyTorch get faster if its gradients are summed with the copy engine (experiment 6's method) instead of RCCL? | `rccl/loom_ddp.cpp`, `rccl/torch_check.py` | prepared, not run yet |
 
 ### 3.1 `gpu_loom`: a GPU and one card, no network (12-16)
 
@@ -169,6 +170,37 @@ weights. The reference `both` runs on one GPU without RCCL and adds the two halv
 Both GPUs store into each other's memory at once with 16 B stores of all threads, like RCCL's data, for 20 s, no flags. 3 runs: 0.81-0.90 GB/s
 each way, the link alive after each. So two-way small stores alone do not freeze the cards; the hang of 3.8 needs something of RCCL's.
 
+### 3.11 PyTorch's gradient sums by the copy engine: a DDP communication hook (12-18, prepared, not run)
+
+**Why.** Over Loom a PyTorch step takes 68-80 ms, over the network card 37-40 (3.9). The difference is the all-reduce of the 43.6 MB of
+gradients: RCCL's same-server path sends with the GPU's own 256 B stores (~2 GB/s through Loom), while `gpu_allreduce` (3.6) reaches
+10.1 GB/s with the copy engine. The question: does a step drop towards ~35 ms when the gradients take `gpu_allreduce`'s way, with the
+records still bit-identical to the reference?
+
+**How.** PyTorch's DistributedDataParallel (DDP) sums gradients in buckets (a few MB each) and lets a program replace that sum with a
+"communication hook". `torch_check.py` with `TORCH_HOOK=loom` registers one: it halves each bucket (as DDP's own hook does) and hands it to
+`libloom_ddp.so` (`rccl/loom_ddp.cpp`, loaded with ctypes, no `LD_PRELOAD`). The library runs `gpu_allreduce`'s any-size kernel (`k_big`)
+on the bucket, on a stream of its own, so the backward pass can go on meanwhile. The flags, the copy queue, the barrier and the addition come from
+`gpu_allreduce.hpp`: these parts were moved out of `gpu_allreduce.cpp` unchanged, and the rebuilt `gpu_allreduce` has the same GPU
+instructions as before. What is new in the kernel: buckets of any length (rank 0 sums the first half, rounded to 16 floats, rank 1 the
+rest; the last chunk may be short), and the checks below. RCCL (PyTorch's own, unchanged) stays for everything else (the first broadcast of the
+weights, DDP's 16 KiB buffer broadcast each step). It goes over the **network card**, not over Loom: RCCL's 2 MiB buffers as Loom exports
+would share the card's TLB with the hook's 8 MiB region, and a TLB set needing more than its 4 ways is what freezes the cards in the
+two-way hang (3.8).
+
+**Every sum checked.** The kernel computes a checksum of every number that crosses Loom on both sides: each number's bits times an odd
+weight of its place in the bucket. After every step both ranks exchange them over TCP and compare: numbers sent = numbers the other added,
+sums sent = sums the other received. The addition itself is local and gives the same bits as `a + b` in any order. On top of that, the
+training's records must stay identical to "both", as in 3.9.
+
+**Checked without a GPU (12-18).** The library compiles on HACC's build server. Inside PyTorch's Python it binds to PyTorch's own HIP and
+HSA runtime, one copy of each (`hacc/torch/check_ddp_binding.sh`). The hook's Python part (`TORCH_HOOK=fake`: the same hook, the sum by gloo)
+gives records identical to "both" on the CPU (`hacc/torch/cpu_test.sh`). The run script's new parts (`torch_hook`, `ar`,
+`torch_hook_all`) ran with stubs. Nothing of this ran on a GPU yet.
+
+**To run** (booking of hacc-gpu-u55c-01, `HOOK=8` or `torch_hook_all 8` in a `.cmds` file): `gpu_allreduce` once (the method on this
+link), then "both", RCCL over the network card, RCCL over Loom (pause 100 us), and the hook 8 times, 200 steps each.
+
 ## 4. Changes made to run these
 
 ### 4.1 Coyote driver (`driver/`)
@@ -205,6 +237,11 @@ without it everything above 16 KiB is wrong. No other change to RCCL, ROCm or Py
 | `LOOM_RCCL_TXWIN=<n>` | packet limit of the card (default 32) |
 | `LOOM_RCCL_DRAIN=<cycles>` | Loom's drain threshold (CSR 208; 250,000,000 = 1 s) |
 
+**The DDP hook's library** (`rccl/loom_ddp.cpp` -> `libloom_ddp.so`, 3.11) has its own settings, read by `torch_check.py`: `TORCH_HOOK=loom`,
+`LOOM_DDP_LIB` (the library's path), `LOOM_DEV` (the card), `LOOM_DDP_PORT` (default: PyTorch's port + 6000). Rank 0 sets up the RDMA
+connection as server. Library path: `torch/lib` and the links of the next paragraph, plus `libcoyote.so`. RCCL needs no settings of
+Loom's here; it runs as in the network-card reference.
+
 RCCL itself needs: `NCCL_P2P_READ_ENABLE=0` (RCCL only writes into the other GPU, no reads through the window), `NCCL_SHM_DISABLE=1`,
 `NCCL_PROTO=^LL128`, one channel and `NCCL_BUFFSIZE=1048576` (the card's address translation reaches 16 MiB of GPU memory; RCCL's shared
 buffers are 2 MiB each), `HSA_FORCE_FINE_GRAIN_PCIE=1`. `rccl_check` adds `RCCL_SHOW=1` (say what wrong numbers are), `RCCL_SKIP`
@@ -231,10 +268,11 @@ Loom's registers; `LOOM_DEV` picks the card), `../sw/src/loom_bytes.cpp` and `uw
 | PyTorch training over Loom | works, bit-identical (8 of 8 + 1,000 steps) |
 | RCCL `send both ways`, `all-to-all` | **hangs now and then and freezes the cards** (3.8) |
 | RCCL speed | 2-5 times slower than over the network card: RCCL sends with the GPU's 256 B stores |
+| PyTorch's gradient sums by the copy engine (DDP hook) | prepared and checked without a GPU, not run (3.11) |
 | RCCL as is between the two GPUs on HACC, without Loom | fails (`hipIpcGetMemHandle`), not looked into |
 | Two servers with GPUs, more than two GPUs | not done (HACC has one GPU server with U55Cs) |
 
 ## 6. Build
 
 On a machine with ROCm (HACC's build server for HACC): `make ROCM=/opt/rocm-6.3.3 MARCH=znver2 OUT=out` in this folder builds every
-program, `libloom_rccl.so` and `rccl_check`. `torch_check.py` needs no build (`TORCH_DEVICE=cpu` tests it without a GPU).
+program, `libloom_rccl.so`, `libloom_ddp.so` and `rccl_check`. `torch_check.py` needs no build (`TORCH_DEVICE=cpu` tests it without a GPU).

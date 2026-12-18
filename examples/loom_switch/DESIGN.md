@@ -1287,6 +1287,9 @@ What it took:
 
 Not done: more than two GPUs, GPUs in two servers (HACC has one GPU server with U55Cs), a comparison with RCCL.
 
+Since 2026-12-18 the device parts (flags, the shared copy queue, the barrier, the addition) are in `gpu/gpu_allreduce.hpp`, moved unchanged
+(same GPU instructions); `gpu/rccl/loom_ddp.cpp` uses them to sum PyTorch DDP's gradient buckets (gpu/README.md 3.11).
+
 ## 37. RCCL that only knows local memory (2026-12-17; RUN 2026-12-18: works with one line changed in RCCL)
 
 Question: is memory access enough for a communication library? RCCL has two ways to another GPU: stores into its memory (same server) and a
