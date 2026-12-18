@@ -1025,6 +1025,26 @@ int p2p_attach_dma_buf(struct vfpga_dev *device, int buf_fd, uint64_t vaddr, int
         tmp_sgl = sg_next(tmp_sgl);
     }
 
+    // LOOM LOCAL CHANGE (2026-12-18): report how the buffer lies in bus addresses (runs of consecutive pages), to see whether an
+    // export could be translated by one base address instead of the TLB (examples/loom_switch/DESIGN.md 38). Print only.
+    {
+        uint32_t n_sg = 0, n_runs = n_pages ? 1 : 0, longest = 0, run = n_pages ? 1 : 0, shown = 0;
+        char rs[200]; int rl = 0;
+        for (tmp_sgl = sgl; tmp_sgl; tmp_sgl = sg_next(tmp_sgl)) n_sg++;
+        rs[0] = 0;
+        for (uint32_t i = 1; i <= n_pages; i++) {
+            if (i < n_pages && user_pg->hpages[i] == user_pg->hpages[i - 1] + PAGE_SIZE) { run++; continue; }
+            if (run > longest) longest = run;
+            if (shown < 6 && rl < (int) sizeof(rs) - 40)
+                rl += scnprintf(rs + rl, sizeof(rs) - rl, " %llx+%u", (unsigned long long) user_pg->hpages[i - run], run);
+            shown++;
+            if (i < n_pages) { n_runs++; run = 1; }
+        }
+        pr_info("loom dmabuf: vaddr %llx, %u pages, %u sg entries, %u runs, longest %u pages, 2 MiB-aligned start %d, runs (bus addr+pages):%s%s\n",
+                (unsigned long long) vaddr, n_pages, n_sg, n_runs, longest,
+                n_pages ? (int) ((user_pg->hpages[0] & ((2ULL << 20) - 1)) == 0) : 0, rs, n_runs > 6 ? " ..." : "");
+    }
+
     // Allocate card memory, if available
     if(bd_data->en_mem) {
         user_pg->cpages = vmalloc(n_pages * sizeof(uint64_t));
