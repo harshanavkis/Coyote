@@ -1,0 +1,240 @@
+# GPUs on Loom: what was run, with which code, and what came out
+
+State of 2026-12-18. All GPU work so far ran on AMD MI210 GPUs at ETH's HACC cluster, from 2026-12-16 to 2026-12-18. Details and
+reasoning are in [`../DESIGN.md`](../DESIGN.md) sections 33-37; this page is the overview: every experiment, its code, its result, and
+every change that was needed to make it run.
+
+**In one paragraph.** A GPU can use Loom's window like the memory of a GPU in the same server: its own stores, its copy engine, its loads
+all work, every word checked. The copy engine moves 10-12 GB/s through Loom, the GPU's own stores less than 1 GB/s. On top of that, RCCL
+(AMD's NCCL) runs over Loom while it believes both GPUs are in one server, with **one line changed** in RCCL, and an unchanged PyTorch
+training on two GPUs over Loom gives **bit-identical** results to the same training without RCCL. Open: RCCL's two-way send/receive
+(`send both ways`, `all-to-all`) sometimes hangs and freezes the cards.
+
+## 1. The setup
+
+- **Hardware.** One HACC server with two MI210 GPUs and two Alveo U55C cards, each card on the 100 G switch. Every "GPU to GPU" result
+  below therefore has **both GPUs and both cards in one server**: GPU 0 - card A - switch - card B - GPU 1. The data really crosses the
+  network, but there is no second server. A few experiments used a second HACC server with one U55C ("another server").
+- **Loom image.** U55C: `loom-u55c-w38hdr1g2` (with the lost-beat fix of DESIGN.md 33; the image before it read host memory wrong,
+  DESIGN.md 35). Ack window (`TX_CTL`, packets in flight) 32 on both cards unless said otherwise.
+- **Software.** ROCm 6.3.3 as installed on HACC (not changed), Linux 6.8. PyTorch 2.7.1 for ROCm 6.3 in a Python environment of its own.
+- **Run scripts.** They name HACC's servers and addresses and so are not in this repository; they live in the private
+  `loom-experiments` repository under `hacc/` (`hacc/gpu/gpu_pair_run.sh` sets up both cards and runs any of the experiments below,
+  `hacc/gpu/build.sh` builds this folder on HACC's build server, `hacc/torch/` installs and checks PyTorch). Their run folders
+  (`hacc/2026121x_*`) hold every log mentioned here.
+
+## 2. How a GPU reaches Loom (the basics every program here uses)
+
+- **The window as GPU memory.** The card's driver exports Loom's window (the "uwin", a part of the card's BAR) as a dma-buf. The program
+  hands that dma-buf to the GPU driver with KFD's own ioctls (`AMDKFD_IOC_IMPORT_DMABUF`, `MAP_MEMORY_TO_GPU`), and the GPU can then
+  store to and load from it like memory. ROCm's own interface (`hsa_amd_interop_map_buffer`) refuses a foreign dma-buf, so the programs
+  call KFD directly (`window_for_gpu` in `gpu_queue.hpp`). No change to ROCm or to the GPU driver.
+- **GPU memory as a target.** The other way round, a GPU buffer is exported with `hsa_amd_portable_export_dmabuf` and imported into the
+  card's address translation (`cThread::importDmabuf`), so the card can write into GPU memory.
+- **The window is cached in the GPU.** Linux 6.8 maps a foreign dma-buf into the GPU *cached* (in its L2). A store to the window can stay
+  in the L2 for up to 2 seconds until something writes the L2 back. Every program here therefore issues a system-scope release
+  (`__builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "")`) after its data and again after its flag. This one fact caused the RCCL problems below.
+- **Two ways to send.** (a) The GPU's own stores: they leave in scattered 256 B pieces, one network packet each; the ack window of 32
+  packets then limits a stream to about 0.9 GB/s. (b) The GPU's copy engine (SDMA), started by the GPU itself through a queue the program
+  creates with KFD ioctls: it writes in order, Loom merges that into 4 KiB packets, 10-12 GB/s. The code for (b) is `gpu_queue.hpp`.
+
+## 3. The experiments
+
+| # | Date | Question | Code (this folder) | Result |
+|---|---|---|---|---|
+| 1 | 12-16 | Does a GPU work with Loom's window at all (one card, no network)? | `gpu_loom.cpp` | yes, every direction |
+| 2 | 12-16 | Can the GPU's own stores reach another server? | `gpu_net.cpp`, `gpu_net_peer.cpp` | yes, ~8-9 us one way |
+| 3 | 12-16/17 | GPU to GPU over two cards and the switch | `gpu_pp.cpp`, `gpu_p2p_local.cpp` | yes, 8.4 us for 4 KiB; stream 0.87 GB/s |
+| 4 | 12-16 | Why do long GPU streams lose data? | (Loom's network stack) | a bug in the transmit path, fixed (DESIGN.md 33) |
+| 5 | 12-17 | Can the GPU start its copy engine itself? Reads? Many threads? Both ways? | `gpu_sdma.cpp`, `gpu_sdma_peer.cpp`, `gpu_queue.hpp` | 12.0 GB/s write, 10.3 read, 10.35 each way at once |
+| 6 | 12-17 | An all-reduce of two GPUs, run by the GPUs | `gpu_allreduce.cpp` | 17.9 us (8 B), 10.1 GB/s (64 MiB) |
+| 7 | 12-17/18 | Does a flag stored without a fence leave the GPU? | `gpu_flags.cpp` | no, up to 2 s; with a flusher 2.6-3.5 us |
+| 8 | 12-18 | Does RCCL run over Loom while it believes both GPUs are in one server? | `rccl/loom_rccl.cpp`, `rccl/rccl_check.cpp` | yes, with one line changed in RCCL |
+| 9 | 12-18 | Does a real PyTorch training run over it? | `rccl/torch_check.py` | yes, 8 of 8 runs bit-identical |
+| 10 | 12-18 | Does two-way traffic of small GPU stores alone freeze the cards? | `gpu_sdma.cpp` mode `blast` | no |
+
+### 3.1 `gpu_loom`: a GPU and one card, no network (12-16)
+
+Modes `cpu2gpu` (CPU stores into the window, they land in GPU memory), `gpu2host` (a GPU kernel stores into the window, it lands in host
+memory), `gpu2gpu` (a kernel on GPU 0 stores, it lands in GPU 1's memory), `register` (which ways of giving the GPU the window work: only
+KFD's dma-buf import). All words right. Time from "go" to the flag, p50, without Loom / with Loom: 0 B 3.96 / 5.49 us, 4 KiB 5.20 / 5.91 us,
+64 KiB 24.1 / 27.9 us, 1 MiB 336 / 431 us (one work-group). CPU stores into GPU memory 0.42 GB/s.
+
+### 3.2 `gpu_net`: the GPU's own stores to another server (12-16)
+
+The MI210 stores data and a flag into the window, card A sends them over the switch to another server's host memory, that server's CPU
+(`gpu_net_peer`) echoes the flag, the GPU times it. One way, p50: 0 B 7.76 us, 64-256 B 8.7 us, 4 KiB 9.04 us, 16 KiB 23.4 us, 64 KiB 84.4 us
+(a CPU's 64 B store on the same path: 6.6-6.8 us). All data right.
+
+### 3.3 `gpu_pp`: GPU 0 to GPU 1 over both cards (12-16, 12-17)
+
+Both sides are kernels; data lands in the other GPU's memory, flags in host memory. Needs one card driver per card (section 4.1).
+7 runs passed: 0 B 5.8 us, 4 KiB 8.4 us, 64 KiB 64-77 us; 1 MiB 1,259 us (0.83 GB/s) with ack window 16, 738 us (1.42 GB/s) with 32.
+A stream of stores: 0.44 GB/s (window 16), 0.87 (32), 0.89 (64): 256 B a packet times the window over a ~9.4 us round trip.
+For comparison `gpu_p2p_local`, the two GPUs directly (xGMI bridge, no Loom): 78 GB/s, 0 B 1.6 us, 1 MiB 175 us.
+
+### 3.4 The lost beat (12-16, DESIGN.md 33)
+
+64 MiB GPU streams lost one 64 B beat in their second round, and from then on every line held the next line's data. Cause: a block in the
+network stack's transmit path (`read_request_trimmer.sv`, inherited) took any beat with certain bytes for a read-request header. Fixed in
+the hardware (looks at a packet's first beat only), proven in simulation and on hardware; all images since have the fix.
+
+### 3.5 `gpu_sdma`: the copy engine, started by the GPU (12-17, DESIGN.md 34)
+
+The kernel writes copy commands into an SDMA queue of its own and rings its doorbell. Modes: `local`, `net` (to another server), `pair`
+(into the other GPU's memory), `read`, `readgpu`, `readlim`, `diag` (reads and what limits them), `many` / `manygpu` (many GPU threads
+share one queue), `xchg` (both GPUs at once), `blast` (3.10). 0 wrong words in all of them.
+
+- Writes, 64 MiB: another server's host memory 12.0 GB/s (the CPU starting the same engine: 12.02), the other GPU's memory 12.1 GB/s.
+  1 MiB into the other GPU: 106 us until the echo, against 735 us one way with stores.
+- Reads, 64 MiB: from another server 10.3 GB/s (both ack windows 32), host memory behind the other card 11.9, the other GPU's memory 10.0.
+  Limits found: the reader's ack window (every read request is a packet) and the 32 pages Loom reads ahead.
+- Many threads: 4 KiB messages of 64 threads with one doorbell per work-group: 10.4 GB/s (2.5 M messages/s).
+- Both ways at once (`xchg`): 10.35 GB/s in each direction (one way 12.2), 0 resent packets.
+
+### 3.6 `gpu_allreduce`: an all-reduce run by the GPUs (12-17, DESIGN.md 36)
+
+One kernel per GPU does the whole all-reduce with the copy engine (send half, add, send the sums back); the CPU only starts it. Every sum
+checked every round. 8 B 17.9 us (33.4 us if the CPU drives it), 1 MiB 127 us, 8 MiB 9.9 GB/s, 64-256 MiB 10.1 GB/s (the limit is both ways
+at once, 10.35). A bug found only by repeating: a side may finish only when its own last copies are out too; without that 4 of 8 runs
+were wrong, with it 0 of 8. No comparison with RCCL.
+
+### 3.7 `gpu_flags`: does a flag get out without a fence? (12-17, run 12-18)
+
+A kernel stores a flag into the window without a fence after it, as RCCL does. Alone it takes up to 2 s (p50 1.6 s) to appear: it waits in
+the L2. With a "flusher" from outside the kernel it appears in 3.5 us (a CPU thread sending empty HSA barrier packets with a system-scope
+release) or 2.6 us (a flushing kernel on a stream of its own). This flusher is part of the RCCL add-on (`Flusher` in `gpu_queue.hpp`).
+
+### 3.8 RCCL over Loom (12-18, DESIGN.md 37)
+
+**Idea.** RCCL reaches a GPU in the same server through shared memory: one process exports a buffer (`hipIpcGetMemHandle`), the other
+opens it (`hipIpcOpenMemHandle`), and RCCL's kernels then store data and flags into it. `rccl/loom_rccl.cpp` builds `libloom_rccl.so`,
+which is loaded before RCCL (`LD_PRELOAD`) and answers exactly these calls: the buffer becomes a Loom export, the "opened" pointer is Loom's
+window to it. RCCL is told both GPUs are in one server and only ever uses its same-server path (`P2P/IPC` in its log, `nNodes 1`).
+
+**Test.** `rccl/rccl_check.cpp`: two processes, one per GPU; 12 operations (send each way, send both ways, all-reduce int and float,
+all-gather, reduce-scatter, broadcast and reduce from each side, all-to-all), sizes 4 B to 64 MiB, 12 rounds each with new numbers,
+every value checked on the GPU, and the cards' counters must show at least as much traffic as the operations had to send.
+
+**What happened, in order:**
+1. Unchanged RCCL: everything right up to 16 KiB, wrong values from 256 KiB on. RCCL uses two protocols: up to ~16 KiB each 8 B of data
+   travel with their own flag in one 16 B store (always right); above, a block of data is followed by one flag. The checker showed the
+   wrong values were the old contents of the receiver's buffer slot: the flag had arrived before the data.
+2. Not the cause (each tested): the GPU's HDP buffer (flushed every 1 us), PCIe relaxed ordering of the cards and of the GPUs (switched off
+   with the driver options of section 4.1).
+3. Cause: on MI210 (`__GFX9__`) RCCL fences only inside the GPU (`__threadfence()`) before its flag, because a normal peer GPU's memory is
+   not cached. Loom's window is cached (section 2), so data and flag both wait in the L2 and the flusher writes them out in any order.
+   **Fix: one line in RCCL** (`rccl/rccl_gfx9_fence.patch`: `__threadfence_system()` there, as RCCL already does on every other GPU).
+4. Speed: every hop between the GPUs took ~575 us. The flusher sent 156,000 barrier packets a second and kept the GPU's command processor
+   busy. A pause between them (`LOOM_FLUSH_GAP`) fixed it.
+
+**Results with the fence and a 50 us pause:** 84 of 84 cases right on both GPUs (7.7 GB through Loom, no packet lost); then 8 of 8 repeats
+right, each with the 10 other operations at every size (70 of 70 cases). Times, p50:
+
+| | Over Loom | RCCL over the server's network card (InfiniBand path) |
+|---|---|---|
+| send 4 B / 1 KiB | 44 / 39 us | 108 / 45 us |
+| all-reduce 4 B to 1 KiB | 76-100 us | 44 us |
+| send 64 MiB | 32.5 ms (2.1 GB/s) | 8.6 ms |
+| all-reduce 64 MiB | 48 ms | 8.8 ms |
+
+RCCL as installed on HACC fails between the two GPUs even without Loom (its own `hipIpcGetMemHandle` returns "invalid argument"), so the
+reference is RCCL over the network card. The speed over Loom is limited by the GPU's own 256 B stores (section 2); RCCL never uses the
+copy engine for this path.
+
+**Open: the two-way send/receive hang.** `send both ways` and `all-to-all` (both GPUs on RCCL's send/receive connections, in both
+directions at once) hang now and then (at 16 KiB, 256 KiB). Ring collectives (all-reduce etc.) never hung. What the cards' counters show:
+the RDMA stack of one card stops taking requests (`sq_wr` not ready, CSRs 70 and 72); incoming data for the local GPU and outgoing packets
+share that interface, so both stop; after 10 ms Loom's ingress drains (DRAIN_CTL = CSR 208, `loom_ingress.sv` DRAIN) and drops everything
+until the card is programmed again. With a 1 s drain threshold it drains just the same: the stall is permanent. It is always the card of
+the side set up as RDMA "server" (`LOOM_RCCL_PEER=server`): with the roles swapped the other card drained. Packet limit 16 instead of 32:
+no difference. Not found yet; needs simulation.
+
+### 3.9 PyTorch over Loom (12-18)
+
+`rccl/torch_check.py`: a small transformer (10.9 M weights, 43.6 MB of gradients a step) learns to predict the next byte of PyTorch's own
+source files, DistributedDataParallel on two GPUs. With two GPUs a gradient is a + b, which has the same bits in any order, so a run over
+Loom must equal a run without RCCL bit for bit. Each run records per step: loss, a checksum of the summed gradients, a checksum of the
+weights. The reference `both` runs on one GPU without RCCL and adds the two halves itself.
+
+- Unchanged PyTorch 2.7.1; its RCCL is replaced by the fenced one through `LD_PRELOAD` (section 4.4).
+- Over the network card: identical to the reference (so the GPUs' arithmetic repeats exactly).
+- Over Loom: **8 of 8 runs of 200 steps identical** in every step, plus one run of 1,000 steps (loss 5.81 to 0.83). 8.7 GB of gradients
+  through Loom per run, nothing lost. A step takes 68-80 ms depending on the flusher pause (20 us: 92-95 ms, 50: 77-80, 100: 71-72, 200:
+  69-70, 500: 68), over the network card 37-40 ms, one GPU doing both halves 55 ms.
+- The checker catches a single flipped bit: in a CPU test it showed in the gradient checksum (not in the weights, where it was rounded away).
+
+### 3.10 `gpu_sdma blast`: two-way small stores without RCCL (12-18)
+
+Both GPUs store into each other's memory at once with 16 B stores of all threads, like RCCL's data, for 20 s, no flags. 3 runs: 0.81-0.90 GB/s
+each way, the link alive after each. So two-way small stores alone do not freeze the cards; the hang of 3.8 needs something of RCCL's.
+
+## 4. Changes made to run these
+
+### 4.1 Coyote driver (`driver/`)
+
+| Change | Commit | Why |
+|---|---|---|
+| Export Loom's window (uwin) as a dma-buf; map whole buffers; uwin = upper half of the bypass BAR | 34fa2a9e, de45b0c6, 9eea0e10 (Sept.-Dec.) | the GPU imports the window as a dma-buf (section 2) |
+| Import a dma-buf (here: GPU memory) into the card's address translation, all pages at once | (existing, `vfpga_gup.c`, `tlb_map_gup_all`) | the card writes into GPU memory |
+| **One driver per card** in a host with two: build `INST=b` gives `loom_coyoteb.ko`, module option `slot=` picks the card | fe32fe82 | the driver's buffer tables were indexed by vFPGA and ctid only; two cards under one driver crashed the server (Oops in `tlb_put_user_pages_ctid`) |
+| Module option `relaxed_ordering` (default 1 = as before; 0 clears PCIe relaxed ordering of the card) | 074e0a96 | test of 3.8; did not matter, default kept |
+| Module option `strict_order=<slots>` (clears relaxed ordering of other devices, e.g. the GPUs, while loaded; sets it back on unload) | 074e0a96 | test of 3.8; did not matter |
+
+### 4.2 Loom hardware
+
+The lost-beat fix (3.4, Coyote 0c2938ae / 821c5010) and a fresh U55C build (`loom-u55c-w38hdr1g2`) whose host reads are right (DESIGN.md 35).
+Nothing else was changed in the hardware for the GPUs.
+
+### 4.3 RCCL
+
+RCCL 2.21.5 (branch `rocm-6.3.3`) with **one line** changed: `rccl/rccl_gfx9_fence.patch` (`src/device/prims_simple.h`, `postPeer`).
+Built for gfx90a only (`cmake -DGPU_TARGETS=gfx90a`, ~12 min on HACC's build server, most of it one link step). With this RCCL every RCCL run above passes;
+without it everything above 16 KiB is wrong. No other change to RCCL, ROCm or PyTorch.
+
+### 4.4 The add-on and its settings (`rccl/loom_rccl.cpp` -> `libloom_rccl.so`)
+
+| Setting | Meaning |
+|---|---|
+| `LOOM_RCCL_PEER=server` / `<ip>` | which process sets up the RDMA connection (one `server`, the other its address) |
+| `LOOM_DEV` | the card (`loom_fpga`, `loom_fpgab` with two drivers) |
+| `LOOM_RCCL_PORT` | TCP port of the add-on's own connection set-up |
+| `LOOM_RCCL_FLUSH=barrier` (default) / `kernel` / `none` | how flags are pushed out of the L2 (`kernel` hangs RCCL) |
+| `LOOM_FLUSH_GAP=<us>` | pause between flushes; 50 for small messages, 100-500 for training (0 = the old, slow flood) |
+| `LOOM_RCCL_HDP=<us>` | also flush the GPU's HDP every so often (test only; no effect) |
+| `LOOM_RCCL_TXWIN=<n>` | packet limit of the card (default 32) |
+| `LOOM_RCCL_DRAIN=<cycles>` | Loom's drain threshold (CSR 208; 250,000,000 = 1 s) |
+
+RCCL itself needs: `NCCL_P2P_READ_ENABLE=0` (RCCL only writes into the other GPU, no reads through the window), `NCCL_SHM_DISABLE=1`,
+`NCCL_PROTO=^LL128`, one channel and `NCCL_BUFFSIZE=1048576` (the card's address translation reaches 16 MiB of GPU memory; RCCL's shared
+buffers are 2 MiB each), `HSA_FORCE_FINE_GRAIN_PCIE=1`. `rccl_check` adds `RCCL_SHOW=1` (say what wrong numbers are), `RCCL_SKIP`
+(leave out operations by name, `|`-separated; quote it in a shell) and `RCCL_ONLY` (only the operations whose name contains it).
+
+**With PyTorch** the wheel brings its own RCCL and HIP. Load `LD_PRELOAD=libloom_rccl.so:librccl.so.1` (the fenced RCCL first, PyTorch's
+calls then go to it), and give the add-on PyTorch's own HIP under the names it asks for: links `libamdhip64.so.6`, `libhsa-runtime64.so.1`,
+`librocm_smi64.so.7`, `librocprofiler-register.so.0` to the files in `torch/lib`, first in `LD_LIBRARY_PATH`. With the system's ROCm in the
+path instead, the process holds two HIP runtimes (checked with the loader's `LD_DEBUG=bindings`).
+
+### 4.5 Other code changed for this
+
+`gpu_queue.hpp` (the GPU's own copy queue, the window as GPU memory, the flusher with `LOOM_FLUSH_GAP`), `../sw/src/csrs.cpp` (read any of
+Loom's registers; `LOOM_DEV` picks the card), `../sw/src/loom_bytes.cpp` and `uwin_pingpong.cpp` (take their card from `LOOM_DEV`).
+
+## 5. What works and what does not
+
+| | State |
+|---|---|
+| GPU stores, loads and copy engine through Loom, every word checked | works |
+| GPU to GPU over two cards and the switch | works (both GPUs in one server) |
+| All-reduce run by the GPUs | works, 10.1 GB/s |
+| RCCL over Loom, all collectives, sends one way | works with one line changed in RCCL; 8 of 8 repeats |
+| PyTorch training over Loom | works, bit-identical (8 of 8 + 1,000 steps) |
+| RCCL `send both ways`, `all-to-all` | **hangs now and then and freezes the cards** (3.8) |
+| RCCL speed | 2-5 times slower than over the network card: RCCL sends with the GPU's 256 B stores |
+| RCCL as is between the two GPUs on HACC, without Loom | fails (`hipIpcGetMemHandle`), not looked into |
+| Two servers with GPUs, more than two GPUs | not done (HACC has one GPU server with U55Cs) |
+
+## 6. Build
+
+On a machine with ROCm (HACC's build server for HACC): `make ROCM=/opt/rocm-6.3.3 MARCH=znver2 OUT=out` in this folder builds every
+program, `libloom_rccl.so` and `rccl_check`. `torch_check.py` needs no build (`TORCH_DEVICE=cpu` tests it without a GPU).
