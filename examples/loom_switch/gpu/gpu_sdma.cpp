@@ -13,6 +13,8 @@
 //   gpu_sdma manygpu <peer ip> [port]  as many, into / from the other GPU's memory (gpu_sdma_peer), 4 MiB a round
 //   gpu_sdma xchg server|<peer ip> [port]  two of these, each with a GPU and a card: both GPUs write into the other's memory at the same time, every round
 //                                      as long as the slower direction; and one direction alone
+//   gpu_sdma blast server|<peer ip> [port]  as xchg, but the GPUs' own 16 B stores (all threads, as RCCL's Simple), both at once, for BLAST_S s (20), no flags:
+//                                      does the link survive two-way traffic of small pieces? (RCCL's both-way send/receive froze the cards on 2026-12-18)
 //   gpu_sdma diag                   5. what limits reads, no network: round trip of one load and copy engine rate with 1, 2, 4 queues, from host memory of
 //                                      each socket and from the card (a local window: the switch answers a read of it at once, with all ones)
 // env GPU=n (which GPU sends), LOOM_DEV=<device prefix> (which card: the driver INST of a host with two)
@@ -39,6 +41,12 @@
 #include <coyote/cThread.hpp>
 #include "loom_switch.hpp"
 #include "gpu_queue.hpp"
+__global__ void k_blast(uint4 *w, uint64_t n16, int passes, uint64_t p0) {      // every thread 16 B stores, then one system release per block (writes the L2 back)
+    for (int p = 0; p < passes; p++) {
+        for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n16; i += uint64_t(gridDim.x) * blockDim.x) w[i] = make_uint4(uint32_t(i), uint32_t(p0 + p), 0x4c4f4f4du, uint32_t(i >> 32));
+        __syncthreads(); if (threadIdx.x == 0) SYS_RELEASE(); __syncthreads();
+    }
+}
 __global__ void k_fill(volatile uint64_t *d, uint64_t words, uint64_t s) {
     const uint64_t n = uint64_t(blockDim.x) * gridDim.x;
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < words; i += n)
@@ -166,8 +174,8 @@ static bool queue_test(Queue &o, uint64_t *g, Who &best) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0); const std::string mode = argc > 1 ? argv[1] : ""; using namespace loom_switch;
-    if (mode != "local" && mode != "diag" && !((mode == "net" || mode == "pair" || mode == "read" || mode == "readgpu" || mode == "readlim" || mode == "many" || mode == "manygpu" || mode == "xchg") && argc > 2)) { printf("usage: gpu_sdma local | diag | xchg server|<peer ip> | net|pair|read|readgpu|readlim|many|manygpu <peer ip> [port]\n"); return 2; }
-    const bool rgpu = mode == "readgpu", pair = mode == "pair" || rgpu || mode == "manygpu" || mode == "xchg", lim = mode == "readlim", read = mode == "read" || rgpu || lim, diag = mode == "diag", crowd = mode == "many" || mode == "manygpu", net = pair || read || crowd || mode == "net"; if (pair) SPAN = GPUB; const int gpu = getenv("GPU") ? atoi(getenv("GPU")) : 0; const std::string dev = getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga"; const uint16_t port = argc > 3 ? uint16_t(atoi(argv[3])) : 18950;
+    if (mode != "local" && mode != "diag" && !((mode == "net" || mode == "pair" || mode == "read" || mode == "readgpu" || mode == "readlim" || mode == "many" || mode == "manygpu" || mode == "xchg" || mode == "blast") && argc > 2)) { printf("usage: gpu_sdma local | diag | xchg|blast server|<peer ip> | net|pair|read|readgpu|readlim|many|manygpu <peer ip> [port]\n"); return 2; }
+    const bool rgpu = mode == "readgpu", pair = mode == "pair" || rgpu || mode == "manygpu" || mode == "xchg" || mode == "blast", lim = mode == "readlim", read = mode == "read" || rgpu || lim, diag = mode == "diag", crowd = mode == "many" || mode == "manygpu", net = pair || read || crowd || mode == "net"; if (pair) SPAN = GPUB; const int gpu = getenv("GPU") ? atoi(getenv("GPU")) : 0; const std::string dev = getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga"; const uint16_t port = argc > 3 ? uint16_t(atoi(argv[3])) : 18950;
     const hsa_agent_t ag = the_gpu(gpu); HIP(hipSetDevice(gpu)); if (!kfd_open(ag)) return 1;
     HIP(hipHostMalloc(&tick, 1 << 16, hipHostMallocCoherent)); HIP(hipHostMalloc(&endp, PG, hipHostMallocCoherent));
     uint64_t *g; HIP(hipMalloc(&g, DATA)); HIP(hipMemset(g, 0, DATA)); HIP(hipDeviceSynchronize()); const uint64_t src = reinterpret_cast<uint64_t>(g);
@@ -197,7 +205,7 @@ int main(int argc, char **argv) {
             if (hm) { HIP(hipHostUnregister(hm)); munmap(hm, DATA); }
         }
         release_window(q, 1);
-    } else if (mode == "xchg") {
+    } else if (mode == "xchg" || mode == "blast") {
         const bool srv = !strcmp(argv[2], "server"); void *st = srv ? q.initRDMA(STAGING, port) : q.initRDMA(STAGING, port, argv[2]); if (!st) { printf("FAIL: initRDMA\n"); return 1; }
         uint64_t *d = nullptr, boff = 0; int bfd = -1; HIP(hipMalloc(&d, GPUB)); HIP(hipMemset(d, 0, GPUB)); HIP(hipDeviceSynchronize());
         if (hsa_amd_portable_export_dmabuf(d, GPUB, &bfd, &boff) != HSA_STATUS_SUCCESS || boff) { printf("FAIL: GPU memory as a target\n"); return 1; }
@@ -207,6 +215,16 @@ int main(int argc, char **argv) {
         csr_write(q, RDMA_STAGING_VA, h.staging_va); const uint64_t win0 = csr_read(q, TX_CTL) & 0xff; std::vector<uint64_t> back(GPUB / 8); csr_write(q, TX_CTL, 32);
         program_window(q, 1, true, q.getCtid(), reinterpret_cast<void *>(h.data_ref), GPUB, 0, h.ctid); program_window(q, 2, true, q.getCtid(), reinterpret_cast<void *>(h.flag_ref), PG, DATA, h.ctid);
         const uint64_t w = window_for_gpu(q, DATA + (2 << 20)); auto meet = [&] { char b = 1; return wr_full(fd, &b, 1) && rd_full(fd, &b, 1); }; bool go_on = w != 0;
+        if (mode == "blast") {      // both GPUs at once, no flags; a kernel that does not end within 10 s = the stores are stuck
+            const double secs = getenv("BLAST_S") ? atof(getenv("BLAST_S")) : 20; uint64_t passes = 0; if (!go_on || !meet()) go_on = false; const auto t0 = clk::now();
+            while (go_on && us(t0, clk::now()) < secs * 1e6) {
+                k_blast<<<1024, 256>>>(reinterpret_cast<uint4 *>(w), GPUB / 16, 50, passes); const auto a = clk::now(); hipError_t e;
+                while ((e = hipStreamQuery(0)) == hipErrorNotReady) if (us(a, clk::now()) > 10e6) { printf("FAIL blast: 50 passes did not finish in 10 s (the stores are stuck)\n"); go_on = false; break; }
+                if (go_on && e != hipSuccess) HIP(e); if (go_on) passes += 50;
+            }
+            const double sec = us(t0, clk::now()) / 1e6; printf("%s blast: %lu passes of %lu KiB in %.1f s = %.2f GB/s this way, both GPUs at once\n", go_on ? "ok  " : "FAIL", (unsigned long) passes, (unsigned long) (GPUB >> 10), sec, double(passes) * double(GPUB) / sec / 1e9);
+            ok &= go_on; if (go_on) go_on = meet();
+        } else
         for (uint64_t sz : {65536ULL, 1048576ULL, 4194304ULL, (unsigned long long) DATA}) for (int both : {0, 1}) {
             const uint64_t R = sz == DATA ? 10 : 500, in = std::min(sz, SPAN), seed = base + R + (srv ? 500000 : 0), his = base + R + (srv ? 0 : 500000), mine = srv && !both ? 0 : sz, got = !srv && !both ? 0 : sz;
             if (mine) fill(g, in, seed); if (!go_on || !meet()) { go_on = false; break; }
