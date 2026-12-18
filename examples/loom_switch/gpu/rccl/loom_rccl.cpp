@@ -20,7 +20,12 @@ namespace {
 constexpr uint64_t MAGIC = 0x4c4f4f4d52434331ULL, SLOT = 16ULL << 20, REACH = 16ULL << 20; constexpr uint32_t N = 16;      // a window's place in the uwin; what the card's TLB holds in 4 KiB pages
 struct Handle { uint64_t magic, ref, len, delta; uint32_t ctid, gpu; };
 static_assert(sizeof(Handle) <= sizeof(hipIpcMemHandle_t), "handle");
-struct Exp { uint32_t idx; uint64_t len; };
+struct Exp { uint32_t idx; uint64_t len; uint64_t cva; };          // cva: the address the card's TLB knows the export by (DESIGN.md 38)
+// Card-side addresses (2026-12-18): RCCL's buffers have GPU addresses where more than four 2 MiB buffers can share one half of the card's 4 KiB TLB
+// (1024 sets x 4 ways, set = VA bits 21..12): then landings miss, wait for the driver, and the two-way hang follows (DESIGN.md 38). So each export
+// is imported at its own address in one reserved, 1 GiB-aligned block, 2 MiB slots back to back: the block's 16 MiB fill every set exactly 4 times.
+// Slots are not reused (an import is not detached at hipFree); past 8 slots, or a buffer that does not start its dma-buf, the GPU's address as before.
+constexpr uint64_t CSLOT = 2ULL << 20; constexpr int NSLOT = 8; uint8_t *cblk = nullptr; int cnext = 0;
 std::mutex mu; coyote::cThread *q = nullptr, *t = nullptr; Flusher *fl; uint64_t win = 0, exported = 0, b0 = 0, p0 = 0, d0 = 0; uint32_t exp_used = 1, win_used = 1, peer_ctid = 0; std::map<void *, Exp> exps; std::map<void *, uint32_t> wins; int gpu = -1, cfd = -1; std::atomic<bool> hdp_run{false}; std::atomic<uint64_t> hdp_n{0}; std::thread hdp_th;   // index 0 is left out
 template <class F> F real(const char *n) { void *p = dlsym(RTLD_NEXT, n); if (!p) { printf("LOOM-RCCL FAIL: no %s\n", n); _exit(3); } return reinterpret_cast<F>(p); }
 int bit(uint32_t &m) { for (uint32_t i = 0; i < N; i++) if (!(m >> i & 1)) { m |= 1u << i; return int(i); } return -1; }
@@ -48,8 +53,12 @@ hipError_t hipIpcGetMemHandle(hipIpcMemHandle_t *out, void *p) {
     if (it == exps.end()) {
         int fd = -1; uint64_t off = 0; const hsa_status_t s = hsa_amd_portable_export_dmabuf(bp, len, &fd, &off); const int i = bit(exp_used);
         if (s != HSA_STATUS_SUCCESS || i < 0 || len > SLOT) { printf("LOOM-RCCL FAIL: export of %zu bytes (status %d, export %d of %u)\n", len, int(s), i, N); return hipErrorUnknown; }
-        t->importDmabuf(fd, static_cast<char *>(bp) - off); program_export(*q, uint32_t(i), t->getCtid(), bp, len); it = exps.emplace(bp, Exp{uint32_t(i), len}).first; exported += len;
-        printf("LOOM-RCCL: export %d = my buffer %p, %zu KiB%s\n", i, static_cast<void *>(bp), len >> 10, exported > REACH ? " (more than the card's TLB holds: slow, page faults)" : "");
+        const int ns = int((len + CSLOT - 1) / CSLOT); const bool cs = !off && cnext + ns <= NSLOT; if (cs && !cblk) cblk = static_cast<uint8_t *>(reserve_va(NSLOT * CSLOT));
+        uint8_t *const cva = cs ? cblk + uint64_t(cnext) * CSLOT : static_cast<uint8_t *>(bp); if (cs) cnext += ns;
+        t->importDmabuf(fd, cs ? static_cast<void *>(cva) : static_cast<void *>(static_cast<char *>(bp) - off)); program_export(*q, uint32_t(i), t->getCtid(), cva, len);
+        it = exps.emplace(bp, Exp{uint32_t(i), len, reinterpret_cast<uint64_t>(cva)}).first; exported += len;
+        printf("LOOM-RCCL: export %d = my buffer %p, %zu KiB, the card sees it at %p%s%s\n", i, static_cast<void *>(bp), len >> 10, static_cast<void *>(cva),
+               cs ? "" : " (its GPU address: no card-side slot left)", exported > REACH ? " (more than the card's TLB holds: slow, page faults)" : "");
     }
     Handle h{MAGIC, reinterpret_cast<uint64_t>(export_ref(it->second.idx)), it->second.len, uint64_t(static_cast<char *>(p) - static_cast<char *>(bp)), uint32_t(t->getCtid()), uint32_t(gpu)}; memset(out, 0, sizeof(*out)); memcpy(out, &h, sizeof(h)); return hipSuccess;
 }

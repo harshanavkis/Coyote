@@ -69,7 +69,7 @@ extern "C" {
 // after RCCL has made its buffers (DDP's first broadcast): the region, its export and a window to the other rank's region, in the add-on's connection
 int loom_ddp_init() {
     using namespace ddp; std::lock_guard<std::mutex> l(mu); if (!q || cfd < 0) { printf("LOOM-DDP FAIL: the add-on is not connected (RCCL over Loom must run first)\n"); return 0; }
-    int used[1024] = {}; for (auto &[p, e] : exps) for (uint64_t va = reinterpret_cast<uint64_t>(p); va < reinterpret_cast<uint64_t>(p) + e.len; va += 4096) used[va >> 12 & 1023]++;
+    int used[1024] = {}; for (auto &[p, e] : exps) for (uint64_t va = e.cva; va < e.cva + e.len; va += 4096) used[va >> 12 & 1023]++;      // card-side addresses (loom_rccl.cpp)
     int most[2] = {0, 0}; for (int i = 0; i < 1024; i++) most[i >> 9] = std::max(most[i >> 9], used[i]); const int h = most[1] < most[0];
     if (most[h] + 1 > 4) { printf("LOOM-DDP FAIL: RCCL's exports fill %d and %d ways of the card's TLB sets, no room for the region\n", most[0], most[1]); return 0; }
     uint8_t *m = nullptr; HIP(hipExtMallocWithFlags(reinterpret_cast<void **>(&m), REG, hipDeviceMallocFinegrained));
