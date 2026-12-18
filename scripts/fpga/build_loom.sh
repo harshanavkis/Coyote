@@ -37,11 +37,12 @@ case $WHAT in
             STD=(-DACK_GAP_CYCLES=16 -DBUILD_SHELL=1 -DBUILD_STATIC=0
                  -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-switch-w38/static -DSTATIC_DMA=qdma
                  -DBPSS_BAR_BITS=38) ;;
-    # The RDMA baseline on the U55C: the same static and settings as switch55, so both images fit the same cards and driver
+    # The RDMA baseline on the U55C: the settings of switch55, so both images fit the same cards and driver. A FULL build (static + shell,
+    # ~9 h), as every working U55C image: linking this shell into the saved U55C static fails in placement (dec18_u55c_rdma, 2026-12-18:
+    # Place 30-99, locked LUT pins on inst_static/inst_cnvrt_static/.../decouple[2])
     rdma55) DEV=u55c; HW=examples/09_perf_rdma/hw
-            STD=(-DACK_GAP_CYCLES=16 -DBUILD_SHELL=1 -DBUILD_STATIC=0
-                 -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-u55c-w38arb1g/static -DSTATIC_DMA=qdma
-                 -DBPSS_BAR_BITS=38 -DTLBL_BITS=30) ;;
+            STD=(-DACK_GAP_CYCLES=16 -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-u55c-w38arb1g/static -DSTATIC_DMA=qdma
+                 -DBPSS_BAR_BITS=38 -DTLBL_BITS=30 -DBUILD_STATIC=1 -DBUILD_SHELL=0) ;;
     ce)     DEV=v80;  HW=examples/loom_ce/hw
             STD=(-DBUILD_SHELL=1 -DBUILD_STATIC=0
                  -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-ce-static_ot16/static -DBUILD_OPT=1) ;;
