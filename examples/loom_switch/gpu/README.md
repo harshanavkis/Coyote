@@ -52,7 +52,7 @@ training on two GPUs over Loom gives **bit-identical** results to the same train
 | 8 | 12-18 | Does RCCL run over Loom while it believes both GPUs are in one server? | `rccl/loom_rccl.cpp`, `rccl/rccl_check.cpp` | yes, with one line changed in RCCL |
 | 9 | 12-18 | Does a real PyTorch training run over it? | `rccl/torch_check.py` | yes, 8 of 8 runs bit-identical |
 | 10 | 12-18 | Does two-way traffic of small GPU stores alone freeze the cards? | `gpu_sdma.cpp` mode `blast` | no |
-| 11 | 12-18 | Does PyTorch get faster if its gradients are summed with the copy engine (experiment 6's method) instead of RCCL? | `rccl/loom_ddp.cpp`, `rccl/torch_check.py` | prepared, not run yet |
+| 11 | 12-18 | Does PyTorch get faster if its gradients are summed with the copy engine (experiment 6's method) instead of RCCL? | `rccl/loom_ddp.cpp`, `rccl/torch_check.py` | yes: 71 -> 40 ms a step (36 with a longer flusher pause), as fast as the network card; bit-identical |
 
 ### 3.1 `gpu_loom`: a GPU and one card, no network (12-16)
 
@@ -178,7 +178,7 @@ Both GPUs store into each other's memory at once with 16 B stores of all threads
 each way, the link alive after each. So two-way small stores alone do not freeze the cards; the hang of 3.8 needs something of RCCL's (it was: more
 exports than the card's TLB holds in one half of its sets, 3.8).
 
-### 3.11 PyTorch's gradient sums by the copy engine: a DDP communication hook (12-18, prepared, not run)
+### 3.11 PyTorch's gradient sums by the copy engine: a DDP communication hook (12-18)
 
 **Why.** Over Loom a PyTorch step takes 68-80 ms, over the network card 37-40 (3.9). The difference is the all-reduce of the 43.6 MB of
 gradients: RCCL's same-server path sends with the GPU's own 256 B stores (~2 GB/s through Loom), while `gpu_allreduce` (3.6) reaches
@@ -206,15 +206,33 @@ through Loom) and compares: numbers sent = numbers the other added, sums sent = 
 gives the same bits as `a + b` in any order. After every step `torch_check.py` asks whether any bucket differed and stops at the first.
 On top of that, the training's records must stay identical to "both", as in 3.9.
 
-**Checked without a GPU (12-18).** The add-on with the hook compiles on HACC's build server. Inside PyTorch's Python it binds to PyTorch's
-own HIP and HSA runtime, one copy of each, RCCL still takes `hipIpc*` from it, and the hook's functions are visible
-(`hacc/torch/check_binding.sh`). The hook's Python part (`TORCH_HOOK=fake`: the same hook, the sum by gloo) gives records identical to
-"both" on the CPU (`hacc/torch/cpu_test.sh`). The run script's new parts (`torch_hook`, `ar`, `torch_hook_all`) ran with stubs.
-Nothing of this ran on a GPU yet.
+**Placement, as run.** The card sees the region at an address the add-on chooses (reserved, never used by the CPU or the GPU), in the free half
+of the table; the GPU's own address of the region does not matter. A first version took the GPU's address and asked the GPU for 2 MiB blocks
+until one fell into the free half: on HACC all 32 tries fell into the same half, and the run stopped before sending anything (hook_2).
+In 6 of the 8 runs after it, RCCL's four buffers had all landed in one half (4 of 4 ways), so the placement is needed.
 
-**To run** (booking of hacc-gpu-u55c-01, `HOOK=8` or `torch_hook_all 8` in a `.cmds` file): `gpu_allreduce` once (the method on this
-link), then "both", RCCL over the network card (today's way to another GPU, the speed reference), RCCL over Loom (pause 100 us), and RCCL
-over Loom with the hook 8 times, 200 steps each.
+**Results** (12-18, hacc-gpu-u55c-01, image `loom-u55c-w38hdr1g2`, run `hacc/20261218_1440_hook`; 200 steps, p50 of each rank):
+
+| Gradient sums by | ms a step | Runs | Records vs "both" |
+|---|---|---|---|
+| RCCL over Loom (the GPU's own stores), flusher pause 100 us | 71.2-71.8 | 2 | identical |
+| **the hook over Loom (copy engine)**, RCCL over Loom for the rest, pause 100 us | **39.4-41.3** | 9 | identical, every sum checked |
+| the hook, pause 500 us | 35.8-38.0 | 2 | identical, every sum checked |
+| RCCL over the server's network card (speed reference) | 36.3-41.1 | 3 | identical |
+| one GPU computing both halves, no RCCL | 55.0 | 1 | (the reference) |
+
+- The hook passed 9 of 9 runs with the region in the free half, plus one run of 1,000 steps (loss 5.81 to 0.83), each bit-identical to "both"
+  in every step. All 598 sums of each run were checked by both GPUs, 0 wrong. 8.7 GB through Loom per run, 0 packets dropped or resent.
+- A gradient bucket's sum: 2.8 MB in 0.39 ms (7.0 GB/s), 12.4 MB in 1.33 ms (9.4 GB/s), 28.4 MB in 3.3 ms (8.5 GB/s); `gpu_allreduce` on the same
+  link before: 10.0 GB/s at 8-256 MiB.
+- Packets: the same 8.7 GB take 2.3 million packets with the copy engine and 36.5 million with RCCL's stores (~3.7 KiB against ~240 B a packet).
+- The flusher (the add-on's thread that pushes RCCL's flags out of the GPU's cache, 3.8) still runs with the hook, for RCCL's small
+  broadcasts; a pause of 500 us instead of 100 saved ~3-4 ms a step in 2 runs. Not repeated further (booking given back early).
+- Checked before without a GPU: the add-on with the hook binds to PyTorch's own HIP (`hacc/torch/check_binding.sh`); the hook's Python
+  part gives records identical to "both" on the CPU (`TORCH_HOOK=fake`, `hacc/torch/cpu_test.sh`).
+
+**Run** (`gpu_pair_run.sh`): `HOOK=8` (or `torch_hook_all 8` in a `.cmds` file) = `gpu_allreduce` once, "both", RCCL over the network card,
+RCCL over Loom, the hook 8 times; `HOOK_GAP=<us>` sets the flusher pause of the hook runs.
 
 ## 4. Changes made to run these
 
@@ -282,7 +300,7 @@ Loom's registers; `LOOM_DEV` picks the card), `../sw/src/loom_bytes.cpp` and `uw
 | PyTorch training over Loom | works, bit-identical (8 of 8 + 1,000 steps) |
 | RCCL `send both ways`, `all-to-all` | **hangs now and then** when more than four of a GPU's six exports share one half of the card's TLB; cause found, fix in the RTL (`RX_CTL`), not built yet (3.8, DESIGN.md 38) |
 | RCCL speed | 2-5 times slower than over the network card: RCCL sends with the GPU's 256 B stores |
-| PyTorch's gradient sums by the copy engine (DDP hook) | prepared and checked without a GPU, not run (3.11) |
+| PyTorch's gradient sums by the copy engine (DDP hook), everything over Loom | works: 9 of 9 runs + 1,000 steps bit-identical, 40 ms a step (36 with pause 500 us) against 71 with RCCL's stores and 36-41 over the network card (3.11) |
 | RCCL as is between the two GPUs on HACC, without Loom | fails (`hipIpcGetMemHandle`), not looked into |
 | Two servers with GPUs, more than two GPUs | not done (HACC has one GPU server with U55Cs) |
 

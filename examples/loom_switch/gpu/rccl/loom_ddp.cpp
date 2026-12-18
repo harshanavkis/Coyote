@@ -6,7 +6,9 @@
 //   2. add what arrived to my part        3. my part, now sums -> its sums slot, and a flag to myself behind it (my copy is out)
 //   4. the other's sums -> my bucket; only then the slot takes the next chunk.
 // The card writes a 2 MiB region of fine-grained GPU memory: 8 slots of 112 KiB for numbers, 8 for sums, the flags. The card's TLB has 1024 sets x 4 ways (key = VA bits
-// 21..12, 4 KiB entries); RCCL's buffers are exports too, so the region is placed in the half of the sets (VA bit 21) where RCCL's exports leave a way free.
+// 21..12, 4 KiB entries); RCCL's buffers are exports too, so the region is placed in the half of the sets (VA bit 21) where RCCL's exports leave a way free:
+// the card sees the region at an address of the add-on's choice (reserved, never touched by the CPU or the GPU), not at the GPU's own. The GPU's allocations of
+// 2 MiB came in one half only on HACC (12-18 hook_2: 32 of 32), so the GPU's address cannot be used for this.
 // Every sum checked: each number that crosses Loom is counted on both sides with a checksum (its bits times an odd weight of its place in the bucket). At the end of each
 // bucket the kernel copies its four checksums into the other GPU's region (copy engine, through Loom) and compares: numbers sent = numbers the other added, sums sent =
 // sums the other received. The addition itself is local (mine + the other's: the same bits as a + b in any order).
@@ -70,18 +72,17 @@ int loom_ddp_init() {
     int used[1024] = {}; for (auto &[p, e] : exps) for (uint64_t va = reinterpret_cast<uint64_t>(p); va < reinterpret_cast<uint64_t>(p) + e.len; va += 4096) used[va >> 12 & 1023]++;
     int most[2] = {0, 0}; for (int i = 0; i < 1024; i++) most[i >> 9] = std::max(most[i >> 9], used[i]); const int h = most[1] < most[0];
     if (most[h] + 1 > 4) { printf("LOOM-DDP FAIL: RCCL's exports fill %d and %d ways of the card's TLB sets, no room for the region\n", most[0], most[1]); return 0; }
-    uint8_t *m = nullptr; std::vector<void *> spare; for (int k = 0; k < 32 && !m; k++) { void *x = nullptr; HIP(hipExtMallocWithFlags(&x, REG, hipDeviceMallocFinegrained));
-        const uint64_t va = reinterpret_cast<uint64_t>(x); if (va % REG == 0 && int(va >> 21 & 1) == h) m = static_cast<uint8_t *>(x); else spare.push_back(x); }
-    for (void *x : spare) HIP(real<hipError_t (*)(void *)>("hipFree")(x)); if (!m) { printf("LOOM-DDP FAIL: no 2 MiB region in the free half of the TLB\n"); return 0; }
+    uint8_t *m = nullptr; HIP(hipExtMallocWithFlags(reinterpret_cast<void **>(&m), REG, hipDeviceMallocFinegrained));
+    uint8_t *const cva = static_cast<uint8_t *>(reserve_va(2 * REG)) + uint64_t(h) * REG;                      // 1 GiB-aligned + 0 or 2 MiB: VA bit 21 = h
     HIP(hipMemset(m, 0, REG)); HIP(hipDeviceSynchronize()); int fd = -1; uint64_t off = 0; const int e = bit(exp_used), wi = bit(win_used);
     if (hsa_amd_portable_export_dmabuf(m, REG, &fd, &off) != HSA_STATUS_SUCCESS || off || e < 0 || wi < 0) { printf("LOOM-DDP FAIL: export (offset %lu, export %d, window %d)\n", (unsigned long) off, e, wi); return 0; }
-    t->importDmabuf(fd, m); program_export(*q, uint32_t(e), t->getCtid(), m, REG); exported += REG; const uint64_t ref = export_ref(uint32_t(e)); uint64_t his = 0;
+    t->importDmabuf(fd, cva); program_export(*q, uint32_t(e), t->getCtid(), cva, REG); exported += REG; const uint64_t ref = export_ref(uint32_t(e)); uint64_t his = 0;
     if (!wr_full(cfd, &ref, 8) || !rd_full(cfd, &his, 8)) { printf("LOOM-DDP FAIL: the other rank did not answer\n"); return 0; }
     program_window(*q, uint32_t(wi), true, q->getCtid(), reinterpret_cast<void *>(his), REG, uint64_t(wi) * SLOT, peer_ctid); const uint64_t w = win + uint64_t(wi) * SLOT;
     Queue o; if (!queue_make(o)) return 0; const uint64_t M = reinterpret_cast<uint64_t>(m); const bool srv = !strcmp(getenv("LOOM_RCCL_PEER"), "server");
     Hk z{}; z.q = o.q; z.v = M; z.scr = M + SCR; z.flg = M + FLG; z.wv = w; z.wscr = w + SCR; z.wflg = w + FLG; z.rank = srv ? 0 : 1; z.res = z.com = o.at;
     HIP(hipMalloc(&S.a, sizeof(Hk))); HIP(hipMemcpy(S.a, &z, sizeof(z), hipMemcpyHostToDevice)); HIP(hipHostMalloc(&S.rows, RMAX * sizeof(Row), hipHostMallocCoherent)); memset(S.rows, 0, RMAX * sizeof(Row));
-    printf("LOOM-DDP: rank %d, region %p = export %d (TLB: RCCL's exports use up to %d of 4 ways in its sets, %d in the others), window %d; gradient sums by this GPU's copy engine\n", int(z.rank), static_cast<void *>(m), e, most[h], most[1 - h], wi);
+    printf("LOOM-DDP: rank %d, region %p, the card sees it at %p = export %d (TLB: RCCL's exports use up to %d of 4 ways in its sets, %d in the others), window %d; gradient sums by this GPU's copy engine\n", int(z.rank), static_cast<void *>(m), static_cast<void *>(cva), e, most[h], most[1 - h], wi);
     return 1;
 }
 // sum the n floats at p with the other rank's (both call it with the same n, in the same order); queued on stream st, returns at once
