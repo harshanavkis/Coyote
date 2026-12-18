@@ -6,7 +6,7 @@
 #   U280: ~/coyote-bitstreams/<stage_name>/hw/bitstreams/cyt_top.bit (+ .ltx)
 #   V80:  ~/coyote-bitstreams/<stage_name>/cyt_top.pdi
 #
-#   scripts/fpga/wait_build.sh <switch|switch55|ce|rdma> <build_name> [stage_name]
+#   scripts/fpga/wait_build.sh <switch|switch55|ce|rdma|rdma55> <build_name> [stage_name]
 # A static build's checkpoint (checkpoints/static_routed_locked.dcp) is staged too, as
 # <stage_name>/static/static_routed_locked_<device>.dcp (the STATIC_PATH of later shell-only builds).
 #
@@ -19,8 +19,8 @@ WHAT=$1 NAME=$2 STAGE=${3:-}
 case $WHAT in
     switch|switch55) B=$REPO/examples/loom_switch/hw/$NAME; IMG=$B/bitstreams/cyt_top.bit ;;
     ce)     B=$REPO/examples/loom_ce/hw/$NAME;     IMG=$B/bitstreams/cyt_top.pdi ;;
-    rdma)   B=$REPO/examples/09_perf_rdma/hw/$NAME; IMG=$B/bitstreams/cyt_top.bit ;;
-    *) echo "first argument: switch, switch55, ce or rdma" >&2; exit 2 ;;
+    rdma|rdma55) B=$REPO/examples/09_perf_rdma/hw/$NAME; IMG=$B/bitstreams/cyt_top.bit ;;
+    *) echo "first argument: switch, switch55, ce, rdma or rdma55" >&2; exit 2 ;;
 esac
 [ -d "$B" ] || { echo "no build directory $B" >&2; exit 2; }
 

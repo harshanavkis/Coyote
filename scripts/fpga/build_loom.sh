@@ -6,6 +6,7 @@
 #   scripts/fpga/build_loom.sh ce     <build_name> [cmake args...]   # V80,  examples/loom_ce
 #   scripts/fpga/build_loom.sh rdma   <build_name> [cmake args...]   # U280, examples/09_perf_rdma (the RDMA baseline)
 #   scripts/fpga/build_loom.sh switch55 <build_name> [cmake args...] # U55C, examples/loom_switch (HACC)
+#   scripts/fpga/build_loom.sh rdma55 <build_name> [cmake args...]   # U55C, examples/09_perf_rdma (the RDMA baseline on HACC, for GPUs)
 #
 # Extra cmake args come after the standard ones, so they override them.
 # Then: scripts/fpga/wait_build.sh <switch|switch55|ce|rdma> <build_name> [stage_name]
@@ -36,10 +37,15 @@ case $WHAT in
             STD=(-DACK_GAP_CYCLES=16 -DBUILD_SHELL=1 -DBUILD_STATIC=0
                  -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-switch-w38/static -DSTATIC_DMA=qdma
                  -DBPSS_BAR_BITS=38) ;;
+    # The RDMA baseline on the U55C: the same static and settings as switch55, so both images fit the same cards and driver
+    rdma55) DEV=u55c; HW=examples/09_perf_rdma/hw
+            STD=(-DACK_GAP_CYCLES=16 -DBUILD_SHELL=1 -DBUILD_STATIC=0
+                 -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-u55c-w38arb1g/static -DSTATIC_DMA=qdma
+                 -DBPSS_BAR_BITS=38 -DTLBL_BITS=30) ;;
     ce)     DEV=v80;  HW=examples/loom_ce/hw
             STD=(-DBUILD_SHELL=1 -DBUILD_STATIC=0
                  -DSTATIC_PATH=/home/harshanavkis/coyote-bitstreams/loom-ce-static_ot16/static -DBUILD_OPT=1) ;;
-    *) echo "first argument: switch, switch55, ce or rdma" >&2; exit 2 ;;
+    *) echo "first argument: switch, switch55, ce, rdma or rdma55" >&2; exit 2 ;;
 esac
 
 [ -z "$(git -C "$REPO" status --short --untracked-files=no)" ] \
