@@ -52,6 +52,7 @@ training on two GPUs over Loom gives **bit-identical** results to the same train
 | 8 | 12-18 | Does RCCL run over Loom while it believes both GPUs are in one server? | `rccl/loom_rccl.cpp`, `rccl/rccl_check.cpp` | yes, with one line changed in RCCL |
 | 9 | 12-18 | Does a real PyTorch training run over it? | `rccl/torch_check.py` | yes, 8 of 8 runs bit-identical |
 | 10 | 12-18 | Does two-way traffic of small GPU stores alone freeze the cards? | `gpu_sdma.cpp` mode `blast` | no |
+| 12 | 12-18 | Baseline: how fast is GPU-initiated RDMA on the same cards (Coyote's own RDMA, the GPU posts the commands)? | `gpu_rdma.cpp` | prepared, not run (image building) |
 | 11 | 12-18 | Does PyTorch get faster if its gradients are summed with the copy engine (experiment 6's method) instead of RCCL? | `rccl/loom_ddp.cpp`, `rccl/torch_check.py` | yes: 71 -> 40 ms a step (36 with a longer flusher pause), as fast as the network card; bit-identical |
 
 ### 3.1 `gpu_loom`: a GPU and one card, no network (12-16)
@@ -233,6 +234,31 @@ In 6 of the 8 runs after it, RCCL's four buffers had all landed in one half (4 o
 
 **Run** (`gpu_pair_run.sh`): `HOOK=8` (or `torch_hook_all 8` in a `.cmds` file) = `gpu_allreduce` once, "both", RCCL over the network card,
 RCCL over Loom, the hook 8 times; `HOOK_GAP=<us>` sets the flusher pause of the hook runs.
+
+### 3.12 The baseline: GPU-initiated RDMA on the same cards (12-18, prepared, not run)
+
+**Why.** To show what Loom's memory interface gains, the comparison must keep everything else equal and let the GPU start the transfers itself
+in both cases (a CPU in the path would make RDMA look worse for the wrong reason). AMD's library for GPU-driven networking (rocSHMEM GDA) does
+not run on HACC: it builds with ROCm 6.3.3 after one change, but the GPU cannot map the ConnectX's doorbell page there
+(`hacc/20261218_1545_gda`). The baseline is therefore Coyote's own RDMA (`examples/09_perf_rdma`) on the same U55Cs, the same RoCE stack and
+the same switch as Loom: only the interface differs.
+
+| | Loom | GPU-initiated RDMA (`gpu_rdma`) |
+|---|---|---|
+| How the GPU sends | its stores, or its copy engine, into the window | one 32 B command per message into the card's command page |
+| The sender's data | anywhere in GPU memory | in memory the card translates (registered), else a copy first |
+| Arrival | a flag behind the data | a flag behind the data (a second RDMA WRITE; one queue pair delivers in order) |
+
+**How.** A Coyote command is what `cThread::postCmd` writes: source ctrl, source address, destination ctrl, destination address, one 32 B write into
+the vFPGA's 256-bit config page. The driver now exports that page as a dma-buf (`EXPORT_REGION_CNFG_AVX`, Coyote 6ead7d9f) and KFD maps it for the
+GPU (`dmabuf_for_gpu`). The GPU writes the 32 B and writes its L2 back (the page is mapped cached, as Loom's window), so the command leaves as one
+write; before every 8th command it reads the FIFO count as the CPU does. Each side's 8 MiB of fine-grained GPU memory is imported into its card
+and given to `initRDMA`, which exchanges the addresses. Modes: `probe` (the CPU posts one write with `cThread::invoke`, the other GPU checks it;
+then that GPU posts one itself), `lat` (ping-pong 8 B to 64 KiB, one way = round trip / 2, as `gpu_pp` and `gpu_sdma pair` for Loom), `stream`
+(64 MiB in messages of 4 KiB to 1 MiB from one GPU thread, until the echo; the target is checked word by word).
+
+**Image.** A U55C build of `09_perf_rdma` on the same static as the U55C Loom images (`scripts/fpga/build_loom.sh rdma55`, build
+`dec18_u55c_rdma`, started 12-18 16:05 CET). Run: `gpu_pair_run.sh` with `STAGE=<its folder> DRV=<hacc-two-rdma> BYTES=0 WINS= RDMA=n`.
 
 ## 4. Changes made to run these
 

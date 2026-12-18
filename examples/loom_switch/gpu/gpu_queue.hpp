@@ -95,6 +95,12 @@ static uint64_t window_for_gpu(coyote::cThread &t, uint64_t len) {              
     if (!kfd_map(im.handle)) return 0;
     printf("ok   window mapped for the GPU and its copy engines: %lu bytes at %p\n", (unsigned long) len, va); return reinterpret_cast<uint64_t>(va);
 }
+static uint64_t dmabuf_for_gpu(int fd, uint64_t len, const char *what) {           // any dma-buf (e.g. a card's register page, gpu_rdma) mapped for this GPU through KFD
+    void *va = loom_switch::reserve_va(len); kfd_ioctl_import_dmabuf_args im{}; im.va_addr = reinterpret_cast<uint64_t>(va); im.gpu_id = K.gpu_id; im.dmabuf_fd = uint32_t(fd);
+    if (fd < 0 || ioctl(K.fd, AMDKFD_IOC_IMPORT_DMABUF, &im)) { printf("FAIL: KFD import of %s: %s\n", what, strerror(errno)); return 0; }
+    if (!kfd_map(im.handle)) return 0;
+    printf("ok   %s mapped for the GPU: %lu bytes at %p\n", what, (unsigned long) len, va); return reinterpret_cast<uint64_t>(va);
+}
 static uint64_t *host_page(coyote::cThread &t, uint64_t **g) {                      // a page the card writes and both the CPU and the GPU poll
     uint64_t *h = static_cast<uint64_t *>(t.getMem({coyote::CoyoteAllocType::HPF, PG})); memset(h, 0, PG);
     HIP(hipHostRegister(h, PG, hipHostRegisterDefault)); HIP(hipHostGetDevicePointer(reinterpret_cast<void **>(g), h, 0)); return h;
