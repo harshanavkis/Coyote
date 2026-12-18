@@ -211,7 +211,7 @@ of the table; the GPU's own address of the region does not matter. A first versi
 until one fell into the free half: on HACC all 32 tries fell into the same half, and the run stopped before sending anything (hook_2).
 In 6 of the 8 runs after it, RCCL's four buffers had all landed in one half (4 of 4 ways), so the placement is needed.
 
-**Results** (12-18, hacc-gpu-u55c-01, image `loom-u55c-w38hdr1g2`, run `hacc/20261218_1440_hook`; 200 steps, p50 of each rank):
+**Results** (12-18, HACC's GPU server, image `loom-u55c-w38hdr1g2`, run `hacc/20261218_1440_hook`; 200 steps, p50 of each rank):
 
 | Gradient sums by | ms a step | Runs | Records vs "both" |
 |---|---|---|---|
