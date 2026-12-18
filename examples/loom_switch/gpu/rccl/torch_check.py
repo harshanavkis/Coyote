@@ -6,9 +6,9 @@ The record has one line per step: step, this rank's loss, a checksum over the su
 With two ranks a gradient is a + b, and a + b has the same bits in every order: all runs must give IDENTICAL records (cmp), over Loom or not.
 The model learns to predict the next byte of PyTorch's own Python sources (no download, the same text for every run). With libloom_rccl.so loaded before RCCL it also
 asks whether the gradients went through Loom's window. TORCH_DEVICE=cpu: gloo on the CPU, to test this program without a GPU.
-TORCH_HOOK=loom: a DDP communication hook sums each gradient bucket with libloom_ddp.so (gpu_allreduce's method: the GPU starts its copy engine, the flag behind the
-data in the same queue) instead of RCCL's all-reduce; RCCL stays for everything else. After every step both ranks compare checksums of every number and sum that
-crossed Loom (loom_ddp_check). LOOM_DDP_LIB = the library (default libloom_ddp.so on the loader's path), LOOM_DEV = the card, LOOM_DDP_PORT (default port + 6000).
+TORCH_HOOK=loom (with libloom_rccl.so loaded before RCCL): a DDP communication hook sums each gradient bucket with the add-on's loom_ddp_sum (gpu_allreduce's method:
+the GPU starts its copy engine, the flag behind the data in the same queue) instead of RCCL's all-reduce; RCCL, over Loom too, stays for everything else. For every
+bucket the GPUs compare checksums of every number and sum that crossed Loom; after every step this program asks whether any differed (loom_ddp_check).
 TORCH_HOOK=fake: the same hook, but the sum by the process group (gloo / RCCL): tests the hook's Python part without Loom (on the CPU too)."""
 import ctypes, datetime, glob, os, sys, time
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -53,14 +53,15 @@ def checksum(tensors, odd):                                                     
 class LoomSum:
     """DDP communication hook: each bucket is halved (as DDP's own all-reduce hook does; x / 2 and x * 0.5 are the same bits) and summed with the other rank's"""
 
-    def __init__(self, fake, rank, ip, port, dev):
+    def __init__(self, fake, dev):                                                      # after DDP's first broadcast: RCCL's buffers are made, the add-on is connected
         self.fake, self.stream, self.lib = fake, None if dev.type == "cpu" else torch.cuda.Stream(dev), None
         if not fake:
-            self.lib = ctypes.CDLL(os.environ.get("LOOM_DDP_LIB", "libloom_ddp.so"))
+            self.lib = ctypes.CDLL(None)
+            if not hasattr(self.lib, "loom_ddp_init"):
+                sys.exit("FAIL: TORCH_HOOK=loom needs libloom_rccl.so loaded before RCCL (LD_PRELOAD)")
             self.lib.loom_ddp_check.restype = ctypes.c_int64
-            port = int(os.environ.get("LOOM_DDP_PORT", int(port) + 6000))
-            if not self.lib.loom_ddp_init(b"server" if rank == 0 else ip.encode(), port, os.environ.get("LOOM_DEV", "loom_fpga").encode()):
-                sys.exit("FAIL: libloom_ddp could not connect")
+            if not self.lib.loom_ddp_init():
+                sys.exit("FAIL: loom_ddp_init")
 
     def sum_bucket(self, state, bucket):                                                # DDP takes a function (it asks for its __name__), not a callable object
         b = bucket.buffer()
@@ -109,7 +110,7 @@ def main():
         if hook:
             if hook not in ("loom", "fake"):
                 sys.exit(f"FAIL: TORCH_HOOK={hook}: loom or fake")
-            hook = LoomSum(hook == "fake", rank, ip, port, dev)
+            hook = LoomSum(hook == "fake", dev)
             model.register_comm_hook(None, hook.sum_bucket)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
     say(f"{n} weights, {4 * n / 1e6:.1f} MB of gradients a step, {len(text)} bytes of text, {steps} steps")
@@ -120,7 +121,7 @@ def main():
     for r in ranks:
         rec[r].write(f"start - - {checksum(model.parameters(), odd):016x}\n")
     if hook and not both:
-        hook.check()                                                                    # the ranks meet before the first sum (a kernel waits at most 2 s for the other's flags)
+        dist.barrier()                                                                  # the ranks meet before the first sum (a kernel waits at most 2 s for the other's flags)
     for step in range(steps):
         at = torch.randint(len(text) - LENGTH - 1, (2 * BATCH,), generator=torch.Generator().manual_seed(1000 + step))      # both ranks draw the same places, each takes its half
         part = text[at[:, None] + place]
@@ -157,10 +158,8 @@ def main():
     ok &= last < 0.7 * first
     if not both:
         bursts, packets, drops, must = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64(), steps * 4 * n                # each rank has to send at least as much as its gradients
-        lib = hook.lib if hook else c if hasattr(c, "loom_rccl_counts") else None
-        count = lib and (lib.loom_ddp_counts if hook else lib.loom_rccl_counts)
-        if count:
-            g = bool(count(ctypes.byref(bursts), ctypes.byref(packets), ctypes.byref(drops))) and bursts.value * 256 >= must and not drops.value
+        if hasattr(c, "loom_rccl_counts"):
+            g = bool(c.loom_rccl_counts(ctypes.byref(bursts), ctypes.byref(packets), ctypes.byref(drops))) and bursts.value * 256 >= must and not drops.value
             ok &= g
             say(f"{'ok  ' if g else 'FAIL'} through Loom: {bursts.value} bursts (at most 256 B) and {packets.value} packets sent, {drops.value} dropped here; the gradients were {must} bytes = at least {must // 256} bursts")
         else:
@@ -168,7 +167,7 @@ def main():
         if hook and hook.lib:
             g = hook.check() == 0
             ok &= g
-            say(f"{'ok  ' if g else 'FAIL'} every gradient sum of the hook checked on both ranks")
+            say(f"{'ok  ' if g else 'FAIL'} every gradient sum of the hook checked by both GPUs")
             hook.lib.loom_ddp_stop()
         dist.destroy_process_group()
         if hasattr(c, "loom_rccl_stop"):
