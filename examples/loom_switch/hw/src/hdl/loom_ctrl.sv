@@ -37,7 +37,9 @@ import lynxTypes::*;
  *   72/73 (RO) cycles a local / rdma request waited on sq_wr.ready
  *   74 (RO) cycles the ingress had a request while loom_rx's was presented
  *   75 (RO) cycles loom_rx had a request and was not presented (must be 0)
- *   76 RX_CHUNK (RW) [3:0] unused since loom_rx posts one write per packet; reset 1
+ *   76 RX_CTL (RW) [3:0] the most landing writes loom_rx keeps in the shell, posted and not yet
+ *                  complete (loom_rx LIMIT, DESIGN.md 38); 0 = no limit (before 2026-12-18); reset 4.
+ *                  Change it only while nothing arrives. Was RX_CHUNK (unused)
  *   81-84 (RO) the shell's host DMA boundary: 81 beats moved, 82 cycles a
  *      beat waited on the DMA engine, 83 the longest such run, 84 cycles a
  *      write request waited on the engine
@@ -107,7 +109,8 @@ import lynxTypes::*;
  *     loom_rx:  112 bulk packets landed (writes posted), 113 masked writes
  *               landed, 114 packets dropped (no export, out of bounds, bad
  *               message), 115 cycles a write waited on sq_wr, 116 cycles an
- *               announced packet waited on RX_WR_OUTSTANDING, 117 cycles a
+ *               announced packet waited on RX_WR_OUTSTANDING or on the
+ *               landing limit (RX_CTL), 117 cycles a
  *               beat waited for its packet's write to be posted, 118 rq_wr
  *               lost to a full announcement queue (must be 0)
  *     ingress:  119 full (PMTU) rdma packets, 120 partial rdma packets
@@ -170,7 +173,7 @@ module loom_ctrl #(
     output logic [VADDR_BITS-1:0]       exp_base,
     output logic [39:0]                 exp_len,
     output logic [7:0]                  tx_window,
-    output logic [3:0]                  rx_chunk,
+    output logic [3:0]                  rx_land_max,
     output logic [PID_BITS-1:0]         rd_qp_pid,
     output logic                        rd_ra_off,
     output logic                        rd_ra_early,
@@ -272,7 +275,7 @@ localparam integer R_WR_WAIT_LOCAL = 72;
 localparam integer R_WR_WAIT_RDMA  = 73;
 localparam integer R_WR_BLK_ING    = 74;
 localparam integer R_WR_BLK_RX     = 75;
-localparam integer R_RX_CHUNK      = 76;
+localparam integer R_RX_CTL        = 76;
 localparam integer R_HOUT_MOVE     = 81;
 localparam integer R_HOUT_BP       = 82;
 localparam integer R_HOUT_BP_MAX   = 83;
@@ -322,7 +325,7 @@ wire csr_rd  = (axi_araddr[15:12] == 4'd0);
 // take full-strobe writes only.
 // -------------------------------------------------------------------------
 logic [63:0] r_tbl_idx, r_tbl_cfg, r_tbl_pid, r_tbl_base, r_tbl_len, r_tbl_ustart;
-logic [63:0] r_rdma_staging, r_tx_ctl, r_rx_chunk, r_rd_ctl, r_drain_ctl, r_ord_ctl;
+logic [63:0] r_rdma_staging, r_tx_ctl, r_rx_ctl, r_rd_ctl, r_drain_ctl, r_ord_ctl;
 logic [63:0] r_exp_idx, r_exp_cfg, r_exp_pid, r_exp_base, r_exp_len;
 logic [63:0] r_st_sel;
 
@@ -335,7 +338,7 @@ always_ff @(posedge aclk) begin
         r_tbl_ustart <= 0; r_rdma_staging <= 0;
         r_exp_idx <= 0; r_exp_cfg <= 0; r_exp_pid <= 0; r_exp_base <= 0; r_exp_len <= 0;
         r_tx_ctl   <= 64'd16;
-        r_rx_chunk <= 64'd1;
+        r_rx_ctl   <= 64'd4;
         r_rd_ctl   <= 64'd0;
         r_drain_ctl <= 64'd2_500_000;   // 10 ms at 250 MHz
         r_ord_ctl  <= 64'd0;
@@ -350,7 +353,7 @@ always_ff @(posedge aclk) begin
             R_TBL_USTART:   r_tbl_ustart   <= axi_ctrl.wdata;
             R_RDMA_STAGING: r_rdma_staging <= axi_ctrl.wdata;
             R_TX_CTL:       r_tx_ctl       <= axi_ctrl.wdata;
-            R_RX_CHUNK:     r_rx_chunk     <= axi_ctrl.wdata;
+            R_RX_CTL:       r_rx_ctl       <= axi_ctrl.wdata;
             R_RD_CTL:       r_rd_ctl       <= axi_ctrl.wdata;
             R_DRAIN_CTL:    r_drain_ctl    <= axi_ctrl.wdata;
             R_ORD_CTL:      r_ord_ctl      <= axi_ctrl.wdata;
@@ -385,7 +388,7 @@ assign tbl_len         = r_tbl_len[UWIN_BITS:0];
 assign tbl_ustart      = r_tbl_ustart[UWIN_BITS-1:0];
 assign rdma_staging_va = r_rdma_staging[VADDR_BITS-1:0];
 assign tx_window       = r_tx_ctl[7:0];
-assign rx_chunk        = (r_rx_chunk[3:0] == 4'd0) ? 4'd1 : r_rx_chunk[3:0];   // 0 is not a size
+assign rx_land_max     = r_rx_ctl[3:0];
 assign exp_commit      = exp_pulse;
 assign exp_idx         = r_exp_idx[7:0];
 assign exp_valid       = r_exp_cfg[0];
@@ -558,7 +561,7 @@ always_ff @(posedge aclk) begin
             R_WR_WAIT_RDMA:     axi_rdata <= wr_wait_rdma;
             R_WR_BLK_ING:       axi_rdata <= wr_blk_ing;
             R_WR_BLK_RX:        axi_rdata <= wr_blk_rx;
-            R_RX_CHUNK:         axi_rdata <= {60'b0, rx_chunk};
+            R_RX_CTL:           axi_rdata <= {60'b0, rx_land_max};
             R_EXP_IDX:          axi_rdata <= r_exp_idx;
             R_EXP_CFG:          axi_rdata <= r_exp_cfg;
             R_EXP_PID:          axi_rdata <= r_exp_pid;

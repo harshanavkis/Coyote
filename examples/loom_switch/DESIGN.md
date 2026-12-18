@@ -1328,4 +1328,36 @@ network path with a CPU thread (other server). Over Loom it should need only the
     pause of 50 us, 71-72 ms with 100 us (network card 37-40 ms).
   - OPEN: "send both ways" and all-to-all (both GPUs on RCCL's send/receive connections at once, both directions) hang now and then (packet limit 16 or 32 alike); afterwards
     neither card takes PCIe writes any more (ingress counters stand still, nothing waits, every packet acknowledged) until it is programmed again. Ring collectives never hung.
+    CAUSE AND FIX: 38 (a landing that misses the card's TLB, and the driver's fix behind the GPU's writes).
 
+
+## 38. A landing that waits for the driver must not hold the ingress: the two-way hang (2026-12-18)
+
+- Symptom (37, HACC 12-18): RCCL's "send both ways" and all-to-all hang now and then; one card's ingress drains (DRAIN, 22) and drops everything until it is
+  programmed again. Ring collectives and one-way sends never hung.
+- Not the RDMA stack: on the drained card no rdma request was out (CSR 67 = 0, acks = rdma packets + masked writes). The request that blocked sq_wr was a
+  landing (72 = 30, 73 = 0).
+- Trigger, measured (hacc 20261218_1420_tlb): the shell's 4 KiB TLB has 1024 sets of 4 ways, set = VA bits 21..12; a dma-buf import is 4 KiB entries. RCCL
+  makes six 2 MiB exports (1-4 for its rings, 5-6 at the first send/receive). A side with more than four of them in one half of the sets (same VA bit 21)
+  has 8 page faults more in every run (CSR 126: 15 against 7, all 12 sides of 6 runs), and its landing data waits for the MMU (125: +100-270 k cycles
+  against +1 k). Such a miss normally takes ~0.1 ms.
+- The circle, measured: the landing that missed waits in the MMU for the driver. The shell takes sq_wr into ONE register before it splits local writes
+  from rdma requests (user_req_mux) and holds 4 landings in its queue behind it (local_credits_host_wr, QDEPTH 4); loom_rx posts up to 8 ahead, so the
+  next landing waits in the register, and loom_rx goes first anyway: the ingress cannot post, its queue fills (101), wready stays low, and the GPU's
+  writes into the window fill the card's PCIe receive side. The driver's fix (it reads the fault registers, writes the TLB entries and restarts the MMU)
+  is MMIO to the card and waits behind those writes. With the drain at 100 ms (25,000,000 cycles) the MMU's longest miss was 25,011,339 cycles (CSR 166)
+  and landing data waited 25,011,346 (157): the miss was resolved 45 us after the drain freed the link. One-way sends do not hang (the side that misses
+  barely writes into its window), rings do not (four exports fit).
+- Change (loom_rx LIMIT): loom_rx keeps at most K landing writes in the shell, posted and not yet complete, and presents none while it has K, so a landing
+  stuck at the MMU never reaches the shell's sq_wr register: the ingress keeps posting, the bus keeps taking writes, the driver's fix arrives. Complete =
+  every write up to the last one that asked for a completion (last = 1, cq_wr local dest 1, in order) and got it; every ceil(K/2)-th landing asks, so a
+  full limit always holds one that asked. K = CSR word 76 RX_CTL [3:0] (was RX_CHUNK, unused), reset 4 = the shell queue's depth; 0 = no limit and no
+  extra completions (the behaviour before). CSR 116 now also counts cycles a landing waited for the limit.
+- Cost, not measured: one completion writeback per two landings, and at most 16 KiB of landings in flight to host memory (posted to completed: stamps 6
+  and 8). RX_CTL can be raised or set to 0 without a build.
+- Not covered: the ingress's own local packets (local windows) still share the shell's register and queue with nothing to stop them; a producer that
+  keeps writing a local window whose landing misses would hang the same way. RCCL over Loom uses rdma windows only.
+- TB: tb_loom_switch_top T63 (mocks: a landing misses, the shell holds 6 landings behind its register and then that register, no completion until the
+  fix, the fix released only after every earlier W beat was taken): before the change the bus stopped after 40 of 512 beats with the HACC counters
+  (70 ~ 101, 72 ~ 30, 73 = 0, 67 = 0) and the ingress drained once allowed to; after it, 4 landings wait in the shell, the register stays free, all 128
+  packets go out, all 16 landings land, no drain. T0 checks RX_CTL's reset (4).

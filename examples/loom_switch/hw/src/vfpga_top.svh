@@ -13,7 +13,9 @@
  * loom_rx lands on axis_host_send[1] (wr_req.dest 1) - a separate queue,
  * credits and FIFO in the shell for each. They share sq_wr, loom_rx first,
  * as in examples/loom (see its vfpga_top.svh for why, and for the arbiter's
- * known defect 2, which carries over). The rdma route is one transmit order
+ * known defect 2, which carries over); loom_rx keeps at most RX_CTL (CSR 76)
+ * landings in the shell, so one that waits for the driver (a TLB miss) never
+ * holds sq_wr from the ingress (loom_rx LIMIT, DESIGN.md 38). The rdma route is one transmit order
  * (jigsaw/DESIGN.md 3.2): the ingress's queue, in which loom_rd's
  * answers take turns (rd_turn).
  *
@@ -48,8 +50,8 @@ logic [UWIN_BITS-1:0]   tbl_ustart;
 
 /* verilator lint_off UNUSED */
 logic [VADDR_BITS-1:0]  rdma_staging_va;     // CSR 16, unused: each packet's RETH is its own reference
-logic [3:0]             rx_chunk;            // CSR 76, unused
 /* verilator lint_on UNUSED */
+logic [3:0]             rx_land_max;         // CSR 76 RX_CTL: landings loom_rx keeps in the shell (loom_rx LIMIT)
 logic [7:0]             tx_window;
 logic [PID_BITS-1:0]    rd_qp_pid;
 logic                   rd_ra_off, rd_ra_early, rd_ra_drain;
@@ -198,7 +200,7 @@ loom_ctrl #(.N_Y(16), .UWIN_BITS(UWIN_BITS)) inst_loom_ctrl (
     .tbl_commit(tbl_commit), .tbl_idx(tbl_idx), .tbl_valid(tbl_valid),
     .tbl_route(tbl_route), .tbl_pid(tbl_pid), .tbl_dst_pid(tbl_dst_pid),
     .tbl_base(tbl_base), .tbl_len(tbl_len), .tbl_ustart(tbl_ustart),
-    .rdma_staging_va(rdma_staging_va), .tx_window(tx_window), .rx_chunk(rx_chunk),
+    .rdma_staging_va(rdma_staging_va), .tx_window(tx_window), .rx_land_max(rx_land_max),
     .rd_qp_pid(rd_qp_pid), .rd_ra_off(rd_ra_off), .rd_ra_early(rd_ra_early), .rd_ra_drain(rd_ra_drain), .rd_ra_dmax(rd_ra_dmax), .rd_ra_d0(rd_ra_d0), .drain_cycles(drain_cycles),
     .ord_quiet(ord_quiet), .ord_delay(ord_delay),
     .cnt_ord_busy(cnt_ord_busy), .cnt_ord_qwait(cnt_ord_qwait), .cnt_ord_dwait(cnt_ord_dwait),
@@ -320,7 +322,7 @@ loom_rx #(.N_SLOTS(N_RD_REG)) inst_loom_rx (
     .wr_ready(sq_wr.ready),
     .m_job_valid(job_valid), .m_job_ready(job_ready), .m_job_pid(job_pid), .m_job_va(job_va),
     .m_job_len(job_len), .m_job_lane(job_lane), .m_job_ret(job_ret), .m_job_cval(job_cval), .m_job_err(job_err),
-    .s_hcmp(cq_wr.valid && !cq_wr.data.remote && (cq_wr.data.dest == 1)),
+    .s_hcmp(cq_wr.valid && !cq_wr.data.remote && (cq_wr.data.dest == 1)), .land_max(rx_land_max),
     .rel_delay(ord_delay), .cnt_rel_dwait(cnt_ord_dwait),
     .m_land_valid(land_valid), .m_land_line(land_line), .m_land_data(land_data),
     .m_cmp_valid(rcmp_valid), .m_cmp_slot(rcmp_slot), .m_cmp_err(rcmp_err),

@@ -7,8 +7,8 @@ every change that was needed to make it run.
 **In one paragraph.** A GPU can use Loom's window like the memory of a GPU in the same server: its own stores, its copy engine, its loads
 all work, every word checked. The copy engine moves 10-12 GB/s through Loom, the GPU's own stores less than 1 GB/s. On top of that, RCCL
 (AMD's NCCL) runs over Loom while it believes both GPUs are in one server, with **one line changed** in RCCL, and an unchanged PyTorch
-training on two GPUs over Loom gives **bit-identical** results to the same training without RCCL. Open: RCCL's two-way send/receive
-(`send both ways`, `all-to-all`) sometimes hangs and freezes the cards.
+training on two GPUs over Loom gives **bit-identical** results to the same training without RCCL. RCCL's two-way send/receive
+(`send both ways`, `all-to-all`) sometimes hangs: cause found, fix in the RTL, not built yet (3.8).
 
 ## 1. The setup
 
@@ -143,13 +143,20 @@ RCCL as installed on HACC fails between the two GPUs even without Loom (its own 
 reference is RCCL over the network card. The speed over Loom is limited by the GPU's own 256 B stores (section 2); RCCL never uses the
 copy engine for this path.
 
-**Open: the two-way send/receive hang.** `send both ways` and `all-to-all` (both GPUs on RCCL's send/receive connections, in both
-directions at once) hang now and then (at 16 KiB, 256 KiB). Ring collectives (all-reduce etc.) never hung. What the cards' counters show:
-the RDMA stack of one card stops taking requests (`sq_wr` not ready, CSRs 70 and 72); incoming data for the local GPU and outgoing packets
-share that interface, so both stop; after 10 ms Loom's ingress drains (DRAIN_CTL = CSR 208, `loom_ingress.sv` DRAIN) and drops everything
-until the card is programmed again. With a 1 s drain threshold it drains just the same: the stall is permanent. It is always the card of
-the side set up as RDMA "server" (`LOOM_RCCL_PEER=server`): with the roles swapped the other card drained. Packet limit 16 instead of 32:
-no difference. Not found yet; needs simulation.
+**The two-way send/receive hang (cause found 12-18, DESIGN.md 38; fix in the RTL, not built yet).** `send both ways` and `all-to-all` (both
+GPUs on RCCL's send/receive connections, in both directions at once) hung now and then (at 16 KiB, 256 KiB); after 10 ms Loom's ingress drained
+(DRAIN_CTL = CSR 208, `loom_ingress.sv` DRAIN) and dropped everything until the card was programmed again. Ring collectives never hung. Measured on
+HACC (run `hacc/20261218_1420_tlb`):
+- The card's TLB for 4 KiB pages has 1024 sets of 4 entries (set = address bits 21..12). RCCL exports six 2 MiB buffers per GPU (1-4 for its rings,
+  5-6 at the first send/receive). On a side with more than four of them in one half of the sets, landings (the card's writes into its GPU) miss the
+  TLB: 15 page faults a run instead of 7, and the driver resolves each in ~0.1 ms. It looked like the side "set up as RDMA server": that was the
+  address layout.
+- While a landing waits for the driver it holds the card's one write request interface (`sq_wr`), so the ingress stops taking the GPU's writes into
+  the window, and the driver's fix (MMIO to the card) waits behind those writes on PCIe. With the drain threshold at 100 ms the miss lasted exactly
+  100 ms + 45 us: it was resolved only once the drain dropped the GPU's writes.
+- Fix (RTL, simulated, `tb_loom_switch_top` T63; not built): loom_rx keeps at most `RX_CTL` (CSR 76, default 4; 0 = as before) landings in the
+  shell, so a waiting landing never holds `sq_wr`. Until an image with it runs, keep at most four of the six exports in one half (the DDP hook's
+  region, 3.11, already picks the free half) or expect the hang.
 
 ### 3.9 PyTorch over Loom (12-18)
 
@@ -168,7 +175,8 @@ weights. The reference `both` runs on one GPU without RCCL and adds the two halv
 ### 3.10 `gpu_sdma blast`: two-way small stores without RCCL (12-18)
 
 Both GPUs store into each other's memory at once with 16 B stores of all threads, like RCCL's data, for 20 s, no flags. 3 runs: 0.81-0.90 GB/s
-each way, the link alive after each. So two-way small stores alone do not freeze the cards; the hang of 3.8 needs something of RCCL's.
+each way, the link alive after each. So two-way small stores alone do not freeze the cards; the hang of 3.8 needs something of RCCL's (it was: more
+exports than the card's TLB holds in one half of its sets, 3.8).
 
 ### 3.11 PyTorch's gradient sums by the copy engine: a DDP communication hook (12-18, prepared, not run)
 
@@ -223,7 +231,8 @@ over Loom with the hook 8 times, 200 steps each.
 ### 4.2 Loom hardware
 
 The lost-beat fix (3.4, Coyote 0c2938ae / 821c5010) and a fresh U55C build (`loom-u55c-w38hdr1g2`) whose host reads are right (DESIGN.md 35).
-Nothing else was changed in the hardware for the GPUs.
+Nothing else was changed in the hardware for the GPUs. In the RTL, not built yet: the landing limit in loom_rx (CSR 76 `RX_CTL`, DESIGN.md 38),
+the fix of the two-way hang (3.8).
 
 ### 4.3 RCCL
 
@@ -271,7 +280,7 @@ Loom's registers; `LOOM_DEV` picks the card), `../sw/src/loom_bytes.cpp` and `uw
 | All-reduce run by the GPUs | works, 10.1 GB/s |
 | RCCL over Loom, all collectives, sends one way | works with one line changed in RCCL; 8 of 8 repeats |
 | PyTorch training over Loom | works, bit-identical (8 of 8 + 1,000 steps) |
-| RCCL `send both ways`, `all-to-all` | **hangs now and then and freezes the cards** (3.8) |
+| RCCL `send both ways`, `all-to-all` | **hangs now and then** when more than four of a GPU's six exports share one half of the card's TLB; cause found, fix in the RTL (`RX_CTL`), not built yet (3.8, DESIGN.md 38) |
 | RCCL speed | 2-5 times slower than over the network card: RCCL sends with the GPU's 256 B stores |
 | PyTorch's gradient sums by the copy engine (DDP hook) | prepared and checked without a GPU, not run (3.11) |
 | RCCL as is between the two GPUs on HACC, without Loom | fails (`hipIpcGetMemHandle`), not looked into |
