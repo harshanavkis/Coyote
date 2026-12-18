@@ -5,6 +5,7 @@
 #   gpu_sdma       the GPU starts its copy engine itself: local | net (gpu_net_peer) | pair (gpu_sdma_peer: into another GPU's memory)
 #   gpu_allreduce  all-reduce of two GPUs, run by the GPUs themselves (copy engine + reduction in one kernel)
 #   gpu_rdma       the baseline: GPU-initiated RDMA on Coyote's own RDMA (09_perf_rdma image, same cards): the GPU posts the commands itself
+#   gpu_moe        MoE dispatch + combine of two GPUs over Loom (moe.hpp; the RDMA side: gpu_rdma moe)
 #   gpu_flags      does a flag stored without a fence after it leave the GPU (RCCL stores like that)
 #   rccl/          unchanged RCCL over Loom: libloom_rccl.so (LD_PRELOAD) and rccl_check, its operations with every value checked
 #                  (with rccl/loom_ddp.cpp: PyTorch DDP's gradient sums with gpu_allreduce's method, torch_check.py TORCH_HOOK=loom)
@@ -19,13 +20,13 @@ INC     := -I$(C)/sw/include -I../sw/src
 FLAGS   := -O2 -std=c++17 -march=$(MARCH) -DEN_AVX $(INC)
 HIP     := $(ROCM)/bin/hipcc --offload-arch=$(GPUARCH) $(FLAGS) -I$(ROCM)/include
 HIPLIBS := -L$(OUT) -lcoyote -L$(ROCM)/lib -lhsa-runtime64 -lpthread
-PROGS   := gpu_loom gpu_net gpu_pp gpu_p2p_local gpu_sdma gpu_sdma_peer gpu_allreduce gpu_flags gpu_rdma
+PROGS   := gpu_loom gpu_net gpu_pp gpu_p2p_local gpu_sdma gpu_sdma_peer gpu_allreduce gpu_flags gpu_rdma gpu_moe
 
 all: $(addprefix $(OUT)/,$(PROGS) gpu_net_peer libloom_rccl.so rccl_check)
 $(OUT)/libcoyote.so: $(C)/sw/src/cThread.cpp
 	@mkdir -p $(OUT)
 	g++ -O2 -std=c++17 -march=$(MARCH) -mavx -fPIC -shared -DEN_AVX -I$(C)/sw/include -o $@ $< -lpthread -lrt
-$(addprefix $(OUT)/,$(PROGS)): $(OUT)/%: %.cpp gpu_net.hpp gpu_queue.hpp gpu_allreduce.hpp ../sw/src/loom_switch.hpp $(OUT)/libcoyote.so
+$(addprefix $(OUT)/,$(PROGS)): $(OUT)/%: %.cpp gpu_net.hpp gpu_queue.hpp gpu_allreduce.hpp moe.hpp ../sw/src/loom_switch.hpp $(OUT)/libcoyote.so
 	$(HIP) $< -o $@ $(HIPLIBS)
 $(OUT)/gpu_net_peer: gpu_net_peer.cpp gpu_net.hpp ../sw/src/loom_switch.hpp $(OUT)/libcoyote.so
 	g++ $(FLAGS) $< -o $@ -L$(OUT) -lcoyote -lpthread

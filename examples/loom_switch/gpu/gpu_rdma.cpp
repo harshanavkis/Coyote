@@ -2,16 +2,21 @@
 // kernel posts RDMA WRITEs itself: one 32 B write of a Coyote command (what cThread::invoke / postCmd write: source ctrl, source address, destination ctrl,
 // destination address) into the vFPGA's 256-bit config page, which the driver exports as a dma-buf (EXPORT_REGION_CNFG_AVX) and KFD maps for the GPU.
 // Same cards, RoCE stack and switch as Loom; what differs is the interface: a command per message, and the data must lie in memory the card knows.
-//   gpu_rdma probe|lat|stream server|<peer ip> [port]      one process per GPU + card; the "server" side answers, the other starts and measures
+//   gpu_rdma probe|lat|stream|moe server|<peer ip> [port]  one process per GPU + card; the "server" side answers, the other starts and measures
 //   probe   the CPU posts one write with cThread::invoke, the other GPU checks it; then that GPU posts one back itself (does a GPU-posted command work?)
 //   lat     ping-pong of the GPUs, 8 B .. 64 KiB, data + flag each way (two commands): one way = round trip / 2, as gpu_pp / gpu_sdma pair for Loom
 //   stream  messages of 4 KiB .. 1 MiB back to back from one GPU thread (64 MiB), a flag behind, the other GPU echoes it; then the target is checked
-// env GPU=n, LOOM_DEV=<device prefix> (the card), BUF memory: 8 MiB of fine-grained GPU memory on each side, imported into the card (registered):
-// send area [0, 3 MiB), receive area [4 MiB, 7 MiB), flag sources [7.5 MiB ..), my flag at 8 MiB - 4 KiB. Flags behind data: RoCE writes of one
-// queue pair land in order. The command FIFO (32 deep) is watched as the CPU does: its count is read before every 8th command.
+//   moe     MoE dispatch and combine (moe.hpp; Loom: gpu_moe), two ways: "pack" = the tokens are copied into registered memory first, then sent in large writes
+//           (DeepEP's way, for activations in ordinary memory); "direct" = the activations already lie in registered memory, one write a token (RDMA's best case)
+// env GPU=n, LOOM_DEV=<device prefix> (the card), BUF memory: 14 MiB of fine-grained GPU memory on each side, imported into the card (registered):
+// lat/stream: send area [0, 3 MiB), receive area [4 MiB, 7 MiB); moe: DIN, CIN, then send buffers or the activations; flag sources [13 MiB ..), flags
+// in the last 4 KiB (slot 0, 1, 2). Flags behind data: RoCE writes of one queue pair land in order. The command FIFO (32 deep) is watched as the CPU
+// does: its count is read before every 8th command.
 #include "gpu_queue.hpp"
 #include <coyote/cOps.hpp>
-constexpr uint64_t BUF = 8ULL << 20, SEND = 0, SPAN = 3ULL << 20, RECV = 4ULL << 20, FSRC = 7680ULL << 10, FDST = BUF - 4096, NFS = 256;
+#include "moe.hpp"
+constexpr uint64_t BUF = 14ULL << 20, SEND = 0, SPAN = 3ULL << 20, RECV = 4ULL << 20, FSRC = 13ULL << 20, FDST = BUF - 4096, NFS = 1024;
+constexpr uint64_t M_DIN = 0, M_CIN = 3ULL << 20, M_SEND = 6ULL << 20, M_CSEND = 9ULL << 20, M_ACT = 6ULL << 20, M_EOUT = 10ULL << 20;   // moe (pack | direct)
 constexpr uint64_t LIM = uint64_t(2e6 * MHZ); constexpr uint32_t FIFO_MAX = coyote::CMD_FIFO_DEPTH - coyote::CMD_FIFO_THR;
 struct Rd { uint64_t *cmd; uint64_t lva, rva, tl, tr, posted, waits, dead, bad, maxcnt; uint64_t *tick; };
 __device__ __host__ static inline uint64_t pat(uint64_t i, uint64_t s) { return (0x524d4100000000ULL + s * 0x1000000000ULL) ^ (i * 0x9E3779B97F4A7C15ULL); }
@@ -28,13 +33,33 @@ __device__ static void post(Rd *a, uint64_t loff, uint64_t roff, uint64_t len) {
     c[0] = a->tl | (len << 32); c[1] = a->lva + loff; c[2] = a->tr | (len << 32); c[3] = a->rva + roff;
     SYS_RELEASE(); a->posted++;
 }
-__device__ static bool wait_flag(Rd *a, uint64_t v, uint64_t why) {
-    const uint64_t *f = reinterpret_cast<const uint64_t *>(a->lva + FDST); const uint64_t s = wall_clock64();
+__device__ static bool wait_flag(Rd *a, uint64_t v, uint64_t why, uint64_t slot = 0) {
+    const uint64_t *f = reinterpret_cast<const uint64_t *>(a->lva + FDST + 8 * slot); const uint64_t s = wall_clock64();
     while (__hip_atomic_load(f, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != v) if (wall_clock64() - s > LIM) { a->dead = why; return false; }
     return true;
 }
-__device__ static void flag(Rd *a, uint64_t v) {                                    // 8 B from a slot of its own (the card reads it when it gets to the command)
-    const uint64_t o = FSRC + 8 * (v % NFS); *reinterpret_cast<volatile uint64_t *>(a->lva + o) = v; post(a, o, FDST, 8);
+__device__ static void flag(Rd *a, uint64_t v, uint64_t slot = 0) {                 // 8 B from a source of its own (the card reads it when it gets to the command)
+    const uint64_t o = FSRC + 8 * ((4 * v + slot) % NFS); *reinterpret_cast<volatile uint64_t *>(a->lva + o) = v; post(a, o, FDST + 8 * slot, 8);
+}
+__device__ static void post_big(Rd *a, uint64_t loff, uint64_t roff, uint64_t len) { for (uint64_t o = 0; o < len; o += 256 << 10) post(a, loff + o, roff + o, len - o < (256 << 10) ? len - o : 256 << 10); }
+// MoE (moe.hpp), one round. Ordinary GPU memory: act (pack), eout (pack), out; registered (in BUF): DIN, CIN and SEND, CSEND (pack) or ACT, EOUT (direct)
+struct Moe { uint64_t n, np; const uint32_t *idx; uint8_t *act, *eout, *out; uint64_t *tick; uint64_t v; MoeSync *sync; int direct; };
+__device__ static void see(MoeSync *s) { moe_sync(s); if (threadIdx.x == 0) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); __syncthreads(); }
+__global__ void k_moe(Rd *a, Moe m) {
+    const bool lead = blockIdx.x == 0 && threadIdx.x == 0; uint64_t *const tk = m.tick; uint8_t *const L = reinterpret_cast<uint8_t *>(a->lva);
+    moe_sync(m.sync);
+    if (lead) { flag(a, m.v, 0); wait_flag(a, m.v, 1, 0); tk[0] = wall_clock64(); }                                    // both GPUs are in this round
+    moe_sync(m.sync);
+    if (!m.direct) { moe_rows(L + M_SEND, m.act, m.idx, nullptr, m.n, 0); moe_sync(m.sync); if (lead) { tk[5] = wall_clock64(); post_big(a, M_SEND, M_DIN, m.n * MOE_H); } }   // copy in, then send
+    else if (lead) for (uint64_t j = 0; j < m.n; j++) post(a, M_ACT + uint64_t(m.idx[j]) * MOE_H, M_DIN + j * MOE_H, MOE_H);                  // a write a token
+    if (lead) { flag(a, m.v, 1); wait_flag(a, m.v, 2, 1); tk[1] = wall_clock64(); }                                       // dispatch done
+    see(m.sync); moe_rows(m.direct ? L + M_EOUT : m.eout, L + M_DIN, nullptr, nullptr, m.np, 1); moe_sync(m.sync);       // the experts
+    if (lead) tk[2] = wall_clock64();
+    if (!m.direct) { moe_rows(L + M_CSEND, m.eout, nullptr, nullptr, m.np, 0); moe_sync(m.sync); if (lead) { tk[6] = wall_clock64(); post_big(a, M_CSEND, M_CIN, m.np * MOE_H); } }
+    else if (lead) post_big(a, M_EOUT, M_CIN, m.np * MOE_H);
+    if (lead) { flag(a, m.v, 2); wait_flag(a, m.v, 3, 2); }
+    see(m.sync); moe_rows(m.out, L + M_CIN, nullptr, m.idx, m.n, 0); moe_sync(m.sync);                                  // rows to their tokens
+    if (lead) { tk[3] = wall_clock64(); tk[4] = a->dead; }
 }
 __device__ static void marks(Rd *a, uint64_t off, uint64_t s, uint64_t k, bool put) {      // first and last word of a message carry the round's pattern
     uint64_t *d = reinterpret_cast<uint64_t *>(a->lva + off); const uint64_t n = s / 8;
@@ -63,7 +88,7 @@ __global__ void k_probe(Rd *a, uint64_t v, uint64_t s, int post_it) {           
 }
 __global__ void k_fill(uint64_t *d, uint64_t n, uint64_t s) { for (uint64_t i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) d[i] = pat(i, s); }
 int main(int argc, char **argv) {
-    setvbuf(stdout, nullptr, _IOLBF, 0); if (argc < 3) { printf("usage: gpu_rdma probe|lat|stream server|<peer ip> [port]\n"); return 2; }
+    setvbuf(stdout, nullptr, _IOLBF, 0); if (argc < 3) { printf("usage: gpu_rdma probe|lat|stream|moe server|<peer ip> [port]\n"); return 2; }
     const std::string mode = argv[1]; const bool srv = std::string(argv[2]) == "server"; const int rank = srv ? 1 : 0; const uint16_t port = argc > 3 ? uint16_t(atoi(argv[3])) : 18980;
     const int gpu = getenv("GPU") ? atoi(getenv("GPU")) : 0; const std::string dev = getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga";
     setenv("HSA_FORCE_FINE_GRAIN_PCIE", "1", 1); const hsa_agent_t ag = the_gpu(gpu); HIP(hipSetDevice(gpu)); if (!kfd_open(ag)) return 1;
@@ -102,6 +127,26 @@ int main(int argc, char **argv) {
         if (rank == 0) { const double p = p50(R); printf("%s GPU-posted RDMA ping-pong %6lu B: one way p50 %7.2f us (round trip %.2f); wrong marks %lu; FIFO waits %lu%s\n", g ? "ok  " : "FAIL", (unsigned long) s, p / 2, p, (unsigned long) r.bad, (unsigned long) r.waits, r.dead ? ", STOPPED" : ""); }
         else if (!g) printf("FAIL answering %lu B: wrong marks %lu%s\n", (unsigned long) s, (unsigned long) r.bad, r.dead ? ", STOPPED" : "");
         if (!meet(ok)) { ok = false; break; }
+    }
+    if (mode == "moe" && ok) {
+        uint8_t *act, *eout, *out; uint32_t *idx; MoeSync *sy; HIP(hipMalloc(&act, MOE_TMAX * MOE_H)); HIP(hipMalloc(&eout, MOE_NMAX * MOE_H)); HIP(hipMalloc(&out, MOE_TMAX * MOE_H));
+        HIP(hipMalloc(&idx, MOE_TMAX * 4)); HIP(hipMalloc(&sy, sizeof(MoeSync))); HIP(hipMemset(sy, 0, sizeof(MoeSync))); std::vector<uint32_t> hidx(MOE_TMAX), pidx(MOE_TMAX), host(MOE_TMAX * MOE_H / 4);
+        for (int direct : {0, 1}) for (uint64_t T : {32ULL, 128ULL, 512ULL}) {
+            const uint64_t n = moe_list(T, rank, hidx.data()), np = moe_list(T, 1 - rank, pidx.data()), R = 200; if (n > MOE_NMAX || np > MOE_NMAX || !meet(ok)) { ok = false; break; }
+            HIP(hipMemcpy(idx, hidx.data(), n * 4, hipMemcpyHostToDevice)); uint64_t bad = 0, dead = 0; std::vector<double> dis, com, exp, cin, cout_; Rd r = z; HIP(hipMemcpy(a, &r, sizeof(Rd), hipMemcpyHostToDevice));
+            uint8_t *const ac = direct ? m + M_ACT : act;
+            for (uint64_t k = 0; k < R && !dead; k++) {
+                k_moe_fill<<<256, 256>>>(reinterpret_cast<uint32_t *>(ac), T, rank, base); HIP(hipMemset(out, 0, T * MOE_H)); HIP(hipDeviceSynchronize());
+                Moe mo{n, np, idx, ac, eout, out, tick, base, sy, direct}; k_moe<<<64, 256>>>(a, mo); HIP(hipDeviceSynchronize());
+                dead = tick[4]; HIP(hipMemcpy(host.data(), out, T * MOE_H, hipMemcpyDeviceToHost)); bad += moe_check(host.data(), hidx.data(), n, rank, base); base++;
+                if (k >= R / 10 && !dead) { dis.push_back((tick[1] - tick[0]) / MHZ); exp.push_back((tick[2] - tick[1]) / MHZ); com.push_back((tick[3] - tick[2]) / MHZ);
+                    if (!direct) { cin.push_back((tick[5] - tick[0]) / MHZ); cout_.push_back((tick[6] - tick[2]) / MHZ); } }
+            }
+            HIP(hipMemcpy(&r, a, sizeof(Rd), hipMemcpyDeviceToHost)); auto q50 = [](std::vector<double> x) { if (x.empty()) return 0.; std::sort(x.begin(), x.end()); return x[x.size() / 2]; }; const bool g = !bad && !dead; ok &= g;
+            printf("%s RDMA MoE %-6s %3lu tokens a GPU (%3lu out, %3lu in, %lu KiB a token): dispatch p50 %7.1f us, combine %7.1f us, together %7.1f us (experts %.1f; copies into registered memory %.1f + %.1f us); %lu commands, FIFO waits %lu; wrong words %lu%s\n",
+                   g ? "ok  " : "FAIL", direct ? "direct" : "pack", (unsigned long) T, (unsigned long) n, (unsigned long) np, (unsigned long) (MOE_H >> 10), q50(dis), q50(com), q50(dis) + q50(com), q50(exp), q50(cin), q50(cout_), (unsigned long) r.posted, (unsigned long) r.waits, (unsigned long) bad, dead ? ", STOPPED WAITING" : "");
+            if (!meet(g)) { ok = false; break; }
+        }
     }
     if (mode == "stream" && ok) for (uint64_t s : {4096ULL, 16384ULL, 65536ULL, 262144ULL, 1048576ULL}) {
         const uint64_t T = 64ULL << 20, R = 10; if (!meet(ok)) { ok = false; break; }
