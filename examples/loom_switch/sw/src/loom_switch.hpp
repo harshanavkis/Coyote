@@ -72,7 +72,7 @@ constexpr uint32_t CYC             = 48;
 constexpr uint32_t TX_CTL          = 66;
 constexpr uint32_t TX_STATE        = 67;
 constexpr uint32_t TX_ACKS         = 68;
-constexpr uint32_t RX_CTL          = 76;     // [3:0] landings loom_rx keeps in the shell, posted and not complete (0 = no limit; reset 4; DESIGN.md 38)
+constexpr uint32_t RX_CHUNK        = 76;
 // Where the cycles go (loom_ctrl.sv)
 constexpr uint32_t TX_WINFULL      = 69;   // an rdma packet waited on the ack window
 constexpr uint32_t TX_REQWAIT      = 70;   // an rdma packet waited on sq_wr.ready

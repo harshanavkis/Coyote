@@ -68,20 +68,6 @@ import lynxTypes::*;
  * masked write's runs keep last = 1 and tlast, the form of the 8 B store
  * proven on hardware.
  *
- * LIMIT (DESIGN.md 38). loom_rx keeps at most land_max (CSR 76 RX_CTL) of its
- * landing writes in the shell, posted and not yet complete, and presents no
- * write while it has that many. The shell takes sq_wr into ONE register
- * before it splits local writes from rdma requests (user_req_mux), and holds
- * 4 landings in its queue behind it (local_credits_host_wr); a landing that
- * misses the shell's TLB waits there for the driver, whose fix is a PCIe write
- * to the card. Without the limit the next landings fill the queue and then the
- * register, the ingress cannot post, stops taking the producer's writes, and
- * the driver's fix waits behind them: nothing moves until the ingress drains
- * (HACC 2026-12-18, RCCL both ways). Known complete = every write up to the
- * last one that asked for a completion and got it; so that a full limit always
- * holds one that asked, every ceil(land_max / 2)-th landing asks (last = 1).
- * land_max = 0: no limit and no extra completions (before 2026-12-18).
- *
  * Beats nothing announced are swallowed and counted (cnt_rx_orphan): the
  * head of a packet the stack streamed and then dropped must not land.
  */
@@ -140,7 +126,6 @@ module loom_rx #(
 
     // The shell's completions of this module's writes (cq_wr, local, dest 1)
     input  logic                        s_hcmp,
-    input  logic [3:0]                  land_max,       // LIMIT: landings in the shell, posted and not complete (0 = no limit)
     input  logic [15:0]                 rel_delay,      // ORD_CTL: a released entry waits this many cycles more (0 = off)
     output logic                        cnt_rel_dwait,  // a cycle an entry waited only for rel_delay
 
@@ -173,7 +158,7 @@ module loom_rx #(
     output logic                        cnt_rx_pkt,      // a bulk packet's write posted
     output logic                        cnt_rx_store,    // an inline store's write posted
     output logic                        cnt_rx_post_wait,// a write presented, sq_wr not ready
-    output logic                        cnt_rx_at_limit, // an announced packet held by RX_WR_OUTSTANDING or the LIMIT
+    output logic                        cnt_rx_at_limit, // an announced packet held by RX_WR_OUTSTANDING
     output logic                        cnt_rx_pkt_wait, // a beat waited for its packet's write to be posted
     output logic                        cnt_rx_rq_ovfl,  // an rq_wr arrived with the queue full (must be 0)
     output logic                        cnt_rx_ord_wait  // an answer or get waited for earlier writes' completions
@@ -288,24 +273,10 @@ wire e_rret_ok = (e_len != '0) && (e_len[5:0] == 6'b0) && (e_off[5:0] == 6'b0) &
 // then, and held: while the posted-ahead queue is full, a write waits and
 // the next announcement has usually arrived by the time it is presented)
 wire e_write = e_valid && !e_inline && !e_rret && e_ok;
+wire l_last  = l_dec ? l_lastq : !e_write;
 
-// LIMIT: landing writes posted (p_cnt) and known complete (c_cnt: the count
-// up to the last write that asked for a completion and got it; aq_mem holds
-// p_cnt after each asking write, by its number h_post)
-localparam integer AQ = 16;                 // land_max <= 15 asking writes out
-logic [15:0] p_cnt, c_cnt;
-logic [15:0] aq_mem [AQ];
-logic [3:0]  since_ask;                    // landings posted since the last one that asked
-wire  [15:0] in_shell  = p_cnt - c_cnt;
-wire         lim_on    = (land_max != 4'd0);
-wire         l_room    = !lim_on || (in_shell < 16'(land_max));
-wire  [4:0]  ask_every = ({1'b0, land_max} + 5'd1) >> 1;    // ceil(land_max / 2)
-wire         l_force   = lim_on && (({1'b0, since_ask} + 5'd1) >= ask_every);
-wire l_last  = l_dec ? l_lastq : (!e_write || l_force);
-
-// L posts (a write) or passes (a drop, an inline) when the oq has room; a
-// write also needs room under the LIMIT
-wire l_post  = l_valid && (l_kind == K_WRITE) && !oq_full && l_room;
+// L posts (a write) or passes (a drop, an inline) when the oq has room
+wire l_post  = l_valid && (l_kind == K_WRITE) && !oq_full;
 wire l_pass  = l_valid && (l_kind != K_WRITE) && !oq_full;
 wire l_done  = (l_post && wr_ready) || l_pass;
 wire l_load  = e_valid && !g_block && (!l_valid || l_done) &&
@@ -451,7 +422,7 @@ assign m_land_line  = d_line;
 assign m_land_data  = s_tdata;
 
 // The write: the generator's, or (while it waits) a masked write's run
-wire run_post = (dstate == D_MRUN) && s_tvalid && l_room;
+wire run_post = (dstate == D_MRUN) && s_tvalid;
 assign wr_valid = l_post || run_post;
 always_comb begin
     wr_req        = '0;
@@ -478,9 +449,6 @@ always_ff @(posedge aclk) begin
         g_block <= 1'b0;
         h_post  <= '0;
         h_done  <= '0;
-        p_cnt   <= '0;
-        c_cnt   <= '0;
-        since_ask <= '0;
         rel_wp  <= '0;
         rel_rp  <= '0;
         rel_age <= '0;
@@ -507,13 +475,6 @@ always_ff @(posedge aclk) begin
         end
         h_post <= h_post + 32'((l_post && wr_ready && l_last) || (run_post && wr_ready));
         h_done <= h_done + 32'(s_hcmp);
-        // LIMIT bookkeeping (completions come in the order of the writes that asked)
-        if ((l_post || run_post) && wr_ready) begin
-            p_cnt     <= p_cnt + 16'd1;
-            since_ask <= ((l_post && l_last) || run_post) ? 4'd0 : ((since_ask == 4'hF) ? since_ask : since_ask + 4'd1);
-            if ((l_post && l_last) || run_post) aq_mem[h_post[$clog2(AQ)-1:0]] <= p_cnt + 16'd1;
-        end
-        if (s_hcmp) c_cnt <= aq_mem[h_done[$clog2(AQ)-1:0]];
         if (rel_push) begin
             rel_mem[rel_wp[$clog2(REL_DEPTH)-1:0]] <= rel_in;
             rel_wp <= rel_wp + 1'b1;
@@ -641,8 +602,7 @@ assign cnt_rx_req       = e_push;
 assign cnt_rx_pkt       = l_post && wr_ready;
 assign cnt_rx_store     = run_post && wr_ready && x_first;
 assign cnt_rx_post_wait = wr_valid && !wr_ready;
-assign cnt_rx_at_limit  = (l_valid && (oq_full || ((l_kind == K_WRITE) && !l_room))) ||
-                          ((dstate == D_MRUN) && s_tvalid && !l_room);     // RX_WR_OUTSTANDING or the LIMIT
+assign cnt_rx_at_limit  = l_valid && oq_full;
 assign cnt_rx_pkt_wait  = (dstate == D_IDLE) && oq_empty && s_tvalid && !nothing;
 assign cnt_rx_rq_ovfl   = rq_valid && (e_full || e_wbusy);
 assign cnt_rx_ord_wait  = !rel_empty && !rel_ok;

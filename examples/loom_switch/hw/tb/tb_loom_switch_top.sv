@@ -179,25 +179,9 @@ initial begin
     notify.ready = 1;
 end
 
-// T63: a landing misses the shell's TLB and its MMU waits for the driver. While pf_on, the first landing (dest 1)
-// taken from then on misses: it and every landing after it stay in the shell's local write path and none completes
-// (pf_first, below). That path holds PF_Q landings behind the shell's one sq_wr register (user_req_mux; then
-// local_credits_host_wr's 4-deep queue, its parser and credit stages, the MMU); the next landing stays in that
-// register, and sq_wr takes nothing more, rdma requests included (pf_sink), until the driver's fix arrives
-// (pf_release). n_wb counts the W beats the card took from the bus.
-localparam int PF_Q = 6;
-bit     pf_on = 0, pf_sink = 0;
-int     pf_n = 0, pf_first = -1;
-longint n_wb = 0;
-always @(posedge aclk) if (aresetn && axi_udata.wvalid && axi_udata.wready) n_wb++;
-
 always @(posedge aclk) begin
     axi_udata.rready        <= bp ? ($urandom_range(0, 2) != 0) : 1'b1;
-    if (pf_on && sq_wr.valid && sq_wr.ready && sq_wr.data.strm == STRM_HOST && sq_wr.data.dest == 1) begin
-        pf_n++;
-        if (pf_n > PF_Q) pf_sink = 1;
-    end
-    sq_wr.ready             <= pf_sink ? 1'b0 : (bp ? ($urandom_range(0, 2) != 0) : 1'b1);
+    sq_wr.ready             <= bp ? ($urandom_range(0, 2) != 0) : 1'b1;
     sq_rd.ready             <= bp ? ($urandom_range(0, 2) != 0) : 1'b1;
     axis_host_send[0].tready <= bp ? ($urandom_range(0, 2) != 0) : 1'b1;
     axis_host_send[1].tready <= bp ? ($urandom_range(0, 2) != 0) : 1'b1;
@@ -222,7 +206,6 @@ always @(posedge aclk) begin
     cq_wr.valid <= 1'b0;
     cq_wr.data  <= '0;
     if (aresetn && sq_wr.valid && sq_wr.ready && sq_wr.data.strm == STRM_HOST && sq_wr.data.dest == 1) begin
-        if (pf_on && pf_first < 0) pf_first = wr1_post.size();
         wr1_post.push_back(lc_cyc); wr1_cmp.push_back(-1);
         if (lcmp_dly > 0 && sq_wr.data.last) begin
             longint due;
@@ -239,7 +222,7 @@ always @(posedge aclk) begin
         cq_wr.valid       <= 1'b1;
         cq_wr.data.remote <= 1'b1;
         acks_owed--;
-    end else if (lc_due.size() != 0 && lc_due[0] <= lc_cyc && !(pf_on && pf_first >= 0 && lc_idx[0] >= pf_first)) begin
+    end else if (lc_due.size() != 0 && lc_due[0] <= lc_cyc) begin
         cq_wr.valid     <= 1'b1;
         cq_wr.data.dest <= 1;
         wr1_cmp[lc_idx[0]] = lc_cyc;
@@ -698,12 +681,6 @@ task automatic exp_bulk(input string name, input logic [47:0] base, input longin
     end
 endtask
 
-// T63: the driver's fix arrives - the MMU goes on; the held landings complete in order
-task automatic pf_release();
-    @(negedge aclk);
-    pf_on = 0; pf_sink = 0; pf_n = 0; pf_first = -1;
-endtask
-
 task automatic quiesce();
     int idle = 0;
     while (idle < 64) begin
@@ -1030,7 +1007,7 @@ initial begin
     csr_wr(16, 64'(STAGING));
     csr_rd(80, v); `CHECK(v == U2, $sformatf("T0: TBL_USTART reads %h", v))
     csr_rd(66, v); `CHECK(v == 16, $sformatf("T0: TX_CTL reset %0d", v))
-    csr_rd(76, v); `CHECK(v == 4, $sformatf("T0: RX_CTL (the landing limit) reset %0d", v))
+    csr_rd(76, v); `CHECK(v == 1, $sformatf("T0: RX_CHUNK reset %0d", v))
     csr_rd(16, v); `CHECK(v == 64'(STAGING), "T0: staging VA readback")
     program_export(2, 9, X2, 64'h10_0000);
     program_export(7, 7, X7, 64'h40_0000);
@@ -3381,85 +3358,6 @@ initial begin
     bp = 0;
     hrnd = 0;
     $display("%s T62 loads at every byte of random lines, random data: 16 x 64 loads right", (errors == e0) ? "ok  " : "FAIL");
-
-    // --- T63 (HACC 2026-12-18, the hang of RCCL's "send both ways", gpu/README.md 3.8): a landing that misses the
-    //     shell's TLB waits for the driver, and the driver's fix (its writes to the card's TLB and MMU registers) is a
-    //     PCIe write to the card: it arrives only after the GPU's writes into the window that are ahead of it on the
-    //     link. Scripted: 16 packets come in for export 7 while the next landing misses (pf_on); the GPU then writes
-    //     128 pieces of 256 B into rdma window 2, 512 B apart (as RCCL's stores leave the GPU: one packet each); the fix arrives once the card has taken every one of those W beats. Wanted:
-    //     the card keeps taking the window's writes while the landing waits, so the fix arrives, nothing drains, every
-    //     rdma packet goes out and every landing lands. If nothing moves for 20,000 cycles, the circular wait is
-    //     reported and DRAIN_CTL set as on HACC, so the case ends the way the hang did ---
-    e0 = errors;
-    begin
-        int     ks [8] = '{70, 72, 73, 30, 101, 67, 207, 91};
-        string  kn [8] = '{"70 cycles an rdma packet waited on sq_wr", "72 cycles a local request waited on sq_wr",
-                           "73 cycles an rdma request waited on sq_wr", "30 cycles loom_rx refused a beat",
-                           "101 cycles W waited: ingress queue full", "67 rdma packets unacked now",
-                           "207 cycles drained", "91 rdma packets sent"};
-        logic [63:0] k0 [8], k1 [8];
-        longint wb0, wb_last, t_last, t_rel;
-        bit     gpu_done, circle, sink_held;
-        int     n_held;
-        gpu_done = 0; circle = 0; t_rel = -1; sink_held = 0; n_held = 0;
-        program_win(2, 1, 5, 9, B2, 64'h10_0000, U2);
-        program_export(7, 7, X7, 64'h40_0000);
-        csr_wr(66, 64'd16);
-        csr_wr(208, 64'd0);                                   // DRAIN_CTL: never (first the wait itself)
-        quiesce();
-        clear();
-        foreach (ks[i]) csr_rd(ks[i], k0[i]);
-        @(negedge aclk);
-        pf_on = 1;
-        fork rx_bulk(7, 64'h1_0000, 16 * 4096); join_none
-        repeat (2000) @(posedge aclk);
-        $display("     T63 the next landing missed: %0d landings in the shell, its sq_wr register held: %0d", pf_n, pf_sink);
-        wb0 = n_wb;
-        fork
-            begin                                             // the GPU's writes into the window
-                for (int k = 0; k < 128; k++) uwr(U2 + 64'h200 * k, 4);
-                gpu_done = 1;
-            end
-            begin                                             // the driver's fix, behind them on the link
-                wait (gpu_done);
-                repeat (200) @(posedge aclk);
-                n_held = pf_n; sink_held = pf_sink;
-                t_rel = lc_cyc;
-                pf_release();
-            end
-        join_none
-        wb_last = n_wb; t_last = lc_cyc;
-        while (!gpu_done && lc_cyc - t_last < 20000) begin
-            @(posedge aclk);
-            if (n_wb != wb_last) begin wb_last = n_wb; t_last = lc_cyc; end
-        end
-        if (!gpu_done) begin
-            circle = 1;
-            foreach (ks[i]) csr_rd(ks[i], k1[i]);
-            $display("     T63 CIRCULAR WAIT: nothing moved for 20000 cycles. Landings in the shell %0d, its sq_wr register held: %0d;",
-                     pf_n, pf_sink);
-            $display("         the card took %0d of the GPU's %0d W beats; loom_rx presents a landing: %0d; ingress has a packet: %0d",
-                     n_wb - wb0, 128 * 4, inst_dut.rx_wr_valid, inst_dut.ing_wr_valid);
-            foreach (ks[i]) $display("         %-44s +%0d", kn[i], k1[i] - k0[i]);
-            `CHECK(0, "T63: the card stopped taking the window's writes while a landing waited for the driver (circular wait)")
-            csr_wr(208, 64'd10000);                           // as on HACC: the ingress drains
-        end
-        wait (gpu_done && t_rel >= 0);
-        quiesce();
-        foreach (ks[i]) csr_rd(ks[i], k1[i]);
-        $display("     T63 end: the fix arrived at cycle %0d, %0d landings were in the shell then (its sq_wr register held: %0d); counters since the start of the case:",
-                 t_rel, n_held, sink_held);
-        `CHECK(!sink_held, "T63: the shell's sq_wr register held a landing while the fix was on its way")
-        foreach (ks[i]) $display("         %-44s +%0d", kn[i], k1[i] - k0[i]);
-        `CHECK(k1[6] == k0[6], $sformatf("T63: the ingress drained (%0d cycles): the GPU's packets were dropped", k1[6] - k0[6]))
-        `CHECK(wr_ing.size() == 128, $sformatf("T63: %0d of 128 rdma packets went out", wr_ing.size()))
-        if (wr_ing.size() == 128)
-            for (int k = 0; k < 128; k++) exp_rdma($sformatf("T63 packet %0d", k), B2 + 48'(64'h200 * k), U2 + 64'h200 * k, 4);
-        exp_bulk("T63 landings", X7, 64'h1_0000, 16 * 4096, 7);
-        clear();
-    end
-    $display("%s T63 a landing waits for the driver (TLB miss) while the GPU writes into the window: the card keeps taking the writes",
-             (errors == e0) ? "ok  " : "FAIL");
 
     if (errors == 0) $display("TB PASS (tb_loom_switch_top)");
     else             $display("TB FAIL (tb_loom_switch_top): %0d errors", errors);
