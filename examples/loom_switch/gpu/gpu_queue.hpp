@@ -63,7 +63,7 @@ struct Queue { Sq q{}; uint32_t id = 0; uint64_t at = 0; void *mem = nullptr; };
 static bool queue_make(Queue &o) {      // ring and pointers in coherent host memory; the doorbell page mapped for the CPU and for the GPU
     HIP(hipHostMalloc(&o.mem, RING + 4096, hipHostMallocCoherent)); memset(o.mem, 0, RING + 4096); uint8_t *m = static_cast<uint8_t *>(o.mem), *p = m + RING;
     kfd_ioctl_create_queue_args c{}; c.ring_base_address = reinterpret_cast<uint64_t>(m); c.write_pointer_address = reinterpret_cast<uint64_t>(p); c.read_pointer_address = reinterpret_cast<uint64_t>(p + 64);
-    c.ring_size = uint32_t(RING); c.gpu_id = K.gpu_id; c.queue_type = KFD_IOC_QUEUE_TYPE_SDMA; c.queue_percentage = 100; c.queue_priority = 7;
+    c.ring_size = uint32_t(RING); c.gpu_id = K.gpu_id; c.queue_type = getenv("LOOM_SDMA_QTYPE") ? uint32_t(atoi(getenv("LOOM_SDMA_QTYPE"))) : KFD_IOC_QUEUE_TYPE_SDMA;      /* LOOM_SDMA_QTYPE=3: KFD's SDMA_XGMI engines (2026-12-19 test) */ c.queue_percentage = 100; c.queue_priority = 7;
     if (ioctl(K.fd, AMDKFD_IOC_CREATE_QUEUE, &c)) { printf("FAIL: KFD create SDMA queue: %s\n", strerror(errno)); return false; }
     o.id = c.queue_id; o.at = 0;
     if (!K.db) {

@@ -65,14 +65,24 @@ int main(int argc, char **argv) {
     const int gpu = getenv("GPU") ? atoi(getenv("GPU")) : 0; const std::string dev = getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga";
     setenv("HSA_FORCE_FINE_GRAIN_PCIE", "1", 1); const hsa_agent_t ag = the_gpu(gpu); HIP(hipSetDevice(gpu)); if (!kfd_open(ag)) return 1; Queue o; if (!queue_make(o)) return 1;
     coyote::cThread q(0, getpid(), 0, nullptr, dev), t(0, getpid(), 0, nullptr, dev); void *st = srv ? q.initRDMA(STAGING, port) : q.initRDMA(STAGING, port, argv[1]); if (!st) { printf("FAIL: initRDMA\n"); return 1; }
-    uint8_t *m = nullptr; uint64_t off = 0; int bfd = -1; HIP(hipExtMallocWithFlags(reinterpret_cast<void **>(&m), REG, hipDeviceMallocFinegrained)); HIP(hipMemset(m, 0, REG)); HIP(hipDeviceSynchronize());
-    if (hsa_amd_portable_export_dmabuf(m, REG, &bfd, &off) != HSA_STATUS_SUCCESS || off) { printf("FAIL: GPU memory as a target (offset %lu)\n", (unsigned long) off); return 1; }
-    // card-side address (2026-12-19, as libloom_rccl be2a9361, DESIGN.md 38): the region is imported into the card at an address of one reserved, 1 GiB-aligned block
-    // (2 MiB slots back to back), not at the GPU's own address: no set of the card's 4 KiB TLB (1024 x 4, VA bits 21..12) needs more than its 4 ways, landings
-    // do not miss under two-way load (one such miss froze the cards in 1 of 16 runs on 12-19). The GPU keeps using m; the card's writes go by the export.
-    constexpr uint64_t CSLOT = 2ULL << 20; uint8_t *const cva = static_cast<uint8_t *>(reserve_va((REG + CSLOT - 1) / CSLOT * CSLOT));
-    t.importDmabuf(bfd, cva); program_export(q, 1, t.getCtid(), cva, REG);                    // only the receive buffers (DIN, CIN) and the flags are exported
-    printf("receive region %p, %lu KiB, the card sees it at %p\n", static_cast<void *>(m), (unsigned long) (REG >> 10), static_cast<void *>(cva));
+    // MOE_HOSTRX=1 (2026-12-19): the receive region in this server's memory (1 GiB pages, the card's own allocation) instead of GPU memory: the card's
+    // landings then do not cross the GPU's PCIe link. Question: is Loom's two-way rate limited by the GPU's link or by the card (3.13)?
+    const bool hostrx = getenv("MOE_HOSTRX") && atoi(getenv("MOE_HOSTRX"));
+    uint8_t *m = nullptr;
+    if (hostrx) {
+        uint8_t *hm = static_cast<uint8_t *>(t.getMem({coyote::CoyoteAllocType::HPF, REG})); if (!hm) { printf("FAIL: host memory\n"); return 1; } memset(hm, 0, REG);
+        HIP(hipHostRegister(hm, REG, hipHostRegisterMapped | hipHostRegisterPortable)); HIP(hipHostGetDevicePointer(reinterpret_cast<void **>(&m), hm, 0));
+        program_export(q, 1, t.getCtid(), hm, REG); printf("receive region in host memory %p (GPU sees it at %p), %lu KiB\n", static_cast<void *>(hm), static_cast<void *>(m), (unsigned long) (REG >> 10));
+    } else {
+        uint64_t off = 0; int bfd = -1; if (getenv("MOE_COARSE") && atoi(getenv("MOE_COARSE"))) HIP(hipMalloc(&m, REG)); else HIP(hipExtMallocWithFlags(reinterpret_cast<void **>(&m), REG, hipDeviceMallocFinegrained));      // MOE_COARSE=1: coarse-grained receive region (2026-12-19 test) HIP(hipMemset(m, 0, REG)); HIP(hipDeviceSynchronize());
+        if (hsa_amd_portable_export_dmabuf(m, REG, &bfd, &off) != HSA_STATUS_SUCCESS || off) { printf("FAIL: GPU memory as a target (offset %lu)\n", (unsigned long) off); return 1; }
+        // card-side address (2026-12-19, as libloom_rccl be2a9361, DESIGN.md 38): the region is imported into the card at an address of one reserved, 1 GiB-aligned block
+        // (2 MiB slots back to back), not at the GPU's own address: no set of the card's 4 KiB TLB (1024 x 4, VA bits 21..12) needs more than its 4 ways, landings
+        // do not miss under two-way load (one such miss froze the cards in 1 of 16 runs on 12-19). The GPU keeps using m; the card's writes go by the export.
+        constexpr uint64_t CSLOT = 2ULL << 20; uint8_t *const cva = static_cast<uint8_t *>(reserve_va((REG + CSLOT - 1) / CSLOT * CSLOT));
+        t.importDmabuf(bfd, cva); program_export(q, 1, t.getCtid(), cva, REG);                    // only the receive buffers (DIN, CIN) and the flags are exported
+        printf("receive region %p, %lu KiB, the card sees it at %p\n", static_cast<void *>(m), (unsigned long) (REG >> 10), static_cast<void *>(cva));
+    }
     const int fd = tcp(srv ? "" : argv[1], uint16_t(port + 1)); NHello me{NMAGIC, uint32_t(t.getCtid()), reinterpret_cast<uint64_t>(st), export_ref(1), 0, 0}, h{};
     if (fd < 0 || !wr_full(fd, &me, sizeof(me)) || !rd_full(fd, &h, sizeof(h)) || h.magic != NMAGIC) { printf("FAIL: hello\n"); return 1; }
     csr_write(q, RDMA_STAGING_VA, h.staging_va); const uint64_t win0 = csr_read(q, TX_CTL) & 0xff; const uint64_t txw = getenv("MOE_TXWIN") ? strtoull(getenv("MOE_TXWIN"), nullptr, 0) : 32; csr_write(q, TX_CTL, txw);      // MOE_TXWIN: packet limit (2026-12-19)
