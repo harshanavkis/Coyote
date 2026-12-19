@@ -362,6 +362,10 @@ or the settings above. Relaxed ordering is on (driver default). Topology: each G
 puts the same landings into the same GPU memory, but its outgoing data leaves the GPU as read completions (the card reads), not as the GPU's writes.
 It holds 9.5-10.1 GB/s.
 
+**Repeat and best variant (run `hacc/20261219_1232_repeat`, 2 runs each, flag at the receiver, mean of both GPUs):** GPU memory 35.2 / 85.5 / 240.2 us
+(32 / 128 / 512 tokens), host memory 33.2 / 72.0 / 205.9, host memory + 4 chunks (`MOE_HOSTRX=1 MOE_CHUNKS=4`) 35.6 / 70.2 / 197.0; RDMA 31.1 / 78.5 / 243.4.
+With host memory the flag is seen ~2.4 us late (the GPU reads it over PCIe), so at 32 tokens the comparison is not exact.
+
 **Software change tried: gather and send in chunks** (`MOE_CHUNKS=n`, pack): work-groups 1.. gather, each counts its finished chunk in a
 per-chunk counter; work-group 0's lead lane only submits each chunk as soon as all groups have counted it, the flag goes with the last. (Two
 first versions were wrong, 9 % wrong words: one counter for all chunks lets a fast group's chunk c+1 count for a slow group's chunk c.) Dispatch,
