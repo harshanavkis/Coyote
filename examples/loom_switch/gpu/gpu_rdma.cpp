@@ -46,16 +46,20 @@ __device__ static void flag_src(Rd *a, uint64_t v, uint64_t slot) { *reinterpret
 __device__ static void flag_post(Rd *a, uint64_t v, uint64_t slot) { post(a, FSRC + 8 * ((4 * v + slot) % NFS), FDST + 8 * slot, 8, false); }   // after flag_src and a release
 __device__ static void post_big(Rd *a, uint64_t loff, uint64_t roff, uint64_t len) { if (a->batch) SYS_RELEASE(); for (uint64_t o = 0; o < len; o += 256 << 10) post(a, loff + o, roff + o, len - o < (256 << 10) ? len - o : 256 << 10, false); }
 // MoE (moe.hpp), one round. Ordinary GPU memory: act (pack), eout (pack), out; registered (in BUF): DIN, CIN and SEND, CSEND (pack) or ACT, EOUT (direct)
-struct Moe { uint64_t n, np; const uint32_t *idx; uint8_t *act, *eout, *out; uint64_t *tick; uint64_t v; MoeSync *sync; int direct; };
+struct Moe { uint64_t n, np; const uint32_t *idx; uint8_t *act, *eout, *out; uint64_t *tick; uint64_t v; MoeSync *sync; int direct, marks; };
+// the time a word the host zeroed before the round becomes non-zero (the card wrote it), 0 after 2 s (as gpu_moe, 2026-12-19 dispatch phases)
+__device__ static uint64_t seen(const uint8_t *p) { const uint32_t *w = reinterpret_cast<const uint32_t *>(p); const uint64_t s = wall_clock64();
+    while (!__hip_atomic_load(w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) if (wall_clock64() - s > LIM) return 0; return wall_clock64(); }
 __device__ static void see(MoeSync *s) { moe_sync(s); if (threadIdx.x == 0) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); __syncthreads(); }
 __global__ void k_moe(Rd *a, Moe m) {
     const bool lead = blockIdx.x == 0 && threadIdx.x == 0; uint64_t *const tk = m.tick; uint8_t *const L = reinterpret_cast<uint8_t *>(a->lva);
     moe_sync(m.sync);
-    if (lead) { flag(a, m.v, 0); wait_flag(a, m.v, 1, 0); tk[0] = wall_clock64(); }                                    // both GPUs are in this round
+    if (lead) { tk[8] = wall_clock64(); flag(a, m.v, 0); wait_flag(a, m.v, 1, 0); tk[0] = wall_clock64(); }                                    // both GPUs are in this round
     moe_sync(m.sync);
     if (!m.direct) { moe_rows(L + M_SEND, m.act, m.idx, nullptr, m.n, 0); moe_sync(m.sync); if (lead) { tk[5] = wall_clock64(); post_big(a, M_SEND, M_DIN, m.n * MOE_H); } }   // copy in, then send
     else if (lead) { if (a->batch) SYS_RELEASE(); for (uint64_t j = 0; j < m.n; j++) post(a, M_ACT + uint64_t(m.idx[j]) * MOE_H, M_DIN + j * MOE_H, MOE_H, false); }                  // a write a token
-    if (lead) { flag(a, m.v, 1); wait_flag(a, m.v, 2, 1); tk[1] = wall_clock64(); }                                       // dispatch done
+    if (lead) { tk[9] = wall_clock64(); flag(a, m.v, 1); tk[10] = wall_clock64(); wait_flag(a, m.v, 2, 1); tk[1] = wall_clock64(); }   // dispatch done (9: data commands posted, 10: flag posted)
+    if (m.marks && m.np && blockIdx.x == 1 && threadIdx.x == 0) { tk[12] = seen(L + M_DIN); for (int q = 1; q < 4; q++) tk[13 + q] = seen(L + M_DIN + (m.np * q / 4) * MOE_H - 4); tk[13] = seen(L + M_DIN + m.np * MOE_H - 4); }      // + the last word of rows np/4, np/2, 3np/4   // the other GPU's first / last word here
     see(m.sync); moe_rows(m.direct ? L + M_EOUT : m.eout, L + M_DIN, nullptr, nullptr, m.np, 1); moe_sync(m.sync);       // the experts
     if (lead) tk[2] = wall_clock64();
     if (!m.direct) { moe_rows(L + M_CSEND, m.eout, nullptr, nullptr, m.np, 0); moe_sync(m.sync); if (lead) { tk[6] = wall_clock64(); post_big(a, M_CSEND, M_CIN, m.np * MOE_H); } }
@@ -138,19 +142,25 @@ int main(int argc, char **argv) {
         for (int direct : {0, 1}) for (uint64_t T : {32ULL, 128ULL, 512ULL}) {
             if ((!only.empty() && only != (direct ? "direct" : "pack")) || (!tsel.empty() && strtoull(tsel.c_str(), nullptr, 0) != T)) continue;
             const uint64_t n = moe_list(T, rank, hidx.data()), np = moe_list(T, 1 - rank, pidx.data()); if (n > MOE_NMAX || np > MOE_NMAX || !meet(ok)) { ok = false; break; }
-            HIP(hipMemcpy(idx, hidx.data(), n * 4, hipMemcpyHostToDevice)); uint64_t bad = 0, dead = 0; std::vector<double> dis, com, exp, cin, cout_; Rd r = z; HIP(hipMemcpy(a, &r, sizeof(Rd), hipMemcpyHostToDevice));
+            HIP(hipMemcpy(idx, hidx.data(), n * 4, hipMemcpyHostToDevice)); uint64_t bad = 0, dead = 0; std::vector<double> dis, com, exp, cin, cout_; std::vector<std::vector<double>> ph(8), qs(3); const int marks = getenv("MOE_MARKS") ? atoi(getenv("MOE_MARKS")) : 1; Rd r = z; HIP(hipMemcpy(a, &r, sizeof(Rd), hipMemcpyHostToDevice));
             uint8_t *const ac = direct ? m + M_ACT : act;
             for (uint64_t k = 0; k < R && !dead; k++) {
-                k_moe_fill<<<256, 256>>>(reinterpret_cast<uint32_t *>(ac), T, rank, base); HIP(hipMemset(out, 0, T * MOE_H)); HIP(hipDeviceSynchronize());
-                Moe mo{n, np, idx, ac, eout, out, tick, base, sy, direct}; k_moe<<<64, 256>>>(a, mo); HIP(hipDeviceSynchronize());
+                k_moe_fill<<<256, 256>>>(reinterpret_cast<uint32_t *>(ac), T, rank, base); HIP(hipMemset(out, 0, T * MOE_H));
+                if (marks && np) { HIP(hipMemset(m + M_DIN, 0, 4)); HIP(hipMemset(m + M_DIN + np * MOE_H - 4, 0, 4)); for (uint64_t q = 1; q < 4; q++) HIP(hipMemset(m + M_DIN + (np * q / 4) * MOE_H - 4, 0, 4)); } memset(tick, 0, 20 * 8); HIP(hipDeviceSynchronize());
+                Moe mo{n, np, idx, ac, eout, out, tick, base, sy, direct, marks}; k_moe<<<64, 256>>>(a, mo); HIP(hipDeviceSynchronize());
                 dead = tick[4]; HIP(hipMemcpy(host.data(), out, T * MOE_H, hipMemcpyDeviceToHost)); const uint64_t b = moe_check(host.data(), hidx.data(), n, rank, base); bad += b;
                 if (b) { printf("     round %lu: %lu wrong words\n", (unsigned long) k, (unsigned long) b); moe_diag(host.data(), hidx.data(), n, rank, base, 4); } base++;
                 if (k >= R / 10 && !dead) { dis.push_back((tick[1] - tick[0]) / MHZ); exp.push_back((tick[2] - tick[1]) / MHZ); com.push_back((tick[3] - tick[2]) / MHZ);
-                    if (!direct) { cin.push_back((tick[5] - tick[0]) / MHZ); cout_.push_back((tick[6] - tick[2]) / MHZ); } }
+                    if (!direct) { cin.push_back((tick[5] - tick[0]) / MHZ); cout_.push_back((tick[6] - tick[2]) / MHZ); }
+                    const uint64_t t0 = tick[0]; auto d = [&](uint64_t x) { return x ? (double(int64_t(x - t0))) / MHZ : -1.; };      // dispatch phases from my "both ready"
+                    ph[0].push_back((t0 - tick[8]) / MHZ); ph[1].push_back(direct ? 0. : d(tick[5])); ph[2].push_back(d(tick[9])); ph[3].push_back(d(tick[10])); ph[5].push_back(d(tick[12])); ph[6].push_back(d(tick[13])); ph[7].push_back(d(tick[1])); for (int q = 1; q < 4; q++) qs[q - 1].push_back(d(tick[13 + q])); }
             }
             HIP(hipMemcpy(&r, a, sizeof(Rd), hipMemcpyDeviceToHost)); auto q50 = [](std::vector<double> x) { if (x.empty()) return 0.; std::sort(x.begin(), x.end()); return x[x.size() / 2]; }; const bool g = !bad && !dead; ok &= g;
             printf("%s RDMA MoE %-6s %3lu tokens a GPU (%3lu out, %3lu in, %lu KiB a token): dispatch p50 %7.1f us, combine %7.1f us, together %7.1f us (experts %.1f; copies into registered memory %.1f + %.1f us); %lu commands, FIFO waits %lu; wrong words %lu%s\n",
                    g ? "ok  " : "FAIL", direct ? "direct" : "pack", (unsigned long) T, (unsigned long) n, (unsigned long) np, (unsigned long) (MOE_H >> 10), q50(dis), q50(com), q50(dis) + q50(com), q50(exp), q50(cin), q50(cout_), (unsigned long) r.posted, (unsigned long) r.waits, (unsigned long) bad, dead ? ", STOPPED WAITING" : "");
+            printf("     phases %s %3lu (p50 us from both ready; this GPU sends %lu rows, gets %lu): handshake %.1f | gather %.1f, data commands posted %.1f, flag posted %.1f | other's first word here %.1f, last word %.1f, flag %.1f\n",
+                   direct ? "direct" : "pack", (unsigned long) T, (unsigned long) n, (unsigned long) np, q50(ph[0]), q50(ph[1]), q50(ph[2]), q50(ph[3]), q50(ph[5]), q50(ph[6]), q50(ph[7]));
+            printf("     quarters %s %3lu: rows np/4 %.1f, np/2 %.1f, 3np/4 %.1f\n", direct ? "direct" : "pack", (unsigned long) T, q50(qs[0]), q50(qs[1]), q50(qs[2]));
             if (!meet(g)) { ok = false; break; }
         }
     }

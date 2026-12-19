@@ -295,7 +295,71 @@ from the activations), Loom pack and RDMA pack (the tokens gathered into one buf
   packed, Loom and GPU-posted RDMA are equal in this MoE.
 - Open: RDMA direct 512 had 2 wrong tokens in 1 of 21,600 rounds (not reproduced). Loom froze once (`_1000_loom`, the first `gpu_moe` run of a hold):
   card a1 drained after a ~64 ms MMU miss; every `gpu_moe` run causes 2 page faults, and one under full two-way load can start the circular wait of
-  the two-way hang (DESIGN.md 38). Exports at card-side addresses (as `libloom_rccl`) or a translation that cannot miss would remove it.
+  the two-way hang (DESIGN.md 38). Exports at card-side addresses (as `libloom_rccl`) or a translation that cannot miss would remove it. Done 12-19 for `gpu_moe` (3.13).
+
+### 3.13 Why Loom is slower than GPU-initiated RDMA in packed MoE at 32 / 128 tokens (12-19)
+
+**Question.** Packed MoE (3.12) at 32 and 128 tokens a GPU: Loom 65-75 / 159-181 us, RDMA 61-69 / 151-172 us; at 128 the gap is in dispatch
+(Loom 83-86, RDMA 77-80 us). Where does Loom's dispatch time go?
+
+**First, the freeze.** `gpu_moe` imported its receive region into the card at the GPU's own address and froze the cards once in 16 runs (an MMU miss
+under two-way load, the mechanism of the two-way hang, 3.8). It now imports it at a card-side address from one reserved block, 2 MiB slots back to
+back, as `libloom_rccl` does (be2a9361). 6,208 KiB -> 4 slots. Every `gpu_moe` run since: 0 wrong words, 0 drains (CSR 207), still 2 page faults a run
+(CSR 126, the first touch of the region, not the layout).
+
+**How.** Kernel timestamps on both GPUs, in `gpu_moe` and the same points in `gpu_rdma moe` (`wall_clock64`, 25 MHz, each GPU its own clock):
+kernel start, both ready (end of the ready handshake), gather done, commands written / released / doorbell rung (Loom) or data commands / flag posted
+(RDMA), and at the receiver the first word, the last word of rows 1/4, 1/2, 3/4 and the last word of the other GPU's rows (one lane of work-group 1
+watches words the host zeroed before the round), then the flag. Every time is counted from that GPU's own "both ready". One GPU always leaves the
+handshake one flag latency earlier than the other; the mean of the two GPUs cancels that head start (`hacc/gpu/phases.py`). The watch costs nothing
+measurable (`MOE_MARKS=0` runs give the same dispatch). Runs `hacc/20261219_1105_phases` (Loom), `_1115_phases_rdma`, `_1125_chunks` (Loom),
+`_1140_quarters_rdma`; 0 wrong words in all.
+
+**Result, packed, mean of both GPUs (us from both ready):**
+
+| | Loom 32 | RDMA 32 | Loom 128 | RDMA 128 | Loom 512 | RDMA 512 |
+|---|---|---|---|---|---|---|
+| gather done | 6.6 | 6.7 | 8.2 | 9.1 | 12.6 | 14.8 |
+| first word at the receiver | 18.4 | 16.2 | 20.4 | 18.4 | 26.7 | 24.0 |
+| last word at the receiver | 34.2 | 30.4 | 83.9 | 78.2 | 237.6 | 242.7 |
+| flag at the receiver | 35.1 | 31.1 | 84.7 | 78.7 | 238.2 | 243.4 |
+
+At 128 tokens Loom is 5.7 us later with the last word: **~2 us before the first byte** and **~3.7 us in the stream**.
+
+1. **Before the first byte.** Loom: gather, then one lane writes the copy commands (~2.4 us for 3 copies and the flag), writes the L2 back for the
+   copy engine (~1.1 us) and rings the doorbell (~1.5 us): ~5 us; the copy engine's first byte reaches the other GPU ~7 us after the doorbell.
+   RDMA starts sending after its first 32 B command (~2.6 us after the gather; the card begins while the GPU posts the rest).
+2. **The stream.** Arrival rate per quarter of the rows: Loom 9.2-9.6 GB/s each way as long as both directions run, at every size (it does not start
+   slowly); 13-14.5 GB/s in the last quarter at 512 tokens, once the other direction is done. RDMA 9.5-10.1 GB/s each way throughout, no speed-up
+   when alone. So Loom is ~6 % slower with traffic both ways and ~40 % faster one way. At 32 / 128 tokens both directions overlap almost entirely
+   (Loom loses); at 512 the one-way tail is long enough for Loom to win.
+3. **Not the cause:** the flag behind the data (0.6-1.0 us after the last word in both); the packet limit TX_CTL 16 / 32 / 64 (no change,
+   `MOE_TXWIN`); the copy piece 64 KiB / 256 KiB / 1 MiB (no change, `MOE_PIECE`); packet count (557 k a run in both); MMU misses (2 a run).
+4. **Where the two-way rate goes (counters, not proven):** in 2000 rounds at 128 tokens `loom_rx` refused 4.7-6.3 M beats offered to it
+   (CSR 30, rx_bp; ~25-35 % of the beats it took), while outgoing packets waited on `sq_wr` only ~5 k times (CSR 70) and local requests never (72).
+   The card's writes into its own GPU (landings) are held back under two-way load. In Loom, landings and outgoing packets share the card's one write
+   request interface (`sq_wr`); in perf_rdma outgoing data goes through the read side. Whether that sharing or the GPU's PCIe accepting writes is
+   the limit needs a hardware counter (no RTL changes today).
+
+**Software change tried: gather and send in chunks** (`MOE_CHUNKS=n`, pack): work-groups 1.. gather, each counts its finished chunk in a
+per-chunk counter; work-group 0's lead lane only submits each chunk as soon as all groups have counted it, the flag goes with the last. (Two
+first versions were wrong, 9 % wrong words: one counter for all chunks lets a fast group's chunk c+1 count for a slow group's chunk c.) Dispatch,
+mean of both GPUs, 2 runs:
+
+| chunks | 32 | 128 | 512 |
+|---|---|---|---|
+| 1 (as before) | 36.0 | 85.2 | 239.1 |
+| 2 | 33.8 | 84.7 | 238.6 |
+| 4 | 35.4 | 81.7 | 237.9 |
+| 8 | 49.6 | 84.3 | 235.3 |
+
+4 chunks bring Loom's first byte before RDMA's (17.1 vs 18.4 us at 128) and gain ~3.5 us at 128, but the stream rate stays, so RDMA is still
+~3 us ahead at 128. Chunks with a barrier over the whole grid (first try) were worse at 32: every barrier waited for the lead's ~4 us submit.
+
+**Proposal.** Software: (a) 4 chunks as above (~3.5 us at 128); (b) write the copy commands for the pack buffer before the gather (its addresses are
+known; only release + doorbell after it: ~2.4 us more); (c) send the tokens without a gather once a copy command is cheaper than ~1.5 us (copy
+variant: 3.12). Together they would close the start-up gap, not the stream gap. The ~6 % two-way rate needs the landing path: a counter that says
+why `loom_rx` waits (sq_wr taken by an outgoing packet vs PCIe not ready), then possibly a second write interface for landings (RTL, owner decides).
 
 ## 4. Changes made to run these
 
@@ -370,6 +434,7 @@ card's command page, for the GPU), `../sw/src/csrs.cpp` (read any of Loom's regi
 | `rccl/torch_check.py`: `TORCH_HOOK=loom|fake` | 13aa4306 .. e88f3512 | registers the DDP hook (3.11); `fake` tests its Python part on the CPU |
 | `gpu_rdma.cpp` (probe, lat, stream, moe; `GPU_RDMA_BATCH`, `MOE_ONLY`, `MOE_T`, `MOE_REPS`) | 21d87d6a, 44621310, 0d8a9e41 | the GPU-initiated RDMA baseline of 3.12 on the same cards |
 | `gpu_moe.cpp`, `moe.hpp` (copy and pack; wrong rows described) | 44621310, 0d8a9e41 | the MoE comparison of 3.12 |
+| `gpu_moe.cpp`: receive region at a card-side address; dispatch timestamps (both sides); `MOE_ONLY`, `MOE_T`, `MOE_REPS`, `MOE_MARKS`, `MOE_TXWIN`, `MOE_PIECE`, `MOE_CHUNKS`; `gpu_rdma.cpp moe`: the same timestamps | (this commit) | 3.13: the freeze of 1 in 16 runs (TLB set over 4 ways), and where dispatch time goes |
 | `../../09_perf_rdma/sw/src/{client,server}/main.cpp`: the card from `LOOM_DEV` | 0d8a9e41 | Coyote's own perf_rdma as the CPU baseline; both processes in one server, each with its own card (it always opened the first) |
 
 ### 4.6 Build scripts and images
