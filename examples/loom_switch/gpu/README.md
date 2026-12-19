@@ -52,7 +52,7 @@ training on two GPUs over Loom gives **bit-identical** results to the same train
 | 8 | 12-18 | Does RCCL run over Loom while it believes both GPUs are in one server? | `rccl/loom_rccl.cpp`, `rccl/rccl_check.cpp` | yes, with one line changed in RCCL |
 | 9 | 12-18 | Does a real PyTorch training run over it? | `rccl/torch_check.py` | yes, 8 of 8 runs bit-identical |
 | 10 | 12-18 | Does two-way traffic of small GPU stores alone freeze the cards? | `gpu_sdma.cpp` mode `blast` | no |
-| 12 | 12-18 | Baseline: how fast is GPU-initiated RDMA on the same cards (Coyote's own RDMA, the GPU posts the commands)? | `gpu_rdma.cpp` | prepared, not run (image building) |
+| 12 | 12-18/19 | Baseline: GPU-initiated RDMA on the same cards (Coyote's own RDMA, the GPU posts the commands), and MoE dispatch/combine on both | `gpu_rdma.cpp`, `gpu_moe.cpp`, `moe.hpp` | Loom faster for small messages (6-8 vs 12 us, 7.1 vs 1.5 GB/s at 4 KiB), equal for large ones and for packed MoE |
 | 11 | 12-18 | Does PyTorch get faster if its gradients are summed with the copy engine (experiment 6's method) instead of RCCL? | `rccl/loom_ddp.cpp`, `rccl/torch_check.py` | yes: 71 -> 40 ms a step (36 with a longer flusher pause), as fast as the network card; bit-identical |
 
 ### 3.1 `gpu_loom`: a GPU and one card, no network (12-16)
@@ -236,7 +236,7 @@ In 6 of the 8 runs after it, RCCL's four buffers had all landed in one half (4 o
 **Run** (`gpu_pair_run.sh`): `HOOK=8` (or `torch_hook_all 8` in a `.cmds` file) = `gpu_allreduce` once, "both", RCCL over the network card,
 RCCL over Loom, the hook 8 times; `HOOK_GAP=<us>` sets the flusher pause of the hook runs.
 
-### 3.12 The baseline: GPU-initiated RDMA on the same cards (12-18, prepared, not run)
+### 3.12 The baseline: GPU-initiated RDMA on the same cards (12-18, run 12-19)
 
 **Why.** To show what Loom's memory interface gains, the comparison must keep everything else equal and let the GPU start the transfers itself
 in both cases (a CPU in the path would make RDMA look worse for the wrong reason). AMD's library for GPU-driven networking (rocSHMEM GDA) does
@@ -258,8 +258,44 @@ and given to `initRDMA`, which exchanges the addresses. Modes: `probe` (the CPU 
 then that GPU posts one itself), `lat` (ping-pong 8 B to 64 KiB, one way = round trip / 2, as `gpu_pp` and `gpu_sdma pair` for Loom), `stream`
 (64 MiB in messages of 4 KiB to 1 MiB from one GPU thread, until the echo; the target is checked word by word).
 
-**Image.** A U55C build of `09_perf_rdma` on the same static as the U55C Loom images (`scripts/fpga/build_loom.sh rdma55`, build
-`dec18_u55c_rdma`, started 12-18 16:05 CET). Run: `gpu_pair_run.sh` with `STAGE=<its folder> DRV=<hacc-two-rdma> BYTES=0 WINS= RDMA=n`.
+**Image.** A full U55C build of `09_perf_rdma` (`scripts/fpga/build_loom.sh rdma55`; a shell-only build into the saved static failed in
+placement, the full build in static placement as the Loom image's did on 12-17, so it was finished with that build's recipe:
+`opt_design -directive ExploreWithRemap`, placer `Explore`). Image `u55c-perf-rdma`, md5 00e026db, WNS -0.339 ns, no direct die crossings.
+Run: `gpu_pair_run.sh` with `STAGE=<its folder> DRV=<hacc-two-rdma> BYTES=0 WINS= RDMA=n`.
+
+**MoE benchmark** (`moe.hpp`, Loom: `gpu_moe`, RDMA: `gpu_rdma moe`). Synthetic: the data movement of an MoE layer with experts on two GPUs, not a
+model. T tokens of 8 KiB a GPU (hidden 4096 in bf16) in ordinary GPU memory, about half routed to the other GPU by a fixed hash; dispatch, an "expert"
+that changes every word (an XOR, not an FFN), combine; both GPUs at once, every returned word checked. Variants: Loom copy (one copy command a token, straight
+from the activations), Loom pack and RDMA pack (the tokens gathered into one buffer first, then large writes; for RDMA that buffer is registered), RDMA direct
+(the activations registered, one RDMA write a token).
+
+**Results** (12-19, hacc-gpu-u55c-01; runs `hacc/20261219_0945_rdma`, `_0950_rdma2`, `_1000_loom`, `_1015_loom2`, `_1025_rdma3`; p50, all values right):
+
+| One way | Loom, GPU stores (`gpu_pp`) | Loom, copy engine (`gpu_sdma pair`, CPU echo) | GPU-posted RDMA (`gpu_rdma lat`) | `perf_rdma`, CPU, host memory |
+|---|---|---|---|---|
+| 0-64 B | 5.8 us | 6.5 us | 12.2 us | 5.2 us |
+| 4 KiB | 8.2 us | 7.4 us | 12.2 us | 5.8 us |
+| 64 KiB | 64 us | 10.7 us | 15.8 us | 10.7 us |
+
+| 64 MiB stream, message size | Loom copy engine | GPU-posted RDMA | `perf_rdma` (CPU) write |
+|---|---|---|---|
+| 4 KiB | 7.1 GB/s | 1.4-1.55 GB/s | 7.7 GB/s |
+| 64 KiB | 11.6 GB/s | 10.5 GB/s | 11.3 GB/s |
+| 1 MiB | 12.1 GB/s | 10.5 GB/s | 11.7 GB/s |
+
+| MoE dispatch + combine | Loom copy | Loom pack | RDMA pack | RDMA direct |
+|---|---|---|---|---|
+| 32 tokens a GPU | 71-81 us | 65-75 us | 61-69 us | 84-101 us |
+| 128 | 202-229 us | 159-181 us | 151-172 us | 278-333 us |
+| 512 | 640-656 us | 471-485 us | 479-507 us | 930-1073 us |
+
+- A command posted by the GPU costs ~2.6 us (the CPU posts one in 0.5 us): the 32 B command must leave the GPU's L2 by itself, because Linux 6.8 maps the
+  command page cached, as Loom's window. Releasing the data once a batch instead of per command (`GPU_RDMA_BATCH=1`) gained only 0.2-0.3 us.
+- Loom's copy engine needs ~1.5 us a copy command. Gathering the tokens first costs only 7-14 us at 512 tokens on the GPU, so packing wins for both;
+  packed, Loom and GPU-posted RDMA are equal in this MoE.
+- Open: RDMA direct 512 had 2 wrong tokens in 1 of 21,600 rounds (not reproduced). Loom froze once (`_1000_loom`, the first `gpu_moe` run of a hold):
+  card a1 drained after a ~64 ms MMU miss; every `gpu_moe` run causes 2 page faults, and one under full two-way load can start the circular wait of
+  the two-way hang (DESIGN.md 38). Exports at card-side addresses (as `libloom_rccl`) or a translation that cannot miss would remove it.
 
 ## 4. Changes made to run these
 

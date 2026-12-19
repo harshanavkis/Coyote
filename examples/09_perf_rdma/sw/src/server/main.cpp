@@ -130,7 +130,7 @@ int main(int argc, char *argv[])  {
 
     // Allocate Coyothe threa and set-up RDMA connections, buffer etc.
     // initRDMA is explained in more detail in client/main.cpp
-    coyote::cThread coyote_thread(DEFAULT_VFPGA_ID, getpid());
+    coyote::cThread coyote_thread(DEFAULT_VFPGA_ID, getpid(), 0, nullptr, getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga");      // LOOM_DEV: which card (a host with two)
     int *mem = (int *) coyote_thread.initRDMA(max_size, coyote::DEF_PORT);
     if (!mem) { throw std::runtime_error("Could not allocate memory; exiting..."); }
 

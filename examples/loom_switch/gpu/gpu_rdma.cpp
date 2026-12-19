@@ -18,18 +18,19 @@
 constexpr uint64_t BUF = 14ULL << 20, SEND = 0, SPAN = 3ULL << 20, RECV = 4ULL << 20, FSRC = 13ULL << 20, FDST = BUF - 4096, NFS = 1024;
 constexpr uint64_t M_DIN = 0, M_CIN = 3ULL << 20, M_SEND = 6ULL << 20, M_CSEND = 9ULL << 20, M_ACT = 6ULL << 20, M_EOUT = 10ULL << 20;   // moe (pack | direct)
 constexpr uint64_t LIM = uint64_t(2e6 * MHZ); constexpr uint32_t FIFO_MAX = coyote::CMD_FIFO_DEPTH - coyote::CMD_FIFO_THR;
-struct Rd { uint64_t *cmd; uint64_t lva, rva, tl, tr, posted, waits, dead, bad, maxcnt; uint64_t *tick; };
+struct Rd { uint64_t *cmd; uint64_t lva, rva, tl, tr, posted, waits, dead, bad, maxcnt; uint64_t *tick; uint64_t batch; };   // batch (env GPU_RDMA_BATCH=1): see post
 __device__ __host__ static inline uint64_t pat(uint64_t i, uint64_t s) { return (0x524d4100000000ULL + s * 0x1000000000ULL) ^ (i * 0x9E3779B97F4A7C15ULL); }
 // one lane: an RDMA WRITE of len bytes from my buffer + loff to the other's + roff. SYS_RELEASE first: the data the card is about to read leaves the L2;
-// after: the command leaves it (the page is mapped cached), as one 32 B write
-__device__ static void post(Rd *a, uint64_t loff, uint64_t roff, uint64_t len) {
+// after: the command leaves it (the page is mapped cached), as one 32 B write. Each release costs ~1.2 us. With a->batch the caller releases the data once
+// before a batch of commands (fresh = false), and each command pays only its own release (2026-12-19: 2.9 us a command otherwise, the CPU posts in 0.5)
+__device__ static void post(Rd *a, uint64_t loff, uint64_t roff, uint64_t len, bool fresh = true) {
     if (a->posted % 8 == 0) {                                                       // as postCmd: wait while the FIFO holds more than DEPTH - THR
         const uint64_t s = wall_clock64(); for (;;) {
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); const uint32_t n = __atomic_load_n(reinterpret_cast<volatile uint32_t *>(a->cmd), __ATOMIC_RELAXED);
             if (n > a->maxcnt) a->maxcnt = n; if (n <= FIFO_MAX - 8) break; a->waits++; if (wall_clock64() - s > LIM) { a->dead = 1000; return; }
         }
     }
-    SYS_RELEASE(); uint64_t *c = a->cmd;
+    if (fresh || !a->batch) SYS_RELEASE(); uint64_t *c = a->cmd;
     c[0] = a->tl | (len << 32); c[1] = a->lva + loff; c[2] = a->tr | (len << 32); c[3] = a->rva + roff;
     SYS_RELEASE(); a->posted++;
 }
@@ -41,7 +42,9 @@ __device__ static bool wait_flag(Rd *a, uint64_t v, uint64_t why, uint64_t slot 
 __device__ static void flag(Rd *a, uint64_t v, uint64_t slot = 0) {                 // 8 B from a source of its own (the card reads it when it gets to the command)
     const uint64_t o = FSRC + 8 * ((4 * v + slot) % NFS); *reinterpret_cast<volatile uint64_t *>(a->lva + o) = v; post(a, o, FDST + 8 * slot, 8);
 }
-__device__ static void post_big(Rd *a, uint64_t loff, uint64_t roff, uint64_t len) { for (uint64_t o = 0; o < len; o += 256 << 10) post(a, loff + o, roff + o, len - o < (256 << 10) ? len - o : 256 << 10); }
+__device__ static void flag_src(Rd *a, uint64_t v, uint64_t slot) { *reinterpret_cast<volatile uint64_t *>(a->lva + FSRC + 8 * ((4 * v + slot) % NFS)) = v; }
+__device__ static void flag_post(Rd *a, uint64_t v, uint64_t slot) { post(a, FSRC + 8 * ((4 * v + slot) % NFS), FDST + 8 * slot, 8, false); }   // after flag_src and a release
+__device__ static void post_big(Rd *a, uint64_t loff, uint64_t roff, uint64_t len) { if (a->batch) SYS_RELEASE(); for (uint64_t o = 0; o < len; o += 256 << 10) post(a, loff + o, roff + o, len - o < (256 << 10) ? len - o : 256 << 10, false); }
 // MoE (moe.hpp), one round. Ordinary GPU memory: act (pack), eout (pack), out; registered (in BUF): DIN, CIN and SEND, CSEND (pack) or ACT, EOUT (direct)
 struct Moe { uint64_t n, np; const uint32_t *idx; uint8_t *act, *eout, *out; uint64_t *tick; uint64_t v; MoeSync *sync; int direct; };
 __device__ static void see(MoeSync *s) { moe_sync(s); if (threadIdx.x == 0) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); __syncthreads(); }
@@ -51,7 +54,7 @@ __global__ void k_moe(Rd *a, Moe m) {
     if (lead) { flag(a, m.v, 0); wait_flag(a, m.v, 1, 0); tk[0] = wall_clock64(); }                                    // both GPUs are in this round
     moe_sync(m.sync);
     if (!m.direct) { moe_rows(L + M_SEND, m.act, m.idx, nullptr, m.n, 0); moe_sync(m.sync); if (lead) { tk[5] = wall_clock64(); post_big(a, M_SEND, M_DIN, m.n * MOE_H); } }   // copy in, then send
-    else if (lead) for (uint64_t j = 0; j < m.n; j++) post(a, M_ACT + uint64_t(m.idx[j]) * MOE_H, M_DIN + j * MOE_H, MOE_H);                  // a write a token
+    else if (lead) { if (a->batch) SYS_RELEASE(); for (uint64_t j = 0; j < m.n; j++) post(a, M_ACT + uint64_t(m.idx[j]) * MOE_H, M_DIN + j * MOE_H, MOE_H, false); }                  // a write a token
     if (lead) { flag(a, m.v, 1); wait_flag(a, m.v, 2, 1); tk[1] = wall_clock64(); }                                       // dispatch done
     see(m.sync); moe_rows(m.direct ? L + M_EOUT : m.eout, L + M_DIN, nullptr, nullptr, m.np, 1); moe_sync(m.sync);       // the experts
     if (lead) tk[2] = wall_clock64();
@@ -70,15 +73,15 @@ __device__ static void marks(Rd *a, uint64_t off, uint64_t s, uint64_t k, bool p
 __global__ void k_lat(Rd *a, uint64_t s, uint64_t rounds, uint64_t base, int rank) {
     for (uint64_t k = 1; k <= rounds && !a->dead; k++) {
         const uint64_t v = base + k, t0 = wall_clock64();
-        if (rank == 0) { marks(a, SEND, s, v, true); post(a, SEND, RECV, s); flag(a, v); if (!wait_flag(a, v, 1 + k)) break; marks(a, RECV, s, v, false); a->tick[k - 1] = wall_clock64() - t0; }
-        else { if (!wait_flag(a, v, 1 + k)) break; marks(a, RECV, s, v, false); marks(a, SEND, s, v, true); post(a, SEND, RECV, s); flag(a, v); }
+        if (rank == 0) { marks(a, SEND, s, v, true); flag_src(a, v, 0); if (a->batch) SYS_RELEASE(); post(a, SEND, RECV, s, false); flag_post(a, v, 0); if (!wait_flag(a, v, 1 + k)) break; marks(a, RECV, s, v, false); a->tick[k - 1] = wall_clock64() - t0; }
+        else { if (!wait_flag(a, v, 1 + k)) break; marks(a, RECV, s, v, false); marks(a, SEND, s, v, true); flag_src(a, v, 0); if (a->batch) SYS_RELEASE(); post(a, SEND, RECV, s, false); flag_post(a, v, 0); }
     }
 }
 // rank 0: total bytes in messages of s, then a flag; rank 1 echoes the flag. One round = until the echo
 __global__ void k_stream(Rd *a, uint64_t s, uint64_t total, uint64_t rounds, uint64_t base, int rank) {
     for (uint64_t k = 1; k <= rounds && !a->dead; k++) {
         const uint64_t v = base + k, t0 = wall_clock64();
-        if (rank == 0) { for (uint64_t o = 0; o < total && !a->dead; o += s) post(a, SEND + o % SPAN, RECV + o % SPAN, s); flag(a, v); if (!wait_flag(a, v, 1 + k)) break; a->tick[k - 1] = wall_clock64() - t0; }
+        if (rank == 0) { if (a->batch) SYS_RELEASE(); for (uint64_t o = 0; o < total && !a->dead; o += s) post(a, SEND + o % SPAN, RECV + o % SPAN, s, false); flag(a, v); if (!wait_flag(a, v, 1 + k)) break; a->tick[k - 1] = wall_clock64() - t0; }
         else { if (!wait_flag(a, v, 1 + k)) break; flag(a, v); }
     }
 }
@@ -98,11 +101,11 @@ int main(int argc, char **argv) {
     q.importDmabuf(bfd, m);                                                          // registered: the card translates this GPU memory
     if (!q.initRDMA(BUF, port, srv ? nullptr : argv[2], m)) { printf("FAIL: initRDMA\n"); return 1; }
     const coyote::ibvQp *qp = q.getQpair(); const uint64_t ctid = uint64_t(q.getCtid()) & CTRL_PID_MASK, op = (uint64_t(coyote::CoyoteOper::REMOTE_RDMA_WRITE) - REMOTE_OFFS_OPS) & CTRL_OPCODE_MASK;
-    Rd z{}; z.lva = reinterpret_cast<uint64_t>(qp->local.vaddr); z.rva = reinterpret_cast<uint64_t>(qp->remote.vaddr);
+    Rd z{}; z.batch = getenv("GPU_RDMA_BATCH") && atoi(getenv("GPU_RDMA_BATCH")) ? 1 : 0; z.lva = reinterpret_cast<uint64_t>(qp->local.vaddr); z.rva = reinterpret_cast<uint64_t>(qp->remote.vaddr);
     z.tl = (op << CTRL_OPCODE_OFFS) | (ctid << CTRL_PID_OFFS) | ((coyote::STRM_HOST & CTRL_STRM_MASK) << CTRL_STRM_OFFS) | CTRL_LAST;                       // as invoke(): local = source
     z.tr = (op << CTRL_OPCODE_OFFS) | (ctid << CTRL_PID_OFFS) | ((coyote::STRM_RDMA & CTRL_STRM_MASK) << CTRL_STRM_OFFS) | CTRL_LAST | CTRL_START;         // remote = destination
     z.cmd = reinterpret_cast<uint64_t *>(dmabuf_for_gpu(q.exportDmabuf(EXPORT_REGION_CNFG_AVX, 0, PG), PG, "the card's command page")); if (!z.cmd || z.lva != reinterpret_cast<uint64_t>(m)) return 1;
-    printf("rank %d, GPU %d, card %s, ctid %lu: my buffer %p, the other's %p\n", rank, gpu, dev.c_str(), (unsigned long) ctid, qp->local.vaddr, qp->remote.vaddr);
+    printf("rank %d, GPU %d, card %s, ctid %lu: my buffer %p, the other's %p; data released %s\n", rank, gpu, dev.c_str(), (unsigned long) ctid, qp->local.vaddr, qp->remote.vaddr, z.batch ? "once a batch (GPU_RDMA_BATCH=1)" : "before every command");
     Rd *a; HIP(hipMalloc(&a, sizeof(Rd))); uint64_t *tick; HIP(hipHostMalloc(&tick, 1 << 20, hipHostMallocCoherent)); z.tick = tick;
     const int fd = tcp(srv ? "" : argv[2], uint16_t(port + 1)); bool ok = fd >= 0; uint64_t base = 1000;
     auto meet = [&](bool mine) { char b = mine, c = 0; return wr_full(fd, &b, 1) && rd_full(fd, &c, 1) && b && c; };          // false if either side failed
@@ -131,14 +134,17 @@ int main(int argc, char **argv) {
     if (mode == "moe" && ok) {
         uint8_t *act, *eout, *out; uint32_t *idx; MoeSync *sy; HIP(hipMalloc(&act, MOE_TMAX * MOE_H)); HIP(hipMalloc(&eout, MOE_NMAX * MOE_H)); HIP(hipMalloc(&out, MOE_TMAX * MOE_H));
         HIP(hipMalloc(&idx, MOE_TMAX * 4)); HIP(hipMalloc(&sy, sizeof(MoeSync))); HIP(hipMemset(sy, 0, sizeof(MoeSync))); std::vector<uint32_t> hidx(MOE_TMAX), pidx(MOE_TMAX), host(MOE_TMAX * MOE_H / 4);
+        const std::string only = getenv("MOE_ONLY") ? getenv("MOE_ONLY") : "", tsel = getenv("MOE_T") ? getenv("MOE_T") : ""; const uint64_t R = getenv("MOE_REPS") ? strtoull(getenv("MOE_REPS"), nullptr, 0) : 200;   // MOE_ONLY=pack|direct, MOE_T=<tokens>, MOE_REPS=<rounds>
         for (int direct : {0, 1}) for (uint64_t T : {32ULL, 128ULL, 512ULL}) {
-            const uint64_t n = moe_list(T, rank, hidx.data()), np = moe_list(T, 1 - rank, pidx.data()), R = 200; if (n > MOE_NMAX || np > MOE_NMAX || !meet(ok)) { ok = false; break; }
+            if ((!only.empty() && only != (direct ? "direct" : "pack")) || (!tsel.empty() && strtoull(tsel.c_str(), nullptr, 0) != T)) continue;
+            const uint64_t n = moe_list(T, rank, hidx.data()), np = moe_list(T, 1 - rank, pidx.data()); if (n > MOE_NMAX || np > MOE_NMAX || !meet(ok)) { ok = false; break; }
             HIP(hipMemcpy(idx, hidx.data(), n * 4, hipMemcpyHostToDevice)); uint64_t bad = 0, dead = 0; std::vector<double> dis, com, exp, cin, cout_; Rd r = z; HIP(hipMemcpy(a, &r, sizeof(Rd), hipMemcpyHostToDevice));
             uint8_t *const ac = direct ? m + M_ACT : act;
             for (uint64_t k = 0; k < R && !dead; k++) {
                 k_moe_fill<<<256, 256>>>(reinterpret_cast<uint32_t *>(ac), T, rank, base); HIP(hipMemset(out, 0, T * MOE_H)); HIP(hipDeviceSynchronize());
                 Moe mo{n, np, idx, ac, eout, out, tick, base, sy, direct}; k_moe<<<64, 256>>>(a, mo); HIP(hipDeviceSynchronize());
-                dead = tick[4]; HIP(hipMemcpy(host.data(), out, T * MOE_H, hipMemcpyDeviceToHost)); bad += moe_check(host.data(), hidx.data(), n, rank, base); base++;
+                dead = tick[4]; HIP(hipMemcpy(host.data(), out, T * MOE_H, hipMemcpyDeviceToHost)); const uint64_t b = moe_check(host.data(), hidx.data(), n, rank, base); bad += b;
+                if (b) { printf("     round %lu: %lu wrong words\n", (unsigned long) k, (unsigned long) b); moe_diag(host.data(), hidx.data(), n, rank, base, 4); } base++;
                 if (k >= R / 10 && !dead) { dis.push_back((tick[1] - tick[0]) / MHZ); exp.push_back((tick[2] - tick[1]) / MHZ); com.push_back((tick[3] - tick[2]) / MHZ);
                     if (!direct) { cin.push_back((tick[5] - tick[0]) / MHZ); cout_.push_back((tick[6] - tick[2]) / MHZ); } }
             }

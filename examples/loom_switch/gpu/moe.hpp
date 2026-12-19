@@ -6,6 +6,8 @@
 // DIN and CIN are fixed receive buffers the card writes (registered / a Loom export) on both sides; what differs is the sending side.
 #pragma once
 #include <cstdint>
+#include <cstdio>
+#include <string>
 constexpr uint64_t MOE_H = 8192, MOE_TMAX = 512, MOE_NMAX = 384;        // row bytes (hidden 4096 in bf16); tokens a GPU; remote rows at most (of 512: ~256)
 __host__ __device__ inline uint64_t moe_hash(uint64_t x) { x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33; return x; }
 __host__ __device__ inline bool moe_remote(uint64_t t, uint64_t rank, uint64_t seed) { return moe_hash(t * 1315423911ULL + rank * 2654435761ULL + seed * 97ULL) & 1; }
@@ -21,6 +23,18 @@ inline uint64_t moe_check(const uint32_t *out, const uint32_t *idx, uint64_t n, 
     uint64_t bad = 0; const uint64_t W = MOE_H / 4;
     for (uint64_t j = 0; j < n; j++) for (uint64_t w = 0; w < W; w++) bad += out[idx[j] * W + w] != moe_expert(moe_val(idx[j], rank, w, seed));
     return bad;
+}
+// what the wrong rows hold (up to `show` of them): the previous round's result (an old row), zeros (never written), or another token's result of this round
+inline void moe_diag(const uint32_t *out, const uint32_t *idx, uint64_t n, uint64_t rank, uint64_t seed, int show) {
+    const uint64_t W = MOE_H / 4; int shown = 0; uint64_t rows = 0;
+    for (uint64_t j = 0; j < n; j++) {
+        const uint32_t *o = out + idx[j] * W; uint64_t bad = 0, old = 0, zero = 0; for (uint64_t w = 0; w < W; w++) { bad += o[w] != moe_expert(moe_val(idx[j], rank, w, seed)); old += o[w] == moe_expert(moe_val(idx[j], rank, w, seed - 1)); zero += o[w] == 0; }
+        if (!bad) continue; rows++; if (shown >= show) continue; shown++; long other = -1;
+        for (uint64_t k = 0; k < n && other < 0; k++) if (k != j && o[0] == moe_expert(moe_val(idx[k], rank, 0, seed))) other = long(k);
+        printf("     wrong row %lu of %lu (token %u): %lu of %lu words wrong; %lu as last round, %lu zero%s\n", (unsigned long) j, (unsigned long) n, idx[j], (unsigned long) bad, (unsigned long) W, (unsigned long) old, (unsigned long) zero,
+               other >= 0 ? (", its first word is row " + std::to_string(other) + "'s").c_str() : "");
+    }
+    printf("     %lu wrong rows\n", (unsigned long) rows);
 }
 // a barrier over all work-groups of the kernel (they must all be resident: the kernels use few)
 struct MoeSync { uint64_t arrive, phase; };

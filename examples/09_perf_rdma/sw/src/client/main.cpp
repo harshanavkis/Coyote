@@ -141,7 +141,7 @@ int main(int argc, char *argv[])  {
      * One can use the function initRDMA, which will allocate the buffer and 
      * Exchange the necessary information with the server; the server calls the equivalent function but without the IP address
      */
-    coyote::cThread coyote_thread(DEFAULT_VFPGA_ID, getpid(), 0);
+    coyote::cThread coyote_thread(DEFAULT_VFPGA_ID, getpid(), 0, nullptr, getenv("LOOM_DEV") ? getenv("LOOM_DEV") : "loom_fpga");      // LOOM_DEV: which card (a host with two)
     int *mem = (int *) coyote_thread.initRDMA(max_size, coyote::DEF_PORT, server_ip.c_str());
     if (!mem) { throw std::runtime_error("Could not allocate memory; exiting..."); }
 
