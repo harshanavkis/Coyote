@@ -308,11 +308,15 @@ from the activations), Loom pack and RDMA pack (the tokens gathered into one buf
 | **One driver per card** in a host with two: build `INST=b` gives `loom_coyoteb.ko`, module option `slot=` picks the card | fe32fe82 | the driver's buffer tables were indexed by vFPGA and ctid only; two cards under one driver crashed the server (Oops in `tlb_put_user_pages_ctid`) |
 | Module option `relaxed_ordering` (default 1 = as before; 0 clears PCIe relaxed ordering of the card) | 074e0a96 | test of 3.8; did not matter, default kept |
 | Module option `strict_order=<slots>` (clears relaxed ordering of other devices, e.g. the GPUs, while loaded; sets it back on unload) | 074e0a96 | test of 3.8; did not matter |
+| Export the vFPGA's 256-bit config page as a dma-buf (`EXPORT_REGION_CNFG_AVX`) | 6ead7d9f (12-18) | the baseline of 3.12: a GPU posts Coyote commands (RDMA requests) itself, one 32 B write each; the page was only mapped for the CPU (`MMAP_CNFG_AVX`). HACC modules with it: `hacc-two-rdma` |
+| Print how an imported dma-buf lies in bus addresses (runs of consecutive pages) | 6d0a53cf (12-18, two-way hang work) | to see whether an export could be translated by one base address: each of RCCL's 2 MiB MI210 buffers is one run, 2 MiB-aligned (the idea of a translation that cannot miss, DESIGN.md 38) |
 
 ### 4.2 Loom hardware
 
 The lost-beat fix (3.4, Coyote 0c2938ae / 821c5010) and a fresh U55C build (`loom-u55c-w38hdr1g2`) whose host reads are right (DESIGN.md 35).
-Nothing else was changed in the hardware for the GPUs (a landing limit in loom_rx was tried for the two-way hang and reverted, DESIGN.md 38).
+Nothing else was changed in the hardware for the GPUs: a landing limit in loom_rx (e40e74f3) was tried for the two-way hang and reverted (9987762a,
+DESIGN.md 38), so the RTL of master is that of the image in use (`loom-u55c-w38hdr1g2`, Coyote 785583aa). For the baseline of 3.12 a second image was
+built from Coyote's unchanged `examples/09_perf_rdma` (`u55c-perf-rdma`, 4.6).
 
 ### 4.3 RCCL
 
@@ -333,6 +337,14 @@ without it everything above 16 KiB is wrong. No other change to RCCL, ROCm or Py
 | `LOOM_RCCL_TXWIN=<n>` | packet limit of the card (default 32) |
 | `LOOM_RCCL_DRAIN=<cycles>` | Loom's drain threshold (CSR 208; 250,000,000 = 1 s) |
 
+**Changes in the add-on beyond answering RCCL's calls:**
+
+| Change | Commit | Why |
+|---|---|---|
+| Card-side export addresses: each of RCCL's exports is imported into the card at an address from one reserved block, 2 MiB slots back to back (not at the GPU's own address) | be2a9361 (12-18, two-way hang work) | **the fix of the two-way hang** (3.8, DESIGN.md 38): the card's TLB has 1024 sets of 4 ways, keyed by address bits 21..12; RCCL's six 2 MiB buffers often had the same bit 21, a set then needed 5-6 ways, a landing missed, and the driver's fix waited behind the GPU's writes: the cards froze. Slots back to back never put more than 4 in a set |
+| The DDP hook inside the add-on (`loom_ddp.cpp`, included by `loom_rccl.cpp`), sharing its connection, window and export slots | e88f3512 | a PyTorch run goes through Loom only (no network card, no TCP for the checks); a second connection on the same card would collide on the staging register |
+| The hook's 2 MiB region placed by its card-side address in the TLB half RCCL's buffers leave free; counted with RCCL's card-side addresses | 49d43921, be2a9361 | the same TLB limit: the GPU's own 2 MiB blocks all fell into one half on HACC |
+
 **The DDP hook** (`rccl/loom_ddp.cpp`, inside `libloom_rccl.so`, 3.11) needs no settings of its own: `TORCH_HOOK=loom` in
 `torch_check.py` with the add-on loaded as for RCCL over Loom. It takes the add-on's connection after DDP's first broadcast.
 
@@ -348,8 +360,25 @@ path instead, the process holds two HIP runtimes (checked with the loader's `LD_
 
 ### 4.5 Other code changed for this
 
-`gpu_queue.hpp` (the GPU's own copy queue, the window as GPU memory, the flusher with `LOOM_FLUSH_GAP`), `../sw/src/csrs.cpp` (read any of
-Loom's registers; `LOOM_DEV` picks the card), `../sw/src/loom_bytes.cpp` and `uwin_pingpong.cpp` (take their card from `LOOM_DEV`).
+`gpu_queue.hpp` (the GPU's own copy queue, the window as GPU memory, the flusher with `LOOM_FLUSH_GAP`; `dmabuf_for_gpu` maps any dma-buf, e.g. the
+card's command page, for the GPU), `../sw/src/csrs.cpp` (read any of Loom's registers; `LOOM_DEV` picks the card; `WORD=VALUE` writes one first,
+1867fdb1), `../sw/src/loom_bytes.cpp` and `uwin_pingpong.cpp` (take their card from `LOOM_DEV`).
+
+| Code | Commit | Why |
+|---|---|---|
+| `gpu_allreduce.hpp`: the kernel parts of `gpu_allreduce.cpp` (flags, shared copy queue, barrier, addition), moved unchanged | 13aa4306 | the DDP hook uses the same method; the rebuilt `gpu_allreduce` has the same GPU instructions |
+| `rccl/torch_check.py`: `TORCH_HOOK=loom|fake` | 13aa4306 .. e88f3512 | registers the DDP hook (3.11); `fake` tests its Python part on the CPU |
+| `gpu_rdma.cpp` (probe, lat, stream, moe; `GPU_RDMA_BATCH`, `MOE_ONLY`, `MOE_T`, `MOE_REPS`) | 21d87d6a, 44621310, 0d8a9e41 | the GPU-initiated RDMA baseline of 3.12 on the same cards |
+| `gpu_moe.cpp`, `moe.hpp` (copy and pack; wrong rows described) | 44621310, 0d8a9e41 | the MoE comparison of 3.12 |
+| `../../09_perf_rdma/sw/src/{client,server}/main.cpp`: the card from `LOOM_DEV` | 0d8a9e41 | Coyote's own perf_rdma as the CPU baseline; both processes in one server, each with its own card (it always opened the first) |
+
+### 4.6 Build scripts and images
+
+| Change | Commit | Why |
+|---|---|---|
+| `scripts/fpga/build_loom.sh rdma55` (and `wait_build.sh`): `09_perf_rdma` on the U55C with the U55C Loom settings | 7c7fb51c, f24b0c04 | the baseline image of 3.12 must fit the same cards and driver. A **full** build (static + shell), as every working U55C image: linking the shell into the saved U55C static failed in placement (locked LUT pins in the static's converter) |
+| The image `u55c-perf-rdma` (md5 00e026db) finished from the full build's linked checkpoint with `opt_design -directive ExploreWithRemap`, placer `Explore` (loom-experiments `lost_beat/resume_place.sh`) | build `dec18_u55c_rdma_opt2` | the full build failed in static placement (6 QDMA LUTs, no site), as the Loom image's had on 12-17; that build's recipe fixed it both times |
+| perf_rdma's software built with `-march=znver2` (changed in a build copy only; Coyote's `sw/CMakeLists.txt` hard-codes `-march=native`) | (none) | built on HACC's build server with `-march=native`, it stopped with an illegal instruction on the GPU server (AVX-512) |
 
 ## 5. What works and what does not
 
