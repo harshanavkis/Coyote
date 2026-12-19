@@ -1331,7 +1331,7 @@ network path with a CPU thread (other server). Over Loom it should need only the
     CAUSE AND FIX: 38 (a landing that misses the card's TLB, and the driver's fix behind the GPU's writes).
 
 
-## 38. A landing that waits for the driver must not hold the ingress: the two-way hang (2026-12-18)
+## 38. The two-way hang: TLB misses on landings, fixed by card-side export addresses (2026-12-18)
 
 - Symptom (37, HACC 12-18): RCCL's "send both ways" and all-to-all hang now and then; one card's ingress drains (DRAIN, 22) and drops everything until it is
   programmed again. Ring collectives and one-way sends never hung.
@@ -1348,16 +1348,23 @@ network path with a CPU thread (other server). Over Loom it should need only the
   is MMIO to the card and waits behind those writes. With the drain at 100 ms (25,000,000 cycles) the MMU's longest miss was 25,011,339 cycles (CSR 166)
   and landing data waited 25,011,346 (157): the miss was resolved 45 us after the drain freed the link. One-way sends do not hang (the side that misses
   barely writes into its window), rings do not (four exports fit).
-- Change (loom_rx LIMIT): loom_rx keeps at most K landing writes in the shell, posted and not yet complete, and presents none while it has K, so a landing
-  stuck at the MMU never reaches the shell's sq_wr register: the ingress keeps posting, the bus keeps taking writes, the driver's fix arrives. Complete =
-  every write up to the last one that asked for a completion (last = 1, cq_wr local dest 1, in order) and got it; every ceil(K/2)-th landing asks, so a
-  full limit always holds one that asked. K = CSR word 76 RX_CTL [3:0] (was RX_CHUNK, unused), reset 4 = the shell queue's depth; 0 = no limit and no
-  extra completions (the behaviour before). CSR 116 now also counts cycles a landing waited for the limit.
-- Cost, not measured: one completion writeback per two landings, and at most 16 KiB of landings in flight to host memory (posted to completed: stamps 6
-  and 8). RX_CTL can be raised or set to 0 without a build.
-- Not covered: the ingress's own local packets (local windows) still share the shell's register and queue with nothing to stop them; a producer that
-  keeps writing a local window whose landing misses would hang the same way. RCCL over Loom uses rdma windows only.
-- TB: tb_loom_switch_top T63 (mocks: a landing misses, the shell holds 6 landings behind its register and then that register, no completion until the
-  fix, the fix released only after every earlier W beat was taken): before the change the bus stopped after 40 of 512 beats with the HACC counters
-  (70 ~ 101, 72 ~ 30, 73 = 0, 67 = 0) and the ingress drained once allowed to; after it, 4 landings wait in the shell, the register stays free, all 128
-  packets go out, all 16 landings land, no drain. T0 checks RX_CTL's reset (4).
+- Tried in the hardware and REVERTED (e40e74f3, reverted 9987762a): loom_rx kept at most RX_CTL landings in the shell, so a landing at the MMU
+  never reached the shell's sq_wr register (simulation T63 reproduced the circle and passed with it). On HACC (image dec18_u55c_rxlim_q, 12-18
+  night) sq_wr stayed free (CSR 72 = 0) but the hang went on: all-to-all and once ring all-reduce drained, the side with six exports in one half
+  had 130-356 page faults, landing data waited for the MMU until the drain (CSR 157 = 2.5 M = DRAIN_CTL) and the ingress waited on the ACK WINDOW
+  (69): with landings stopped the stack's receive path stalls, the acks behind the far side's data are not processed, the window stays full, the
+  ingress stops taking the GPU's writes, the driver's fix waits behind them. Any path from a waiting landing to the ingress closes the circle.
+- FIX (Coyote be2a9361, software: gpu/rccl/loom_rccl.cpp, the add-on): the card never misses. Each RCCL export is imported at a CARD-SIDE address
+  in one reserved, 1 GiB-aligned block, 2 MiB slots back to back (8 slots, not reused within a process; past 8, or a buffer that does not start
+  its dma-buf, the GPU's address as before): 16 MiB back to back fill every TLB set exactly 4 times. The landing address is the export's base +
+  offset, so only the name the card's TLB knows the buffer by changes; RCCL, ROCm, the GPU and Coyote drivers and the image are unchanged. The DDP
+  hook (loom_ddp.cpp) counts the card-side addresses when it picks its half.
+- Result (hacc 20261218_2350_cslot, image with the limit present but OFF, RX_CTL 0 = loom_rx as before e40e74f3): 16 of 16 "send both ways" /
+  all-to-all up to 64 MiB, every run 7 page faults (the baseline of a fitting layout), no drain, also on sides whose GPU addresses had six in one
+  half; the whole RCCL check 4/4 (and 4/4 with RX_CTL 4); PyTorch over Loom 4/4 bit-identical; DDP hook 4/4 (40-41 ms a step); MoE 2/2. The add-on
+  rebuilt from HEAD is bit-identical to the tested one (md5 bf61c4b3). The old image itself (4680ce59) with the add-on: not run, the server went
+  down at 00:11 right after the old image's byte test (no AER/MCE/panic in syslog; rebooted 00:14 without card a1, its root port a0:03.1 gone;
+  recovered per recover_u280.sh case 3: JTAG revert, then hdev reboot --yes; hdev reboot needs TERM set, --cold did not power-cycle).
+- Not covered: exports registered by other programs with the GPU's addresses can still overflow the TLB; the general place is Loom's export
+  path. A translation that cannot miss (one base per 2 MiB of an export) is feasible: RCCL's 2 MiB GPU buffers are one physically contiguous,
+  2 MiB-aligned run each (11 of 12 seen, driver print 6d0a53cf, hacc 20261218_1505_contig).
