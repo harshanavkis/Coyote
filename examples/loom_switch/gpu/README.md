@@ -269,7 +269,7 @@ that changes every word (an XOR, not an FFN), combine; both GPUs at once, every 
 from the activations), Loom pack and RDMA pack (the tokens gathered into one buffer first, then large writes; for RDMA that buffer is registered), RDMA direct
 (the activations registered, one RDMA write a token).
 
-**Results** (12-19, hacc-gpu-u55c-01; runs `hacc/20261219_0945_rdma`, `_0950_rdma2`, `_1000_loom`, `_1015_loom2`, `_1025_rdma3`; p50, all values right):
+**Results** (12-19, HACC's GPU server; runs `hacc/20261219_0945_rdma`, `_0950_rdma2`, `_1000_loom`, `_1015_loom2`, `_1025_rdma3`; p50, all values right):
 
 | One way | Loom, GPU stores (`gpu_pp`) | Loom, copy engine (`gpu_sdma pair`, CPU echo) | GPU-posted RDMA (`gpu_rdma lat`) | `perf_rdma`, CPU, host memory |
 |---|---|---|---|---|
